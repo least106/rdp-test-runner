@@ -1,0 +1,4 @@
+interface:
+  display_name: "RDP 桌面测试"
+  short_description: "在独立 Windows RDP 会话验证桌面程序，保留工作桌面的鼠标和焦点"
+  default_prompt: "用 $rdp-test-runner 在独立 RDP 会话运行当前项目的桌面测试，给我任务 ID 和验证结果。"

@@ -1,0 +1,32 @@
+---
+name: rdp-test-runner
+description: "在 Windows 本机独立 RDP 会话运行已登记的 GUI 自动化测试，查询任务、取消任务和核对截图。用于桌面回归、鼠标点击、焦点或窗口测试，尤其是要求不抢工作桌面鼠标和焦点时。Use for isolated Windows desktop tests, not interactive remote control."
+---
+
+# 独立 RDP 桌面测试
+
+只从用户的工作会话调度。用本 Skill 目录中的 `scripts/Invoke-RdpTest.ps1`，下文以 `$entry` 表示它的绝对路径。使用 Windows PowerShell 5.1。保留项目的静音设置，禁止在工作桌面直接启动测试、点击、切换焦点或播放声音。
+
+## 选定目标
+
+~~~powershell
+powershell.exe -NoProfile -NonInteractive -File $entry -Action sessions
+powershell.exe -NoProfile -NonInteractive -File $entry -Action projects
+~~~
+
+- 只使用本机已登录、解锁的独立 RDP。默认自动选择执行账号唯一合格的会话。多个候选时按用户指定的目标传 `-SessionId`。没有合格桌面时说明受阻，绝不回退到工作会话、控制台或会话 0。
+- 只选当前项目已登记的套件。目录中的 `snapshot` 标识已登记版本。要验证刚改的源码时，先按项目约定构建，准备并登记新快照，将下面的 `-Project $project` 换成 `-Manifest $manifest` 核对整份快照。不能把旧快照的结果归给新代码。
+- 执行器默认在 `%LOCALAPPDATA%\RdpTestRunner`，也可用 `RDP_TEST_RUNNER_HOME` 或 `-InstallRoot` 指定可信的本机安装目录。缺少执行器、项目或需更换快照时读 [部署与接入](references/setup.md)。注册系统任务、登记或替换可执行内容要有相应授权，不自动改机器设置。
+
+## 运行和核对
+
+~~~powershell
+powershell.exe -NoProfile -NonInteractive -File $entry -Action probe -WaitSeconds 30
+powershell.exe -NoProfile -NonInteractive -File $entry -Action run -Project $project -Suite $suite -WaitSeconds 120
+powershell.exe -NoProfile -NonInteractive -File $entry -Action status -JobId $id
+~~~
+
+1. 首次使用或会话变化后先探测。探测只确认会话、身份、输入桌面和回传通道。通过后再提交套件。
+2. 从标准输出的 JSON 保留 `id`。省略等待参数会立即返回。`queued`、`running` 或 `waitExpired` 时查询同一 ID，避免重复提交。用户要求取消时只对指定任务使用 `-Action cancel -JobId $id`，确认终态。
+3. 只有终态 `passed` 且退出码为 0 才通过。核对 `jobDirectory\result.json` 的任务 ID、来源与目标会话、账号、项目、套件、快照和进程退出码。按项目规则检查 `output\` 内的报告和截图。失败时结合 `reason`、`error`、`stdout.txt` 和 `stderr.txt` 定位。
+4. 向用户报告任务 ID、实际会话、验证范围、结果和证据路径。区分已验证项目、失败和受阻项。不要公开账号标识、日志或桌面截图。

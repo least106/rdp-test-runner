@@ -1,0 +1,23 @@
+# Local workspaces, runner installations and test evidence
+.deps/
+.chat/
+.idea/
+.vs/
+.vscode/
+runner.json
+registry/
+snapshots/
+state/
+.jobs/
+*.log
+*.zip
+*.zip.sha256
+.env
+.env.*
+*.user
+*.exe
+*.dll
+*.obj
+*.pdb
+*.png
+*.dmp

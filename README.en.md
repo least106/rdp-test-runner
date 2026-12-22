@@ -1,0 +1,98 @@
+# rdp-test-runner
+
+[简体中文](README.md) · [Download the Skill](https://github.com/least106/rdp-test-runner/releases/latest/download/rdp-test-runner.zip) · [SHA-256](https://github.com/least106/rdp-test-runner/releases/latest/download/rdp-test-runner.zip.sha256) · [MIT](LICENSE)
+
+Run Windows GUI tests in another active RDP session **on the same machine**. Keep using your work desktop while tests move the pointer, activate windows and capture screenshots in the test session. Submit a named suite from Codex or Windows PowerShell, then inspect its result and artifacts by job ID.
+
+> Use $rdp-test-runner to run this project's smoke suite in a separate RDP session and report the job ID and result.
+
+## Requirements
+
+Use Windows PowerShell 5.1 on a Windows host that supports separate interactive sessions. Sign in to the test session, unlock it and keep it drawable for screenshot tests. The runner uses an existing interactive token with limited privileges and an on-demand scheduled task. It does not set up Remote Desktop or store passwords.
+
+Only register trusted test programs. Sessions separate desktop input. Accounts can still share files and audio hardware, so configure silent playback in the suite and use different accounts for different trust levels.
+
+## Install the portable Skill
+
+Download the ZIP and checksum linked above. In the download directory, run the following in Windows PowerShell.
+
+~~~powershell
+$zip = Join-Path $PWD 'rdp-test-runner.zip'
+$expected = ((Get-Content -LiteralPath "$zip.sha256" -Raw).Trim() -split '\s+')[0]
+if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $expected) { throw 'Checksum mismatch' }
+
+$codex = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+$skills = Join-Path $codex 'skills'
+$kit = Join-Path $skills 'rdp-test-runner'
+if (Test-Path -LiteralPath $kit) { throw 'Check the existing installation before updating' }
+Expand-Archive -LiteralPath $zip -DestinationPath $skills
+$entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
+& $entry -Action sessions
+~~~
+
+From a source checkout, you can instead use `$kit = .\Install-Skill.ps1`. This bundles the deployment scripts as well as the Skill. Look for a session with `eligible=true`. The Skill refuses the calling desktop, the console and session 0.
+
+## Provision a worker once per machine
+
+The example assumes one account with two interactive sessions. You need permission to register an on-demand task and create a fresh directory under a trusted NTFS parent. Reuse an existing worker if available.
+
+~~~powershell
+$entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
+$runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+& "$kit\scripts\runner\Install-Runner.ps1" -InstallRoot $runner -TaskName RdpTestRunner-Local -TargetUser $user -Submitter $user
+& $entry -Action probe -WaitSeconds 30
+& $entry -Action projects
+~~~
+
+Expect `passed` and exit code 0 for the probe. A new project list is empty. If several eligible sessions match, specify `-SessionId` using the current listing. For a custom worker path, set `RDP_TEST_RUNNER_HOME` or supply `-InstallRoot`.
+
+Each worker serializes access to the test desktop across installations. To coordinate with another tool using exclusive file locking, pass its existing local `.lock` file to `-SharedLockFile` during installation. The worker opens it read-only and exclusively for the job. A missing or inaccessible file blocks execution.
+
+## Try the sample
+
+The [Win32 sample](projects/desktop-sample/desktop-tests.json) needs a source checkout, Visual C++ Build Tools and the Windows SDK. Run this in the repository root after provisioning the worker.
+
+~~~powershell
+$dest = Join-Path $PWD ('.deps\sample-' + [guid]::NewGuid().ToString('N'))
+$manifest = .\projects\desktop-sample\New-Snapshot.ps1 -Destination $dest
+& "$runner\Register-Project.ps1" -Manifest $manifest -Submitter $user
+$job = & $entry -Action run -Project desktop-sample -Suite smoke -WaitSeconds 60 | ConvertFrom-Json
+$job | Select-Object id,state,exitCode,jobDirectory
+if ($job.state -eq 'passed') { .\tests\Confirm-DesktopResult.ps1 -JobDirectory $job.jobDirectory }
+~~~
+
+The smoke test clicks a button and verifies its screenshot. The `failure-evidence` suite deliberately fails after the click.
+
+## Register your own suite
+
+Prepare a dedicated snapshot containing the executable, dependencies and `desktop-tests.json`. Registration copies the **entire directory**. Keep credentials, source trees and private data out of it. A minimal manifest looks like this.
+
+~~~json
+{
+  "version": 1,
+  "project": "my-app",
+  "suites": {
+    "smoke": {
+      "executable": "bin/gui-test.exe",
+      "workingDirectory": ".",
+      "arguments": ["--smoke"],
+      "timeoutSeconds": 90,
+      "desktopProbe": true,
+      "artifacts": ["report.json"]
+    }
+  }
+}
+~~~
+
+Write the declared report under `RDP_TEST_OUTPUT`. Tests also receive `RDP_TEST_JOB_ID` and `RDP_TEST_SESSION_ID`. Use the same registration command as above, with `$manifest` pointing to your manifest. To verify a new build, finish pending jobs, register a fresh snapshot using `-Replace`, then submit with `-Manifest $manifest` instead of `-Project desktop-sample`. This checks the entire snapshot including binaries and dependencies.
+
+## Retrieve results
+
+The Skill returns immediately by default. Use `& $entry -Action status -JobId $job.id` to poll, or `-Action cancel` to request cancellation. Keep the same ID when the state is `queued` or `running`, or the wait expires with CLI code 3. A wait deadline does not cancel the job.
+
+Only `passed` with exit code 0 indicates success. Check `result.json`, the snapshot, `stdout.txt`, `stderr.txt` and `output` under `jobDirectory`. A suite timeout returns 124 and cancellation returns 125. Check `reason` and `error` for environment failures. Keep raw logs and screenshots out of public issues.
+
+For PowerShell without Codex, use `.\Install-Runner.ps1` from source and call `& "$runner\rdp-test.ps1" sessions`, `projects`, `probe` or `run --project desktop-sample --suite smoke`. Omit `allowCurrent` in manifests that must always require another desktop.
+
+To uninstall, wait for jobs to finish and run `& "$runner\Remove-RunnerTask.ps1"`. Results, snapshots and the installation directory are retained. Remove the Skill separately. On another PC, install the portable kit again and register a local worker and local snapshots.

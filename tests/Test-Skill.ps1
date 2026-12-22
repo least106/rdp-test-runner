@@ -1,0 +1,95 @@
+#requires -Version 5.1
+# No task registration, live dispatch or desktop input. Only a synthetic CLI receives test arguments.
+$ErrorActionPreference = 'Stop'
+$source = Split-Path $PSScriptRoot -Parent
+$installer = Join-Path $source 'Install-Skill.ps1'
+$shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+$temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+$leaf = 'rdp-skill-' + [guid]::NewGuid().ToString('N')
+$root = Join-Path $temp $leaf
+$runner = Join-Path $root 'mock runner'
+$previous = $env:RDP_TEST_RUNNER_HOME
+function Require($Condition, [string]$Message) { if (!$Condition) { throw $Message } }
+function Call-Entry([string[]]$Tokens, [int]$Expected) {
+    $ErrorActionPreference = 'Continue'
+    $lines = @(& $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $entry @Tokens 2>&1)
+    $code = $LASTEXITCODE
+    $content = ($lines | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+    if ($code -ne $Expected) { throw "Expected $Expected, got $code for $Tokens. $content" }
+    return $content
+}
+$null = New-Item -ItemType Directory -Path $root
+try {
+    $installed = & $installer -SkillsDirectory "$root\local skills"
+    $zip = Join-Path $root 'runner.zip'
+    $null = & $installer -PackagePath $zip
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, "$root\portable")
+    $kit = "$root\portable\rdp-test-runner"
+    $entry = "$kit\scripts\Invoke-RdpTest.ps1"
+    $all = @(Get-ChildItem -LiteralPath "$root\portable" -Recurse -File -Force)
+    Require ($all.Count -eq 15 -and (Test-Path -LiteralPath "$kit\scripts\runner\Install-Runner.ps1")) 'Unexpected kit contents.'
+    foreach ($file in $all) {
+        $relative = $file.FullName.Substring($kit.Length + 1)
+        Require (($relative -ceq 'LICENSE' -or $file.Extension -in '.md','.yaml','.ps1','.cs') -and
+            (Get-FileHash -LiteralPath $file.FullName).Hash -eq (Get-FileHash -LiteralPath "$installed\$relative").Hash) "Unexpected file: $relative"
+    }
+    Require ((Get-FileHash -LiteralPath "$kit\LICENSE").Hash -ceq (Get-FileHash -LiteralPath "$source\LICENSE").Hash) 'License missing or changed.'
+    $blocked = $false
+    try { $null = & $installer -SkillsDirectory "$root\local skills" }
+    catch { $blocked = $_.Exception.Message -like '*already exists*' }
+    Require $blocked 'A second installation should preserve local edits.'
+    Write-Output 'PASS portable zip matches the local installation and existing files are protected'
+
+    $null = New-Item -ItemType Directory -Path $runner
+    $env:RDP_TEST_RUNNER_HOME = $runner
+    $errorText = Call-Entry @('-Action','projects') 1
+    Require ($errorText -like '*No configured local runner*') 'Missing configuration should stop here.'
+    [IO.File]::WriteAllText("$runner\runner.json",'{}')
+    [IO.File]::WriteAllText("$runner\rdp-test.ps1",@'
+[IO.File]::WriteAllText("$PSScriptRoot\called",'yes')
+ConvertTo-Json -InputObject @{tokens=$args} -Compress
+if ($args[0] -eq 'status') { exit 17 }
+if ($args[0] -eq 'probe') { exit 3 }
+exit 0
+'@)
+    $here = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $run = @('-Action','run','-Project','example','-Suite','smoke')
+    foreach ($tokens in @(
+        ($run + @('-SessionId',"$here")),
+        @('-Action','probe','-SessionId',"$here"),
+        ($run + @('-SessionId','0')),
+        ($run + @('-Manifest',"$runner\runner.json")),
+        @('-Action','run','-Project','..\fake','-Suite','smoke'),
+        @('-Action','run','-Suite','smoke'),
+        @('-Action','cancel','-JobId','..\other'),
+        @('-Action','status'),
+        @('-Action','projects','-WaitSeconds','2'),
+        ($run + @('-Command','unused'))
+    )) {
+        $null = Call-Entry $tokens 1
+        Require (![IO.File]::Exists("$runner\called")) "Unsafe arguments forwarded: $tokens"
+    }
+    Write-Output 'PASS no dispatch on missing configuration, caller session or invalid arguments'
+
+    $reply = Call-Entry $run 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq 'run --project example --suite smoke --wait 0') 'Unexpected default arguments.'
+    $manifest = "$runner\runner.json"
+    $reply = Call-Entry @('-Action','run','-Manifest',$manifest,'-Suite','smoke','-WaitSeconds','12') 0 | ConvertFrom-Json
+    Require ($reply.tokens.Count -eq 7 -and $reply.tokens[2] -ceq $manifest -and $reply.tokens[-1] -eq '12') 'Manifest path was split or lost.'
+    $id = [guid]::NewGuid().ToString('N')
+    $reply = Call-Entry @('-Action','status','-JobId',$id) 17 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "status $id") 'Status ID changed.'
+    $reply = Call-Entry @('-Action','cancel','-JobId',$id) 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "cancel $id") 'Cancellation ID changed.'
+    $remote = $here + 1
+    $reply = Call-Entry @('-Action','probe','-SessionId',"$remote",'-WaitSeconds','4','-InstallRoot',$runner) 3 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "probe --session $remote --wait 4") 'Probe options changed.'
+    Write-Output 'PASS argument boundaries, job IDs, JSON and nonzero exit codes survive the wrapper'
+} finally {
+    $env:RDP_TEST_RUNNER_HOME = $previous
+    $resolved = (Get-Item -LiteralPath $root).FullName
+    if ([IO.Path]::GetDirectoryName($resolved) -ieq $temp -and [IO.Path]::GetFileName($resolved) -ceq $leaf) {
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
+}
