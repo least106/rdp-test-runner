@@ -8,7 +8,7 @@ Run Windows GUI tests in another active RDP session **on the same machine**. Kee
 
 ## Requirements
 
-Use Windows PowerShell 5.1 on a Windows host that supports separate interactive sessions. Sign in to the test session, unlock it and keep it drawable for screenshot tests. The runner uses an existing interactive token with limited privileges and an on-demand scheduled task. It does not set up Remote Desktop or store passwords.
+**v0.2.0** can create an isolated desktop on demand from the local console. Use Windows PowerShell 5.1, the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
 
 Only register trusted test programs. Sessions separate desktop input. Accounts can still share files and audio hardware, so configure silent playback in the suite and use different accounts for different trust levels.
 
@@ -30,7 +30,7 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 & $entry -Action sessions
 ~~~
 
-From a source checkout, you can instead use `$kit = .\Install-Skill.ps1`. This bundles the deployment scripts as well as the Skill. Look for a session with `eligible=true`. The Skill refuses the calling desktop, the console and session 0.
+From a source checkout, you can instead use `$kit = .\Install-Skill.ps1`. This bundles the deployment scripts as well as the Skill. An empty session list is fine when automatic creation is available. The Skill refuses the calling desktop, the console and session 0.
 
 ## Provision a worker once per machine
 
@@ -41,11 +41,20 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 & "$kit\scripts\runner\Install-Runner.ps1" -InstallRoot $runner -TaskName RdpTestRunner-Local -TargetUser $user -Submitter $user
+& $entry -Action desktop
 & $entry -Action probe -WaitSeconds 30
 & $entry -Action projects
 ~~~
 
 Expect `passed` and exit code 0 for the probe. A new project list is empty. If several eligible sessions match, specify `-SessionId` using the current listing. For a custom worker path, set `RDP_TEST_RUNNER_HOME` or supply `-InstallRoot`.
+
+### Automatic desktops
+
+- `-Action desktop` reports the child session feature, ownership and startup prerequisites. It never opens a connection. Windows allows one connected child session. The runner leaves system policy and Remote Desktop settings alone.
+- `probe` and `run` reuse an eligible test desktop first. With no match, the runner can launch a 1920 × 1080 local child. The connection process lives on a separate, non-input Win32 desktop. Test programs run in the child RDP session. A missing or ambiguous target never sends input to the caller. Specify `-ExistingOnly` or `-SessionId` to prevent creation.
+- After the last job, a managed child logs off after about 60 seconds of inactivity. Use `-Action release` for early cleanup. Keep unsaved work out of that desktop. Existing external sessions are left connected. Their clients control pointer synchronization.
+- If single sign-on fails with error 2055 or login times out, check the local policy. If permitted, use **Control Panel → Credential Manager → Windows Credentials → Add a generic credential**. Enter `rdp-test-runner/localhost` as the address, the exact output of `whoami` as the username, and the Windows account password in that local dialog. A PIN will not work. The local child viewer uses this optional entry only for the current account. Other software running as the same user may read a generic credential. Delete the entry in Credential Manager to revoke it. Never put secrets into chats, command lines, manifests or logs.
+- To upgrade from stock v0.1.0, wait for jobs to finish, extract the ZIP into a fresh directory and run `& "$kit\scripts\runner\Update-Runner.ps1" -InstallRoot $runner` from the new kit. Keep the task, configuration and snapshots. Move the old Skill outside the skills directory before installing the new one.
 
 Each worker serializes access to the test desktop across installations. To coordinate with another tool using exclusive file locking, pass its existing local `.lock` file to `-SharedLockFile` during installation. The worker opens it read-only and exclusively for the job. A missing or inaccessible file blocks execution.
 
@@ -93,6 +102,6 @@ The Skill returns immediately by default. Use `& $entry -Action status -JobId $j
 
 Only `passed` with exit code 0 indicates success. Check `result.json`, the snapshot, `stdout.txt`, `stderr.txt` and `output` under `jobDirectory`. A suite timeout returns 124 and cancellation returns 125. Check `reason` and `error` for environment failures. Keep raw logs and screenshots out of public issues.
 
-For PowerShell without Codex, use `.\Install-Runner.ps1` from source and call `& "$runner\rdp-test.ps1" sessions`, `projects`, `probe` or `run --project desktop-sample --suite smoke`. Omit `allowCurrent` in manifests that must always require another desktop.
+For PowerShell without Codex, use `.\Install-Runner.ps1` from source and call `& "$runner\rdp-test.ps1" sessions`, `projects`, `probe` or `run --project desktop-sample --suite smoke`. The CLI and worker reject the caller session even for older manifests with `allowCurrent`. Use `--desktop existing` to disable creation.
 
 To uninstall, wait for jobs to finish and run `& "$runner\Remove-RunnerTask.ps1"`. Results, snapshots and the installation directory are retained. Remove the Skill separately. On another PC, install the portable kit again and register a local worker and local snapshots.

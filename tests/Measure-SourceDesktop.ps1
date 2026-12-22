@@ -1,6 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding()]
-param([ValidateRange(1,600)][int]$Seconds = 30, [string]$ReadyFile)
+param([ValidateRange(1,600)][int]$Seconds = 30, [string]$ReadyFile,
+    [ValidateRange(5,1000)][int]$IntervalMilliseconds = 100)
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
@@ -32,7 +33,7 @@ public static class SourceDesktopSample {
 # screenshots or coordinates. The last-input timestamp also changes on mouse input.
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $summary = [ordered]@{ originSessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
-    started = [DateTime]::UtcNow.ToString('o'); finished = $null; intervalMilliseconds = 100
+    started = [DateTime]::UtcNow.ToString('o'); finished = $null; intervalMilliseconds = $IntervalMilliseconds
     samples = 0; foregroundChanges = 0; foregroundUnavailable = 0; foregroundInOtherSession = 0
     cursorChanges = 0; inputTimestampChanges = 0
     foregroundChangesWithoutInputTick = 0; cursorChangesWithoutInputTick = 0 }
@@ -63,7 +64,7 @@ while ($clock.Elapsed.TotalSeconds -lt $Seconds) {
     $previousWindow = $window
     $previousCursor = $cursor
     $previousTick = $tick
-    Start-Sleep -Milliseconds 100
+    Start-Sleep -Milliseconds $IntervalMilliseconds
 }
 $summary.finished = [DateTime]::UtcNow.ToString('o')
 $summary | ConvertTo-Json

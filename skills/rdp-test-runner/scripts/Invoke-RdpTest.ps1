@@ -1,11 +1,12 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('sessions','projects','probe','run','status','cancel')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','run','status','cancel')][string]$Action,
     [string]$InstallRoot = $env:RDP_TEST_RUNNER_HOME,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Project,
     [ValidateNotNullOrEmpty()][string]$Manifest,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Suite,
+    [switch]$ExistingOnly,
     [ValidateRange(1,2147483647)][int]$SessionId,
     [ValidateRange(0,86400)][int]$WaitSeconds = 0,
     [ValidatePattern('\A[0-9a-f]{32}\z')][string]$JobId
@@ -32,8 +33,9 @@ try {
             }
             $options += @('--session',"$SessionId")
         }
+        if ($ExistingOnly) { $options += @('--desktop','existing') }
         $options += @('--wait',"$WaitSeconds")
-    } elseif ($SessionId -or $PSBoundParameters.ContainsKey('WaitSeconds')) { throw 'Session and wait options require probe or run.' }
+    } elseif ($ExistingOnly -or $SessionId -or $PSBoundParameters.ContainsKey('WaitSeconds')) { throw 'Session and wait options require probe or run.' }
 
     if ($Action -in 'status','cancel') {
         if (!$JobId) { throw 'Specify -JobId.' }

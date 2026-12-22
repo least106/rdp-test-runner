@@ -35,11 +35,13 @@ function Read-RdpSubmission {
 
 function Enter-RdpDesktop {
     param([string]$StateRoot, [int]$SessionId)
-    # The kernel object lives in the executing Windows session. Its last handle
-    # closes on worker death, even if a different installation owns the next job.
+    # Local coordinates with older workers. Global also protects the parent-side idle release.
     $created = $false
+    $globalGuard = $null
     $guard = [Threading.EventWaitHandle]::new($false, 'ManualReset', "Local\RdpTestRunner.Desktop.$SessionId", [ref]$created)
     try {
+        if (!$created) { return $null }
+        $globalGuard = [Threading.EventWaitHandle]::new($false, 'ManualReset', "Global\RdpTestRunner.Desktop.$SessionId", [ref]$created)
         if (!$created) { return $null }
         # Retain the per-installation lease file for overlap history and recovery.
         $path = Join-Path $StateRoot "desktops\$SessionId.lock"
@@ -48,13 +50,16 @@ function Enter-RdpDesktop {
             if (($_.Exception.HResult -band 65535) -in @(32,33)) { return $null }
             throw
         }
-        $lease = [pscustomobject]@{Stream=$stream; Guard=$guard}
+        $lease = [pscustomobject]@{Stream=$stream; Guard=$guard; GlobalGuard=$globalGuard}
         $lease | Add-Member -MemberType ScriptMethod -Name Dispose -Value {
-            try { $this.Stream.Dispose() } finally { $this.Guard.Dispose() }
+            try { $this.Stream.Dispose() } finally { $this.Guard.Dispose(); $this.GlobalGuard.Dispose() }
         }
-        $guard = $null
+        $guard = $globalGuard = $null
         return $lease
-    } finally { if ($guard) { $guard.Dispose() } }
+    } finally {
+        if ($guard) { $guard.Dispose() }
+        if ($globalGuard) { $globalGuard.Dispose() }
+    }
 }
 
 function ConvertTo-RdpTime($Value) {
@@ -133,6 +138,23 @@ function Assert-RdpRunPending {
     }
 }
 
+function Wait-RdpInitialDesktop($Context) {
+    # Windows can report an authenticated Active session before opening Default.
+    # Wait only before the first launch. Binding and WTS checks still run before
+    # each child and throughout execution.
+    if ($Context.Request.managed -isnot [bool] -or !$Context.Request.managed) { return }
+    do {
+        Assert-RdpRunPending $Context
+        try {
+            if ((Get-RdpInputDesktop) -ieq 'Default') { return }
+        } catch {
+            if ($_.Exception.GetBaseException() -isnot [ComponentModel.Win32Exception]) { throw }
+        }
+        if ($Context.Clock.Elapsed.TotalSeconds -ge 12) { throw 'Managed input desktop did not become ready within 12 seconds.' }
+        Start-Sleep -Milliseconds 150
+    } while ($true)
+}
+
 function Assert-RdpRunReady($Context) {
     Assert-RdpRunPending $Context
     $live = Assert-RdpLiveDesktop $Context.Request $Context.JobId $Context.Identity $Context.SubmitterSid
@@ -178,7 +200,6 @@ function Resolve-RdpBoundSuite {
     $request = $Context.Request
     $suite = Resolve-RdpSuite -Config $Config -Project $request.project -Suite $request.suite -SubmitterSid $Context.SubmitterSid -Overrides $request.overrides
     if ($suite.Snapshot -cne $request.snapshot) { throw 'The installed snapshot differs from the submitted snapshot. Submit a new job.' }
-    if ($request.allowCurrent -and !$suite.AllowCurrent) { throw 'The registered project requires a separate dispatching session.' }
     return $suite
 }
 
@@ -196,7 +217,7 @@ function Invoke-RdpWorker {
     $result = [ordered]@{
         id=$JobId; state='environmentFailed'; exitCode=1; reason=$null; error=$null
         session=$identity.Session; userSid=$identity.UserSid; account=$identity.Account; submitterSid=$submission.Sid
-        project=$null; suite=$null; snapshot=$null; mode=$null; originSessionId=$null
+        project=$null; suite=$null; snapshot=$null; mode=$null; originSessionId=$null; managed=$false
         requestedAt=$null; started=[DateTime]::UtcNow.ToString('o'); finished=$null; inputDesktop=$null; protocol=$null; station=$null
         processExitCode=$null; probeExitCode=$null; artifacts=@()
     }
@@ -207,6 +228,10 @@ function Invoke-RdpWorker {
     try {
         $request = Read-RdpSubmission $submission.Path
         Assert-RdpBinding $request $JobId $identity $submission.Sid
+        if ($request.allowCurrent -or $request.originSessionId -eq $identity.Session) {
+            throw 'Tests require a separate dispatching session.'
+        }
+        $result.managed = $request.managed -is [bool] -and $request.managed
         foreach ($field in @('mode','originSessionId','project','suite','snapshot')) { $result[$field] = $request.$field }
         $requestedAt = ConvertTo-RdpTime $request.requestedAt
         $result.requestedAt = $requestedAt.ToString('o')
@@ -234,6 +259,7 @@ function Invoke-RdpWorker {
         Set-RdpDesktopOccupant $desktopLock.Stream $JobId
         $context = [pscustomobject]@{Request=$request; JobId=$JobId; Identity=$identity; SubmitterSid=$submission.Sid
             Cancel=$submission.Cancel; Clock=[Diagnostics.Stopwatch]::StartNew(); Seconds=60; Result=$result}
+        Wait-RdpInitialDesktop $context
         $live = Assert-RdpRunReady $context
         $result.inputDesktop = 'Default'
         $result.protocol = $live.Protocol

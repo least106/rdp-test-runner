@@ -3,31 +3,14 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Common.ps1"
 . "$PSScriptRoot\Session.ps1"
 
-function Get-RdpTask($Config) {
-    $service = New-Object -ComObject Schedule.Service
-    $service.Connect()
-    $task = $service.GetFolder('\').GetTask($Config.taskName)
-    $definition = $task.Definition
-    $action = $definition.Actions.Item(1)
-    # COM may expose a bare display name while XML retains the registered SID.
-    $principalId = ([xml]$definition.XmlText).Task.Principals.Principal.UserId
-    if (-not $task.Enabled -or -not $definition.Settings.AllowDemandStart -or
-        $definition.Principal.RunLevel -ne 0 -or $definition.Principal.LogonType -ne 3 -or
-        (Get-RdpSid $principalId) -ne $Config.targetSid -or
-        $definition.Settings.MultipleInstances -ne 0 -or $definition.Triggers.Count -ne 0 -or $definition.Actions.Count -ne 1 -or
-        $action.Type -ne 0 -or $action.Path -ne (Get-RdpPowerShell) -or $action.WorkingDirectory -ne $PSScriptRoot -or
-        $action.Arguments -cne (Get-RdpActionArguments $PSScriptRoot)) {
-        throw 'Registered task does not match the installed least-privilege worker.'
-    }
-    return $task
-}
+. "$PSScriptRoot\AutoDesktop.ps1"
 
 function Write-RdpReply($Value) { ConvertTo-Json -InputObject $Value -Depth 10 }
 
 try {
     $command = $args[0]
-    if ($command -notin 'sessions','projects','probe','run','status','cancel') {
-        throw 'Usage: rdp-test sessions | projects | probe [--session N] | run --project NAME|MANIFEST --suite NAME [--session N] [--wait SECONDS] [--set NAME=VALUE] | status ID | cancel ID'
+    if ($command -notin 'sessions','projects','desktop','release','probe','run','status','cancel') {
+        throw 'Usage: rdp-test sessions | projects | desktop | release | probe [--session N] [--desktop auto|existing] | run --project NAME|MANIFEST --suite NAME [--session N] [--wait SECONDS] [--set NAME=VALUE] | status ID | cancel ID'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -44,6 +27,12 @@ try {
 
     $config = Get-RdpConfiguration
     if ($config.submitterSids -notcontains $identity.UserSid) { throw 'No registered inbox for this account.' }
+    if ($command -in 'desktop','release') {
+        if ($args.Count -ne 1) { throw "$command takes no arguments." }
+        if ($command -eq 'desktop') { Write-RdpReply (Get-RdpDesktopInfo $config $identity) }
+        else { Write-RdpReply (Stop-RdpManagedDesktop $config $identity (Get-RdpTask $config)) }
+        exit 0
+    }
     if ($command -eq 'projects') {
         if ($args.Count -ne 1) { throw 'projects takes no arguments.' }
         # Discovery only. Resolve-RdpSuite verifies the complete snapshot on submission.
@@ -78,7 +67,7 @@ try {
 
     $options = @{}
     $overrides = @{}
-    $allowed = @('--session','--wait')
+    $allowed = @('--session','--wait','--desktop')
     if ($command -eq 'run') { $allowed += @('--project','--suite','--set') }
     for ($i=1; $i -lt $args.Count; $i+=2) {
         $key = $args[$i]
@@ -94,6 +83,7 @@ try {
             $options[$key] = $value
         }
     }
+    if ($options.ContainsKey('--desktop') -and $options['--desktop'] -cnotin 'auto','existing') { throw 'Expected --desktop auto or existing.' }
     $waitSeconds = 1800
     if ($options.ContainsKey('--wait') -and (-not [int]::TryParse($options['--wait'],[ref]$waitSeconds) -or $waitSeconds -lt 0)) { throw 'Invalid wait duration.' }
     $session = -1
@@ -102,7 +92,7 @@ try {
     $suite = $null
     $snapshot = $null
     $manifest = $null
-    $allowCurrent = $session -eq $identity.Session
+    if ($session -eq $identity.Session) { throw 'The calling session cannot run a test.' }
     if ($command -eq 'run') {
         $project = $options['--project']
         $suite = $options['--suite']
@@ -112,28 +102,38 @@ try {
             $project = (Read-RdpJson $manifest.FullName).project
         }
         $bound = Resolve-RdpSuite $config $project $suite $identity.UserSid ([pscustomobject]$overrides) -ManifestFile $manifest
-        if ($allowCurrent -and !$bound.AllowCurrent) { throw 'This suite requires a separate RDP session.' }
         $snapshot = $bound.Snapshot
     }
-    $select = @{OriginSessionId=$identity.Session;ConsoleSessionId=(Get-IsolatedConsoleSessionId);SessionId=$session;AllowCurrent=$allowCurrent}
-    $target = Select-IsolatedTestSession -Sessions @(Get-IsolatedTestSessions) -User $config.targetSid @select
-    if ($target.UserSid -ne $config.targetSid) { throw "Session $($target.Id) has no registered worker in this installation." }
     $task = Get-RdpTask $config
-    $select.SessionId = $target.Id
-    $select.ConsoleSessionId = Get-IsolatedConsoleSessionId
-    $target = Select-IsolatedTestSession -Sessions @(Get-IsolatedTestSessions) -User $config.targetSid @select
-    $id = [guid]::NewGuid().ToString('N')
-    $request = [pscustomobject]@{version=1;id=$id;mode=$command;originSessionId=$identity.Session;targetSessionId=$target.Id
-        targetUserSid=$target.UserSid;targetAccount=$target.Account;allowCurrent=$allowCurrent;project=$project;suite=$suite
-        snapshot=$snapshot;overrides=[pscustomobject]$overrides;requestedAt=[DateTimeOffset]::UtcNow.ToString('o')}
-    Write-RdpJson (Join-Path $inbox "$id.json") $request
-    [Console]::Error.WriteLine("Job $id -> session $($target.Id)")
-    $receipt = @{time=[DateTimeOffset]::UtcNow.ToString('o');instance=$null;error=$null}
+    $gate = Enter-RdpLifecycle
     try {
-        $instance = $task.RunEx([string]$id,12,[int]$target.Id,[string]$target.UserSid)
-        $receipt.instance = $instance.InstanceGuid
-    } catch { $receipt.error = $_.Exception.Message }
-    Write-RdpJson (Join-Path $inbox "$id.dispatch.json") $receipt
+        $select = @{OriginSessionId=$identity.Session;ConsoleSessionId=(Get-IsolatedConsoleSessionId);SessionId=$session}
+        $target = Get-RdpSubmissionTarget $config $identity $select ($options['--desktop'] -eq 'existing')
+        if ($target.UserSid -ne $config.targetSid) { throw "Session $($target.Id) has no registered worker in this installation." }
+        $select.SessionId = $target.Id
+        $select.ConsoleSessionId = Get-IsolatedConsoleSessionId
+        $target = Select-IsolatedTestSession -Sessions @(Get-IsolatedTestSessions) -User $config.targetSid @select
+        $live = Get-RdpLiveHost (Get-RdpHostPath $config $identity)
+        $managed = $null -ne $live -and $live.session -eq $target.Id
+        if ($managed) {
+            $stop = [Threading.EventWaitHandle]::OpenExisting("Local\RdpTestRunner.Stop.$($live.token)")
+            try { if ($stop.WaitOne(0)) { throw 'The desktop is being released.' } } finally { $stop.Dispose() }
+            $refresh = [Threading.EventWaitHandle]::OpenExisting("Local\RdpTestRunner.Refresh.$($live.token)")
+            try { $null = $refresh.Set() } finally { $refresh.Dispose() }
+        }
+        $id = [guid]::NewGuid().ToString('N')
+        $request = [pscustomobject]@{version=1;id=$id;mode=$command;originSessionId=$identity.Session;targetSessionId=$target.Id
+            targetUserSid=$target.UserSid;targetAccount=$target.Account;allowCurrent=$false;project=$project;suite=$suite
+            snapshot=$snapshot;managed=$managed;overrides=[pscustomobject]$overrides;requestedAt=[DateTimeOffset]::UtcNow.ToString('o')}
+        Write-RdpJson (Join-Path $inbox "$id.json") $request
+        [Console]::Error.WriteLine("Job $id -> session $($target.Id)")
+        $receipt = @{time=[DateTimeOffset]::UtcNow.ToString('o');instance=$null;error=$null}
+        try {
+            $instance = $task.RunEx([string]$id,12,[int]$target.Id,[string]$target.UserSid)
+            $receipt.instance = $instance.InstanceGuid
+        } catch { $receipt.error = $_.Exception.Message }
+        Write-RdpJson (Join-Path $inbox "$id.dispatch.json") $receipt
+    } finally { Exit-RdpLifecycle $gate }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
         $status = Get-RdpStatus $config $request $inbox $identity.UserSid

@@ -8,8 +8,8 @@
 
 ## 使用前
 
-- 使用 Windows PowerShell 5.1。目标主机需要支持独立的交互会话，并已登录和解锁另一个 RDP 桌面。远程画面需要可绘制。只安装 Skill 无法创建第二个桌面。
-- 保留原有账号、远程桌面和 UAC 设置。运行器通过 Windows 任务计划程序按需启动，使用已登录账号的最低权限令牌，无需保存密码或启动常驻服务。
+- **v0.2.0 支持自动桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 时，可以从没有 RDP 连接的状态直接发起测试。
+- 每台电脑只需配置一次最低权限的按需计划任务。无需常驻服务。已有外部 RDP 时仍可复用。系统无法自动登录时，可选择[一次性本地配置或手动连接](skills/rdp-test-runner/references/setup.md#windows-要求额外登录时)。
 - 只登记可信的静音测试程序。桌面分离不会隔离同一账号的文件权限或音频设备。不同信任级别的项目应使用独立账号和安装目录。
 
 ## 1. 安装 Codex Skill
@@ -32,17 +32,18 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 
 已有源码时，也可以在仓库根目录运行 `.\Install-Skill.ps1`，用其返回值作为 `$kit`。安装脚本会把通用执行器一并装入 Skill。不要单独复制源码里的 `skills/rdp-test-runner` 子目录。
 
-`sessions` 在安装执行器前也能运行。确认有 `eligible=true` 的会话。没有候选时先连接独立测试桌面。Skill 始终拒绝工作会话、控制台和会话 0。换电脑时重复本节和下一节，不复制旧电脑的安装状态。
+`sessions` 在安装执行器前也能运行。没有候选时，安装执行器后可查询自动桌面条件。Skill 始终拒绝工作会话、控制台和会话 0。换电脑时重复本节和下一节，不复制旧电脑的安装状态。
 
 ## 2. 每台电脑配置一次执行器
 
-下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。已有适用执行器可直接复用，跳过 `Install-Runner.ps1`。
+下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。旧版用户请先[升级执行器](skills/rdp-test-runner/references/setup.md#从-v010-升级)，保留已有的计划任务与项目。
 
 ~~~powershell
 $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 & "$kit\scripts\runner\Install-Runner.ps1" -InstallRoot $runner -TaskName RdpTestRunner-Local -TargetUser $user -Submitter $user
+& $entry -Action desktop
 & $entry -Action probe -WaitSeconds 30
 & $entry -Action projects
 ~~~
@@ -52,6 +53,19 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 - 自选路径时，在可信 NTFS 父目录下选择全新目录。用 `-InstallRoot` 或环境变量 `RDP_TEST_RUNNER_HOME` 告诉 Skill 安装位置。目标账号必须能访问该目录。
 - 多个新版执行器对同一测试会话互斥。若旧调度器使用独占文件锁，安装时加 `-SharedLockFile` 并传入其已有的本机 `.lock` 文件。整个任务期间只读独占，冲突返回 `busy`，文件丢失则停下。
 - 只想用 PowerShell 时，在源码根目录直接运行 `.\Install-Runner.ps1`，参数相同。可跳过 Skill 安装，使用下文的原生命令。
+
+### 桌面如何创建和释放
+
+| 操作 | 行为 |
+|---|---|
+| `-Action desktop` | 只读。查看系统支持、是否可尝试创建和 `managed` 归属。 |
+| `-Action probe` 或 `-Action run` | 先复用合格的独立测试桌面。没有候选且条件满足时，在本机自动建立 1920 × 1080 子会话。 |
+| 加 `-ExistingOnly` 或指定 `-SessionId` | 仅使用已有连接，找不到合格目标就停止。 |
+| `-Action release` | 提前释放本工具创建的空闲桌面。外部登录保持原状。 |
+
+连接进程运行在非输入 Win32 桌面。测试程序通过最低权限的计划任务运行在另一个 RDP 会话，每次启动前核对账号、协议、会话和输入桌面。自动桌面连续复用，任务结束后约 60 秒空闲即注销，连接进程随之退出。请勿在其中保留未保存文件。Windows 同时只允许一个活动子会话。外部客户端的指针同步由该客户端控制。
+
+[配置与安全说明](skills/rdp-test-runner/references/setup.md#自动桌面的前提)包含可选的 Windows 普通凭据配置。同账号运行的软件也可能读取这条凭据。运行器不改系统策略，禁止在聊天或命令参数中提供密码。
 
 ## 3. 登记和运行项目
 
@@ -112,13 +126,13 @@ $cli = Join-Path $runner 'rdp-test.ps1'
 & $cli run --project desktop-sample --suite smoke --wait 60
 ~~~
 
-原生命令在显式选取当前 RDP 且清单允许 `allowCurrent` 时可在当前 RDP 运行。需要严格隔离的项目应省略该字段或设为 `false`，并通过 Skill 入口调用。
+原生命令也支持 `desktop`、`release` 与 `probe --desktop existing`。从 v0.2.0 起，即使旧清单有 `allowCurrent`，调度器和工作进程也拒绝来源会话。
 
 ## 维护
 
 - 测试程序可读取 `RDP_TEST_JOB_ID`、`RDP_TEST_SESSION_ID`、`RDP_TEST_OUTPUT`。清单的 `desktopProbe` 可在测试前检查绘制、截图与命中。用 `artifacts` 声明必须存在的输出文件。
 - 在源码根目录运行 `.\Install-Skill.ps1 -PackagePath .\rdp-test-runner.zip` 构建便携包。打包只收录指定的运行脚本、说明和许可证。
-- 升级前等全部任务结束，备份结果和自定义配置。新 Skill 不会自动升级已安装的执行器。卸载执行器时由部署者运行 `& "$runner\Remove-RunnerTask.ps1"`，会核对注册动作和活跃实例，保留快照与结果。另行移除技能目录即可取消 Codex 集成。
+- 升级前等全部任务结束，备份结果和自定义配置。新 Skill 不会自动升级已安装的执行器。卸载执行器时由部署者运行 `& "$runner\Remove-RunnerTask.ps1"`，会核对注册动作和活跃实例，保留快照与结果。另行移除技能目录。如果配置过专用凭据，请在 Windows 凭据管理器中自行移除。
 
 ### 本地回归
 
@@ -127,9 +141,10 @@ $cli = Join-Path $runner 'rdp-test.ps1'
 ~~~powershell
 .\tests\Test-JobProcess.ps1
 .\tests\Test-Worker.ps1
+.\tests\Test-AutoDesktop.ps1
 .\tests\Test-Registration.ps1
 .\tests\Test-StatusRecovery.ps1
 .\tests\Test-Skill.ps1
 ~~~
 
-`Test-InputIsolation.ps1` 需要已经登记窗口示例的独立 RDP。它统计工作桌面前台窗口及输入变化次数，不记录坐标、按键内容或窗口标题。采样本身无法确认每次输入的来源。`Test-Recovery.ps1` 和 `Test-DesktopLoss.ps1` 需要另外登记 [恢复测试清单](tests/recovery/desktop-tests.json) 并预留专用测试会话。
+`Test-DesktopHost.ps1` 在非输入桌面加载系统连接控件，不发起登录。`Test-InputIsolation.ps1` 需要已经登记窗口示例的独立 RDP。它统计工作桌面前台窗口及输入变化次数，不记录坐标、按键内容或窗口标题。采样本身无法确认每次输入的来源。`Test-Recovery.ps1` 和 `Test-DesktopLoss.ps1` 需要另外登记 [恢复测试清单](tests/recovery/desktop-tests.json) 并预留专用测试会话。

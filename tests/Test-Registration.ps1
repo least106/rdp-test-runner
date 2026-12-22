@@ -45,7 +45,7 @@ try {
     foreach ($dir in $source, $install, $config.registryRoot, $config.snapshotRoot, $inbox, (Join-Path $config.stateRoot 'jobs')) {
         [void][IO.Directory]::CreateDirectory($dir)
     }
-    foreach ($scriptName in @('Common.ps1','Session.ps1','Register-Project.ps1','rdp-test.ps1')) {
+    foreach ($scriptName in @('Common.ps1','Session.ps1','AutoDesktop.ps1','DesktopHost.cs','Register-Project.ps1','rdp-test.ps1')) {
         [IO.File]::Copy((Join-Path $runner $scriptName), (Join-Path $install $scriptName))
     }
     Write-RdpJson (Join-Path $install 'runner.json') $config
@@ -77,6 +77,15 @@ try {
             $list[0].suites.Count -eq 1 -and $list[0].suites[0] -ceq 'smoke') "Incorrect project listing: $raw"
         Require ($raw -notmatch 'Sid|snapshotRoot|arguments|executable') 'Discovery exposed internal registration details.'
         $null = Call-Cli @('projects','extra') 1
+        $null = Call-Cli @('desktop','extra') 1
+        $null = Call-Cli @('release','--session','1') 1
+        $message = Call-Cli @('probe','--desktop','unsafe') 1
+        Require ($message -like '*auto or existing*') 'Unknown desktop policy accepted.'
+        $here = [Diagnostics.Process]::GetCurrentProcess().SessionId
+        if ($here -gt 0) {
+            $message = Call-Cli @('probe','--session',"$here") 1
+            Require ($message -like '*calling session*') 'Native CLI accepted the origin.'
+        }
         Require (@([IO.Directory]::EnumerateFiles($inbox)).Count -eq 0) 'Discovery wrote to the inbox.'
     }
     Check 'invalid replacements cannot change the active registration' {

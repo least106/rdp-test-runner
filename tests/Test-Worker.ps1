@@ -44,7 +44,14 @@ function Get-IsolatedTestSessions {
     @(Row -Id 1 -Protocol 0; Row -State $state)
 }
 function Get-IsolatedConsoleSessionId { 1 }
-function Get-RdpInputDesktop { $desktopName }
+function Get-RdpInputDesktop {
+    if ($script:warmup -gt 0) {
+        $script:warmup--
+        if ($script:warmup -eq 1) { throw [ComponentModel.Win32Exception]::new(5) }
+        return 'Winlogon'
+    }
+    $desktopName
+}
 function Resolve-RdpSuite {
     param($Config, $Project, $Suite, $SubmitterSid, $Overrides)
     if ($Project -cne 'sample' -or $Suite -cne 'smoke' -or $SubmitterSid -ne $sid) { throw 'Unregistered test suite.' }
@@ -116,6 +123,26 @@ exit 0
         New-Submission; $r = Run-Submitted 'environmentFailed'
         Require ($r.error -like '*Winlogon*' -and ![IO.File]::Exists("$root\jobs\$script:job\started.json")) 'Wrong locked-desktop behavior.'
     }
+    Check 'a new child waits for Default and a pending cancellation wins during startup' {
+        $script:warmup = 2
+        New-Submission @{mode='probe';managed=$true}
+        $r = Run-Submitted 'passed'
+        Require ($r.managed -and $r.inputDesktop -eq 'Default' -and !$script:warmup) 'Startup race lost.'
+        $script:warmup = 1
+        New-Submission @{managed=$true}
+        [IO.File]::WriteAllText("$root\inbox\$sid\$script:job.cancel",'')
+        $r = Run-Submitted 'cancelled'
+        Require ($script:warmup -eq 1 -and $null -eq $r.processExitCode) 'Ignored cancellation.'
+        $script:warmup = 0
+    }
+    Check 'parent release holds the cross-session lease' {
+        $guard = [Threading.EventWaitHandle]::new($false,'ManualReset',"Global\RdpTestRunner.Desktop.7")
+        try {
+            New-Submission
+            $r = Run-Submitted 'environmentFailed'
+            Require ($r.reason -eq 'busy' -and $null -eq $r.processExitCode) 'Released desktop was admitted.'
+        } finally { $guard.Dispose() }
+    }
     Check 'probe and request replay' {
         New-Submission @{mode='probe';project=$null;suite=$null;snapshot=$null}
         $r = Run-Submitted 'passed'
@@ -124,13 +151,14 @@ exit 0
         Reject { Invoke-RdpWorker $config $script:job } '*claimed*'
         Require ($original -ceq [IO.File]::ReadAllText("$root\jobs\$script:job\result.json")) 'Replay changed a finished result.'
     }
-    Check 'old snapshot and project exclusion of current session' {
+    Check 'old snapshot and caller session are rejected even with a legacy manifest opt-in' {
         New-Submission @{snapshot='v0'}; $r = Run-Submitted 'environmentFailed'
         Require ($r.error -like '*snapshot differs*') 'Snapshot mismatch accepted.'
         New-Submission @{originSessionId=7;allowCurrent=$true}; $r = Run-Submitted 'environmentFailed'
         Require ($r.error -like '*separate dispatching*') 'Project current-session rule was ignored.'
         $allowCurrent = $true
-        New-Submission @{originSessionId=7;allowCurrent=$true}; $r = Run-Submitted 'passed'
+        New-Submission @{originSessionId=7;allowCurrent=$true}; $r = Run-Submitted 'environmentFailed'
+        Require ($r.error -like '*separate dispatching*' -and !$r.processExitCode) 'Legacy current session ran a suite.'
     }
     Check 'concurrent worker is busy and a subsequent submission can enter' {
         $lock = Enter-RdpDesktop $root 7

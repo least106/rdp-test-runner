@@ -51,7 +51,7 @@ function New-RunnerDirectory([string]$Path, [string[]]$Writers, [string]$InboxOw
 }
 
 New-RunnerDirectory $root @()
-foreach ($file in 'Common.ps1','Session.ps1','Worker.ps1','WorkerSupport.ps1','JobProcess.cs','rdp-test.ps1','Register-Project.ps1','Remove-RunnerTask.ps1') {
+foreach ($file in 'Common.ps1','Session.ps1','AutoDesktop.ps1','DesktopHost.cs','Worker.ps1','WorkerSupport.ps1','JobProcess.cs','rdp-test.ps1','Register-Project.ps1','Remove-RunnerTask.ps1') {
     [IO.File]::Copy((Join-Path $PSScriptRoot $file), (Join-Path $root $file))
 }
 $probe = Join-Path $root 'probe'
