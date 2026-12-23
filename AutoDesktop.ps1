@@ -1,6 +1,22 @@
 #requires -Version 5.1
-# Dot-sourced by the CLI. The only other entry point is the private STA viewer.
-param([ValidatePattern('^[0-9a-f]{32}$')][string]$HostToken, [switch]$CheckOnly)
+# CLI and provisioning helpers. The private viewer runs in a separate .NET process.
+function New-RdpDesktopBinary([string]$Destination) {
+    if ([IO.File]::Exists($Destination)) { throw "Refusing to overwrite $Destination" }
+    . "$PSScriptRoot\Session.ps1"
+    $provider = [Microsoft.CSharp.CSharpCodeProvider]::new()
+    $settings = [CodeDom.Compiler.CompilerParameters]::new()
+    $settings.GenerateExecutable = $true
+    $settings.OutputAssembly = $Destination
+    $settings.CompilerOptions = '/target:winexe /optimize+ /warnaserror+'
+    $settings.ReferencedAssemblies.AddRange([string[]]@('System.dll','System.Core.dll','System.Drawing.dll',
+        'System.Windows.Forms.dll','System.Runtime.Serialization.dll','System.Xml.dll'))
+    try {
+        $sources = [string[]]@((Get-IsolatedTestSessionSource),[IO.File]::ReadAllText("$PSScriptRoot\DesktopHost.cs"),
+            [IO.File]::ReadAllText("$PSScriptRoot\HostMain.cs"))
+        $built = $provider.CompileAssemblyFromSource($settings,$sources)
+        if ($built.NativeCompilerReturnValue -ne 0) { throw ($built.Output -join [Environment]::NewLine) }
+    } finally { $provider.Dispose() }
+}
 
 function Get-RdpTask($Config) {
     $service = New-Object -ComObject Schedule.Service
@@ -66,6 +82,56 @@ function Test-RdpAutoOrigin($Config, $Identity) {
         $origin[0].UserSid -eq $Identity.UserSid)
 }
 
+# A new same-user login can launch single-instance apps on the console.
+# Check only executable names. Never change tasks or forward their command lines.
+function Get-RdpLogonProgram($Task, [string]$Sid, [hashtable]$Running) {
+    if (!$Task.Enabled) { return }
+    $def = $Task.Definition
+    if ($def.Principal.LogonType -notin 3,6) { return }
+    $applicable = $false
+    foreach ($trigger in $def.Triggers) {
+        if (!$trigger.Enabled -or $trigger.Type -ne 9) { continue }
+        if (!$trigger.UserId -or (Get-RdpSid $trigger.UserId) -eq $Sid) { $applicable = $true; break }
+    }
+    if (!$applicable) { return }
+    foreach ($action in $def.Actions) {
+        if ($action.Type -ne 0 -or !$action.Path) { continue }
+        $path = [Environment]::ExpandEnvironmentVariables($action.Path).Trim().Trim('"')
+        $name = [IO.Path]::GetFileNameWithoutExtension($path)
+        if ($Running.ContainsKey($name)) { $name }
+    }
+}
+
+# Wallpaper Engine normally registers a direct executable in the user's Run key.
+# A per-connection start program is only a request; Explorer may still start it.
+function Get-RdpWallpaperConflict([string]$Command, [hashtable]$Running) {
+    if (!$Running.ContainsKey('wallpaper64') -and !$Running.ContainsKey('wallpaper32')) { return }
+    if ($Command -match '^\s*"?[^"]*\\(wallpaper(?:32|64))\.exe"?(?:\s|$)') { $Matches[1] }
+}
+
+function Get-RdpLogonConflicts($Identity) {
+    $running = @{}
+    foreach ($process in Get-Process) {
+        if ($process.SessionId -eq $Identity.Session) { $running[$process.ProcessName] = $true }
+    }
+    $run = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
+    if ($run) {
+        try { Get-RdpWallpaperConflict ($run.GetValue('WallpaperEngine')) $running }
+        finally { $run.Dispose() }
+    }
+    $service = New-Object -ComObject Schedule.Service
+    $service.Connect()
+    $folders = [Collections.Stack]::new()
+    $folders.Push($service.GetFolder('\'))
+    while ($folders.Count) {
+        $folder = $folders.Pop()
+        foreach ($task in $folder.GetTasks(1)) { Get-RdpLogonProgram $task $Identity.UserSid $running }
+        foreach ($sub in $folder.GetFolders(0)) {
+            if ($sub.Path -ne '\Microsoft') { $folders.Push($sub) }
+        }
+    }
+}
+
 function Get-RdpDesktopInfo($Config, $Identity) {
     Initialize-RdpHost
     $enabled = [RdpTest.ChildSession]::Enabled()
@@ -73,16 +139,20 @@ function Get-RdpDesktopInfo($Config, $Identity) {
     $live = Get-RdpLiveHost (Get-RdpHostPath $Config $Identity)
     $reserved = $id -gt 0 -and !(Get-IsolatedTestSessions | Where-Object Id -eq $id) -and [RdpTest.ChildSession]::Reserved($id)
     $owned = $null -ne $live -and $id -gt 0 -and $live.session -eq $id -and $Config.targetSid -eq $Identity.UserSid
+    $vacant = $enabled -and ($id -eq -1 -or $reserved) -and !$live -and (Test-RdpAutoOrigin $Config $Identity)
+    $conflicts = @(if ($vacant) { Get-RdpLogonConflicts $Identity | Sort-Object -Unique })
     [pscustomobject]@{enabled=$enabled; originSessionId=$Identity.Session; childSessionId=$id; reserved=$reserved; managed=$owned
-        idleSeconds=$(if ($owned) { $live.idleSeconds } else { $null }); canCreate=($enabled -and ($id -eq -1 -or $reserved) -and !$live -and
-            (Test-RdpAutoOrigin $Config $Identity))}
+        viewerPid=$(if ($owned) { $live.viewerPid } else { $null }); shell=$(if ($owned) { $live.shell } else { $null })
+        idleSeconds=$(if ($owned) { $live.idleSeconds } else { $null }); logonConflicts=$conflicts
+        canCreate=($vacant -and !$conflicts.Count)}
 }
 
-function Start-RdpPrivateViewer($Config, $Identity, [switch]$Check) {
+function Start-RdpPrivateViewer($Config, $Identity, [switch]$Check, [string]$CheckRoot) {
     Initialize-RdpHost
     $nonce = [guid]::NewGuid().ToString('N')
     $path = if ($Check) { Join-Path ([IO.Path]::GetTempPath()) "$nonce.check" } else { Get-RdpHostPath $Config $Identity }
-    $process = [RdpTest.PrivateViewer]::new($PSScriptRoot, $nonce, $Check.IsPresent)
+    $binaryRoot = if ($Check -and $CheckRoot) { $CheckRoot } else { $PSScriptRoot }
+    $process = [RdpTest.PrivateViewer]::new($binaryRoot, $nonce, $Check.IsPresent)
     try {
         $timer = [Diagnostics.Stopwatch]::StartNew()
         while ($timer.Elapsed.TotalSeconds -lt 45) {
@@ -105,13 +175,26 @@ function Start-RdpPrivateViewer($Config, $Identity, [switch]$Check) {
     }
 }
 
-function Get-RdpSubmissionTarget($Config,$Identity,$Selection,[bool]$ExistingOnly) {
+function Get-RdpSubmissionTarget($Config,$Identity,$Selection,[bool]$ExistingOnly,[bool]$ManagedOnly=$false) {
     $rows = @(Get-IsolatedTestSessions)
     # Never replace an ambiguous, explicitly selected or unverifiable desktop.
     $present = @($rows | Where-Object { $_.Id -gt 0 -and $_.Id -ne $Identity.Session -and
         $_.State -eq 0 -and ($_.Error -or ($_.Protocol -eq 2 -and $_.UserSid -eq $Config.targetSid)) })
-    if (!$ExistingOnly -and $Selection.SessionId -eq -1 -and !$present.Count -and $Identity.UserSid -eq $Config.targetSid) {
+    $info = $null
+    if ($ManagedOnly) {
+        if ($ExistingOnly -or $Selection.SessionId -ne -1) { throw 'Invalid managed desktop selection.' }
         $info = Get-RdpDesktopInfo $Config $Identity
+        if ($info.managed) {
+            $Selection.SessionId = $info.childSessionId
+        } elseif ($present.Count -or $Identity.UserSid -ne $Config.targetSid) {
+            throw 'Managed test desktop unavailable. Existing RDP sessions were left untouched.'
+        }
+    }
+    if (!$ExistingOnly -and $Selection.SessionId -eq -1 -and !$present.Count -and $Identity.UserSid -eq $Config.targetSid) {
+        if (!$info) { $info = Get-RdpDesktopInfo $Config $Identity }
+        if ($info.logonConflicts.Count) {
+            throw "New login blocked to protect the console. Potential startup conflicts: $($info.logonConflicts -join ', '). Use a dedicated existing test desktop."
+        }
         if (!$info.canCreate) {
             throw "No safe automatic desktop (enabled=$($info.enabled), child=$($info.childSessionId)). Use an active independent RDP or check child-session support and the console identity."
         }
@@ -119,6 +202,10 @@ function Get-RdpSubmissionTarget($Config,$Identity,$Selection,[bool]$ExistingOnl
         $Selection.SessionId = $made.session
         $Selection.ConsoleSessionId = Get-IsolatedConsoleSessionId
         $rows = @(Get-IsolatedTestSessions)
+    }
+    if ($ManagedOnly) {
+        $info = Get-RdpDesktopInfo $Config $Identity
+        if (!$info.managed -or $info.childSessionId -ne $Selection.SessionId) { throw 'Managed desktop ownership changed.' }
     }
     Select-IsolatedTestSession -Sessions $rows -User $Config.targetSid @Selection
 }
@@ -147,112 +234,4 @@ function Stop-RdpManagedDesktop($Config,$Identity,$Task) {
         if ($last.state -eq 'error') { throw $last.error }
     } while ($timer.Elapsed.TotalSeconds -lt 25)
     throw 'Release not confirmed. Check desktop and sessions before retrying.'
-}
-
-function Invoke-RdpHostLoop($Viewer,$Config,$Identity,$Task,$Stop,$Refresh,$Record,$Path) {
-    $info = Get-RdpDesktopInfo $Config $Identity
-    if (!$info.canCreate) { throw 'Child session unavailable at connect time.' }
-    $viewer.ConnectChild($info.childSessionId)
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    while ($clock.Elapsed.TotalSeconds -lt 32) {
-        $viewer.Pump()
-        if ($viewer.LoggedIn) {
-            $child = [RdpTest.ChildSession]::Id()
-            $rows = @(Get-IsolatedTestSessions)
-            if ($child -gt 0 -and ($rows | Where-Object { $_.Id -eq $child -and $_.State -eq 0 -and $_.UserSid })) {
-                $target = Select-IsolatedTestSession -Sessions $rows -User $Config.targetSid -SessionId $child -OriginSessionId $Identity.Session -ConsoleSessionId (Get-IsolatedConsoleSessionId)
-                $viewer.Claim($target.Id)
-                $Record.session = $child
-                $Record.state = 'ready'
-                Write-RdpJson $Path $Record -Replace:([IO.File]::Exists($Path))
-                break
-            }
-        }
-        Start-Sleep -Milliseconds 40
-    }
-    if ($Record.state -ne 'ready') { throw 'Windows did not complete an isolated child login in 32 seconds.' }
-    $clock.Restart()
-    $poll = [Diagnostics.Stopwatch]::StartNew()
-    while ($true) {
-        $viewer.Pump()
-        Start-Sleep -Milliseconds 40
-        if ($poll.ElapsedMilliseconds -lt 400) { continue }
-        $poll.Restart()
-        if (!$viewer.Live($child)) { throw 'Lost the original RDP connection. No logoff requested.' }
-        if ($Refresh.WaitOne(0) -or (Test-RdpTaskBusy $Task)) { $clock.Restart() }
-        if (!$Stop.WaitOne(0) -and $clock.Elapsed.TotalSeconds -lt $Record.idleSeconds) { continue }
-        $gate = Enter-RdpLifecycle 0
-        if (!$gate) { continue }
-        $guard = $lock = $shared = $null
-        try {
-            # Serialize idle expiry with submission and acquire the same leases as the worker.
-            if ($Refresh.WaitOne(0) -or (Test-RdpTaskBusy $Task)) { $clock.Restart(); continue }
-            $created = $false
-            $guard = [Threading.EventWaitHandle]::new($false,'ManualReset',"Global\RdpTestRunner.Desktop.$child",[ref]$created)
-            if (!$created) { $clock.Restart(); continue }
-            try {
-                $lock = [IO.File]::Open((Join-Path $Config.stateRoot "desktops\$child.lock"),'OpenOrCreate','ReadWrite','None')
-                if ($Config.sharedLockFile) { $shared = [IO.File]::Open($Config.sharedLockFile,'Open','Read','None') }
-            } catch [IO.IOException] {
-                if (($_.Exception.HResult -band 65535) -notin 32,33) { throw }
-                $clock.Restart()
-                continue
-            }
-            $null = Select-IsolatedTestSession -Sessions @(Get-IsolatedTestSessions) -User $Config.targetSid -SessionId $child -OriginSessionId $Identity.Session -ConsoleSessionId (Get-IsolatedConsoleSessionId)
-            $viewer.ReleaseChild()
-            $clock.Restart()
-            do {
-                [Windows.Forms.Application]::DoEvents()
-                Start-Sleep -Milliseconds 100
-                if ([RdpTest.ChildSession]::Id() -ne $child -and !(Get-IsolatedTestSessions | Where-Object Id -eq $child)) {
-                    $Record.state = 'released'
-                    Write-RdpJson $Path $Record -Replace
-                    return
-                }
-            } while ($clock.Elapsed.TotalSeconds -lt 18)
-            throw 'Windows did not confirm child logoff.'
-        } finally {
-            if ($shared) { $shared.Dispose() }
-            if ($lock) { $lock.Dispose() }
-            if ($guard) { $guard.Dispose() }
-            Exit-RdpLifecycle $gate
-        }
-    }
-}
-
-if ($HostToken) {
-    $ErrorActionPreference = 'Stop'
-    . "$PSScriptRoot\Common.ps1"
-    . "$PSScriptRoot\Session.ps1"
-    $record = [ordered]@{token=$HostToken;state='starting';session=-1;idleSeconds=60;error=$null}
-    $path = Join-Path ([IO.Path]::GetTempPath()) "$HostToken.check"
-    $viewer = $stop = $refresh = $null
-    try {
-        if (!$CheckOnly) {
-            $config = Get-RdpConfiguration
-            $identity = Get-RdpExecutionIdentity
-            $path = Get-RdpHostPath $config $identity
-            $task = Get-RdpTask $config
-        }
-        Initialize-RdpHost
-        [RdpTest.PrivateViewer]::Check($HostToken)
-        $viewer = [RdpTest.Viewer]::new($HostToken)
-        if ($CheckOnly) {
-            $record.state = 'checked'
-            Write-RdpJson $path $record
-        } else {
-            $stop = [Threading.EventWaitHandle]::new($false,'ManualReset',"Local\RdpTestRunner.Stop.$HostToken")
-            $refresh = [Threading.EventWaitHandle]::new($false,'AutoReset',"Local\RdpTestRunner.Refresh.$HostToken")
-            Invoke-RdpHostLoop $viewer $config $identity $task $stop $refresh $record $path
-        }
-    } catch {
-        $record.state = 'error'
-        $record.error = "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
-        Write-RdpJson $path $record -Replace:([IO.File]::Exists($path))
-        exit 1
-    } finally {
-        if ($refresh) { $refresh.Dispose() }
-        if ($stop) { $stop.Dispose() }
-        if ($viewer) { $viewer.Dispose() }
-    }
 }

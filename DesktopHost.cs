@@ -61,11 +61,9 @@ namespace RdpTest {
         }
         public PrivateViewer(string directory, string token, bool checkOnly) {
             var name = "RdpTest-" + Guid.ParseExact(token, "N").ToString("N");
-            var shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-            var script = Path.Combine(Path.GetFullPath(directory), "AutoDesktop.ps1");
-            if (!File.Exists(script) || script.Contains("\"")) throw new ArgumentException("Invalid host path.");
-            var args = new StringBuilder("\"" + shell + "\" -Sta -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
-                script + "\" -HostToken " + token + (checkOnly ? " -CheckOnly" : ""));
+            string shell = Path.Combine(Path.GetFullPath(directory), "RdpDesktop.exe");
+            if (!File.Exists(shell) || shell.Contains("\"")) throw new InvalidOperationException("Install or update the local desktop host first.");
+            var args = new StringBuilder("\"" + shell + "\" " + (checkOnly ? "--check " : "--host ") + token);
             // READOBJECTS | CREATEWINDOW | CREATEMENU | WRITEOBJECTS. No switch requested.
             desktop = CreateDesktop(name, IntPtr.Zero, IntPtr.Zero, 0, 0x87, IntPtr.Zero);
             if (desktop == IntPtr.Zero) throw new Win32Exception();
@@ -262,7 +260,8 @@ SOFTWARE.
             catch (Exception ex) { throw new InvalidOperationException(name + ": " + ex.GetBaseException().Message, ex); }
         }
         void Call(string name) { client.GetType().InvokeMember(name, BindingFlags.InvokeMethod, null, client, null); }
-        public Viewer(string hostToken) {
+        public Viewer(string hostToken) : this(hostToken, null) {}
+        internal Viewer(string hostToken, string initialProgram) {
             token = hostToken;
             PrivateViewer.Check(token);
             ShowInTaskbar = false;
@@ -297,6 +296,10 @@ SOFTWARE.
                 "RedirectDrives", "RedirectPrinters", "RedirectPorts", "RedirectSmartCards", "AudioCaptureRedirectionMode" })
                 Set(advanced, key, false);
             var secured = Get(client, "SecuredSettings2");
+            if (!String.IsNullOrEmpty(initialProgram)) {
+                // Per-connection request only. Windows policy may keep the usual shell.
+                Set(secured, "StartProgram", initialProgram);
+            }
             Set(secured, "KeyboardHookMode", 0);
             Set(secured, "AudioRedirectionMode", 2);
             var prompts = (Prompts)client;
@@ -307,6 +310,11 @@ SOFTWARE.
             object yes = true;
             ((Extended)client).Set("ConnectToChildSession", ref yes);
             ((Extended)client).Set("IgnoreCursors", ref yes);
+            // On supporting hosts, share the loopback frame buffer instead of copying it.
+            try { ((Extended)client).Set("EnableFrameBufferRedirection", ref yes); }
+            catch (COMException error) {
+                if (error.ErrorCode != unchecked((int)0x80070057) && error.ErrorCode != unchecked((int)0x80004001)) throw;
+            }
             CheckMode();
         }
         void CheckMode() {

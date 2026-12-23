@@ -1,8 +1,7 @@
 # Shared, read-only WTS discovery and fail-closed execution guard (Windows PowerShell 5.1).
 # A station's display name and the current USERNAME environment variable are not identities.
-function Initialize-IsolatedTestSessionApi {
-    if ('RdpTest.TestSessionApi' -as [type]) { return }
-    Add-Type -TypeDefinition '
+function Get-IsolatedTestSessionSource {
+    return '
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -119,7 +118,12 @@ namespace RdpTest {
             } finally { if (data != IntPtr.Zero) WTSFreeMemory(data); }
         }
     }
-}' -ErrorAction Stop
+}'
+}
+
+function Initialize-IsolatedTestSessionApi {
+    if ('RdpTest.TestSessionApi' -as [type]) { return }
+    Add-Type -TypeDefinition (Get-IsolatedTestSessionSource) -ErrorAction Stop
 }
 
 function Get-IsolatedTestSessions {

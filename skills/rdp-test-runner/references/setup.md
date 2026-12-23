@@ -24,9 +24,11 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
 从工作电脑的本地控制台用普通权限调用。自动模式要求执行账号与当前账号相同，Windows 支持并已启用[子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions)，本机远程桌面服务和系统 RDP ActiveX 控件可用。只支持本机。无需新增常驻服务、客户端安装包或测试账号。
 
-- `-Action desktop` 只读查询。`enabled` 表示系统功能已开启，`canCreate` 表示来源和空闲条件符合，登录与绘制仍须实测。`childSessionId=-1` 表示没有编号。`reserved=true` 表示 Windows 保留了未登录的编号，未发现对应会话。不要自行按编号注销。
+- `-Action desktop` 只读查询。`enabled` 表示系统功能已开启，`canCreate` 表示来源、空闲条件和启动检查通过，登录与绘制仍须实测。`childSessionId=-1` 表示没有编号。`reserved=true` 表示 Windows 保留了未登录的编号，未发现对应会话。不要自行按编号注销。
 - 若 `enabled=false`，请由电脑管理员按本机策略决定是否使用 [WTSEnableChildSessions](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsenablechildsessions) 启用。启用后可能需重新登录父会话。运行器不会改远程桌面、注册表、防火墙或凭据保护设置。也可继续连接独立测试 RDP，传 `-ExistingOnly`。
-- `probe` 与 `run` 优先复用合格的测试会话。Windows 同时只支持一个活动子会话。未指定会话且不存在可用目标时才尝试创建。多个候选用 `-SessionId` 明确选择。来自其他客户端的连接由原客户端管理，操作者需确认它专用于测试且不会转发鼠标移动。
+- v0.2.1 的 `probe` 与 `run` 默认只复用本工具创建的桌面，空闲时可自动创建。Windows 同时只支持一个活动子会话。已有外部连接时，仅在确认专用于测试且不会转发鼠标移动后，在两个命令上都指定 `-SessionId`。仅有一个确定的专用会话时也可以显式使用 `-ExistingOnly`。
+- 新登录前检查两类风险。检查器会比对工作会话的进程名与当前账号可见的、在 Microsoft 目录以外的交互式登录任务，也会检查当前用户的 `Run\WallpaperEngine` 与已运行的壁纸引擎。发现重名时，`logonConflicts` 给出程序名，`canCreate=false` 阻止新登录。该检查可能误报，无法覆盖脚本间接启动、服务、组任务或检查后发生的变更。不要为绕过检查而关闭用户程序或改启动配置。
+- 安装时使用 .NET Framework 的本地编译器生成 `RdpDesktop.exe`，仅在维持连接时运行。工具申请用最小启动程序代替常规桌面。用 `-Action desktop` 查看 `viewerPid` 和 `shell`。值为 `minimal` 表示已收到该程序的启动信号，`system` 表示未确认，Windows 仍可能启动资源管理器与登录项。两种情况下系统登录任务都可能运行，不承诺账号隔离。
 - `managed=true` 表示当前安装持有连接。任务运行时保持连接，任务结束后空闲约 60 秒自动注销。要提前释放，确认所有任务结束后执行 `& $entry -Action release`。只对工具本次创建且身份仍匹配的空闲连接有效。不要在自动桌面进行日常工作或保留未保存文件。
 - 连接窗口运行在非输入 Win32 桌面，禁用焦点捕获、鼠标指针同步、剪贴板、磁盘和音频重定向。测试进程仍在另一个真实 RDP 会话内运行。此隔离不限制同账号文件访问。没有合格会话时会报错。
 
@@ -40,9 +42,9 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
 这项配置是可选的。存在该条目时，专用连接进程优先使用它，只接受当前账号和本机子会话。**同一用户身份运行的其他软件也可能读取普通凭据。** 不接受该风险时，保留手动连接方式。要撤销此设置，在凭据管理器中删除该条目。卸载、换机或更改密码后也应检查该条目。
 
-### 从 v0.1.0 升级
+### 从 v0.1.0 或 v0.2.0 升级
 
-等任务结束，备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，保留原安装目录、计划任务、项目和历史结果。
+等所有任务结束、自动桌面释放，备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，保留原安装目录、计划任务、项目和历史结果。更新 Skill 时也要更新执行器。新版 Skill 默认传 `--desktop managed`，旧版命令行会拒绝该选项。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'

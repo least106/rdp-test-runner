@@ -80,7 +80,9 @@ try {
         $null = Call-Cli @('desktop','extra') 1
         $null = Call-Cli @('release','--session','1') 1
         $message = Call-Cli @('probe','--desktop','unsafe') 1
-        Require ($message -like '*auto or existing*') 'Unknown desktop policy accepted.'
+        Require ($message -like '*managed, auto or existing*') 'Unknown desktop policy accepted.'
+        $message = Call-Cli @('probe','--desktop','managed','--session','9') 1
+        Require ($message -like '*Cannot combine*') 'Managed selection allowed an arbitrary session.'
         $here = [Diagnostics.Process]::GetCurrentProcess().SessionId
         if ($here -gt 0) {
             $message = Call-Cli @('probe','--session',"$here") 1

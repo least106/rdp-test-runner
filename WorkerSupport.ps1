@@ -158,6 +158,15 @@ function Wait-RdpInitialDesktop($Context) {
 function Assert-RdpRunReady($Context) {
     Assert-RdpRunPending $Context
     $live = Assert-RdpLiveDesktop $Context.Request $Context.JobId $Context.Identity $Context.SubmitterSid
+    if ($Context.Request.managed) {
+        $token = $Context.Request.ownerToken
+        $owner = $null
+        $name = "Global\RdpTestRunner.Managed.$($Context.Identity.Session).$token"
+        if ($token -isnot [string] -or $token -cnotmatch '^[0-9a-f]{32}$' -or
+            ![Threading.EventWaitHandle]::TryOpenExisting($name,[ref]$owner)) { throw 'Managed viewer is no longer live.' }
+        try { if (!$owner.WaitOne(0)) { throw 'Managed viewer is no longer live.' } }
+        finally { $owner.Dispose() }
+    }
     # WTS and account lookups can outlast the remaining budget.
     Assert-RdpRunPending $Context
     return $live

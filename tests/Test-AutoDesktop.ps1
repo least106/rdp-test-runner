@@ -32,19 +32,49 @@ $rows = @((Row 1 2))
 Require (!(Test-RdpAutoOrigin $config $caller)) 'Nested RDP was accepted.'
 'PASS automatic startup requires an active matching non-elevated console identity'
 
+$action = @{Type=0;Path='"C:\Example Apps\FanControl.exe"'}
+$trigger = @{Type=9;Enabled=$true;UserId=''}
+$definition = @{Principal=@{LogonType=3};Triggers=@($trigger);Actions=@($action)}
+$job = @{Enabled=$true;Definition=$definition}
+$running = @{FanControl=$true}
+Require ((Get-RdpLogonProgram $job $sid $running) -eq 'FanControl') 'Missed an all-users interactive logon task.'
+Require (!(Get-RdpLogonProgram $job $sid @{})) 'Reported an absent console app.'
+$trigger.UserId = $other
+Require (!(Get-RdpLogonProgram $job $sid $running)) 'Reported a different target account.'
+$trigger.UserId = $sid
+Require ((Get-RdpLogonProgram $job $sid $running) -eq 'FanControl') 'Missed a same-user task.'
+$definition.Principal.LogonType = 5
+Require (!(Get-RdpLogonProgram $job $sid $running)) 'Service task blocked a login.'
+$definition.Principal.LogonType = 3
+$trigger.Enabled = $false
+Require (!(Get-RdpLogonProgram $job $sid $running)) 'Disabled trigger blocked a login.'
+$trigger.Enabled = $true
+$trigger.Type = 1
+Require (!(Get-RdpLogonProgram $job $sid $running)) 'Timer blocked a login.'
+'PASS logon checks use active interactive triggers, target SID and console apps'
+
+$silent = '"C:\Example Apps\wallpaper64.exe" -silent'
+Require ((Get-RdpWallpaperConflict $silent @{wallpaper64=$true}) -eq 'wallpaper64') 'Missed 64-bit wallpaper startup.'
+Require ((Get-RdpWallpaperConflict 'C:\Apps\wallpaper32.exe -silent' @{wallpaper32=$true}) -eq 'wallpaper32') 'Missed 32-bit startup.'
+Require (!(Get-RdpWallpaperConflict $silent @{})) 'Wallpapers on another desktop affected this login.'
+Require (!(Get-RdpWallpaperConflict 'C:\Apps\wallpaper64.exe.other' @{wallpaper64=$true})) 'Unrelated file blocked.'
+Require (!(Get-RdpWallpaperConflict '' @{wallpaper64=$true})) 'Missing startup value blocked a login.'
+'PASS wallpaper conflicts need both an autorun and a running console instance'
+
 $attempts = 0
 $allowed = $true
 function Get-RdpDesktopInfo {
-    [pscustomobject]@{canCreate=$allowed;enabled=$allowed;childSessionId=-1;managed=$script:managed}
+    [pscustomobject]@{canCreate=($allowed -and !$script:risks.Count);logonConflicts=$script:risks;enabled=$allowed;childSessionId=$(if ($script:managed) { 9 } else { -1 });managed=$script:managed}
 }
 function Start-RdpPrivateViewer {
     $script:attempts++
+    $script:managed = !$script:lost
     $script:rows = @($console,(Row 9 2 $afterLogin))
     [pscustomobject]@{session=9}
 }
-function Submit([int]$Id=-1,[bool]$Existing=$false) {
+function Submit([int]$Id=-1,[bool]$Existing=$false,[switch]$ManagedOnly) {
     $filter = @{SessionId=$Id;OriginSessionId=1;ConsoleSessionId=1}
-    Get-RdpSubmissionTarget $config $caller $filter $Existing
+    Get-RdpSubmissionTarget $config $caller $filter $Existing $ManagedOnly.IsPresent
 }
 $rows = @($console,(Row 7))
 Require ((Submit).Id -eq 7) 'Existing session not reused.'
@@ -74,6 +104,29 @@ $rows = @($console)
 $afterLogin = $sid
 Require ((Submit).Id -eq 9 -and (Submit).Id -eq 9 -and $attempts -eq 2) 'Login validation or reuse failed.'
 'PASS new child identity is rechecked and subsequent runs reuse it'
+
+$managed = $false
+$rows = @($console,(Row 7))
+Reject { Submit -ManagedOnly } '*untouched*'
+Reject { Submit -ManagedOnly -Id 7 } '*Invalid managed*'
+Require ($attempts -eq 2) 'Launched over an existing user session.'
+$rows = @($console)
+$risks = @('FanControl')
+Reject { Submit -ManagedOnly } '*blocked*FanControl*'
+Reject { Submit } '*blocked*FanControl*'
+Require ($attempts -eq 2) 'Connected on a logon conflict.'
+$risks = @()
+$lost = $true
+Reject { Submit -ManagedOnly } '*ownership changed*'
+$rows = @($console)
+$lost = $false
+Require ((Submit -ManagedOnly).Id -eq 9) 'Managed creation failed.'
+$rows += Row 7
+$risks = @('FanControl')
+Require ((Submit -ManagedOnly).Id -eq 9 -and $attempts -eq 4) 'Managed reuse selected a foreign session.'
+$rows = @($console,(Row 7))
+Reject { Submit -ManagedOnly } '*No eligible*'
+'PASS managed-only dispatch refuses external, vanished or replaced child sessions'
 
 $nonce = [guid]::NewGuid().ToString('N')
 $path = Join-Path ([IO.Path]::GetTempPath()) "$nonce.test.json"

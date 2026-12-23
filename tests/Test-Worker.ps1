@@ -125,8 +125,13 @@ exit 0
     }
     Check 'a new child waits for Default and a pending cancellation wins during startup' {
         $script:warmup = 2
-        New-Submission @{mode='probe';managed=$true}
-        $r = Run-Submitted 'passed'
+        $token = [guid]::NewGuid().ToString('N')
+        $viewer = [Threading.EventWaitHandle]::new($true,'ManualReset',"Global\RdpTestRunner.Managed.7.$token")
+        try {
+            New-Submission @{mode='probe';managed=$true;ownerToken=$token}
+            $r = Run-Submitted 'passed'
+        } finally { $viewer.Dispose() }
+
         Require ($r.managed -and $r.inputDesktop -eq 'Default' -and !$script:warmup) 'Startup race lost.'
         $script:warmup = 1
         New-Submission @{managed=$true}
@@ -134,6 +139,17 @@ exit 0
         $r = Run-Submitted 'cancelled'
         Require ($script:warmup -eq 1 -and $null -eq $r.processExitCode) 'Ignored cancellation.'
         $script:warmup = 0
+    }
+    Check 'missing viewer and stale or cross-session ownership cannot launch a suite' {
+        $token = [guid]::NewGuid().ToString('N')
+        $other = [Threading.EventWaitHandle]::new($true,'ManualReset',"Global\RdpTestRunner.Managed.8.$token")
+        try {
+            foreach ($value in @('', 'bad', $token)) {
+                New-Submission @{managed=$true;ownerToken=$value}
+                $r = Run-Submitted 'environmentFailed'
+                Require ($r.error -like '*no longer live*' -and $null -eq $r.processExitCode) 'Managed job ran without its viewer.'
+            }
+        } finally { $other.Dispose() }
     }
     Check 'parent release holds the cross-session lease' {
         $guard = [Threading.EventWaitHandle]::new($false,'ManualReset',"Global\RdpTestRunner.Desktop.7")

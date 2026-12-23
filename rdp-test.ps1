@@ -10,7 +10,7 @@ function Write-RdpReply($Value) { ConvertTo-Json -InputObject $Value -Depth 10 }
 try {
     $command = $args[0]
     if ($command -notin 'sessions','projects','desktop','release','probe','run','status','cancel') {
-        throw 'Usage: rdp-test sessions | projects | desktop | release | probe [--session N] [--desktop auto|existing] | run --project NAME|MANIFEST --suite NAME [--session N] [--wait SECONDS] [--set NAME=VALUE] | status ID | cancel ID'
+        throw 'Usage: rdp-test sessions | projects | desktop | release | probe [--session N] [--desktop managed|existing|auto] | run --project NAME|MANIFEST --suite NAME [--session N] [--wait SECONDS] [--set NAME=VALUE] | status ID | cancel ID'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -83,11 +83,13 @@ try {
             $options[$key] = $value
         }
     }
-    if ($options.ContainsKey('--desktop') -and $options['--desktop'] -cnotin 'auto','existing') { throw 'Expected --desktop auto or existing.' }
+    if ($options.ContainsKey('--desktop') -and $options['--desktop'] -cnotin 'managed','auto','existing') { throw 'Expected --desktop managed, auto or existing.' }
     $waitSeconds = 1800
     if ($options.ContainsKey('--wait') -and (-not [int]::TryParse($options['--wait'],[ref]$waitSeconds) -or $waitSeconds -lt 0)) { throw 'Invalid wait duration.' }
     $session = -1
     if ($options.ContainsKey('--session') -and (-not [int]::TryParse($options['--session'],[ref]$session) -or $session -le 0)) { throw 'Invalid explicit session ID.' }
+    $managedOnly = $options['--desktop'] -eq 'managed' -or (!$options.ContainsKey('--desktop') -and $session -eq -1)
+    if ($managedOnly -and $session -ne -1) { throw 'Cannot combine --desktop managed with --session.' }
     $project = $null
     $suite = $null
     $snapshot = $null
@@ -108,14 +110,17 @@ try {
     $gate = Enter-RdpLifecycle
     try {
         $select = @{OriginSessionId=$identity.Session;ConsoleSessionId=(Get-IsolatedConsoleSessionId);SessionId=$session}
-        $target = Get-RdpSubmissionTarget $config $identity $select ($options['--desktop'] -eq 'existing')
+        $target = Get-RdpSubmissionTarget $config $identity $select ($options['--desktop'] -eq 'existing') $managedOnly
         if ($target.UserSid -ne $config.targetSid) { throw "Session $($target.Id) has no registered worker in this installation." }
         $select.SessionId = $target.Id
         $select.ConsoleSessionId = Get-IsolatedConsoleSessionId
         $target = Select-IsolatedTestSession -Sessions @(Get-IsolatedTestSessions) -User $config.targetSid @select
         $live = Get-RdpLiveHost (Get-RdpHostPath $config $identity)
         $managed = $null -ne $live -and $live.session -eq $target.Id
+        if ($managedOnly -and !$managed) { throw 'The managed viewer is no longer available.' }
+        $ownerToken = $null
         if ($managed) {
+            $ownerToken = $live.token
             $stop = [Threading.EventWaitHandle]::OpenExisting("Local\RdpTestRunner.Stop.$($live.token)")
             try { if ($stop.WaitOne(0)) { throw 'The desktop is being released.' } } finally { $stop.Dispose() }
             $refresh = [Threading.EventWaitHandle]::OpenExisting("Local\RdpTestRunner.Refresh.$($live.token)")
@@ -124,7 +129,7 @@ try {
         $id = [guid]::NewGuid().ToString('N')
         $request = [pscustomobject]@{version=1;id=$id;mode=$command;originSessionId=$identity.Session;targetSessionId=$target.Id
             targetUserSid=$target.UserSid;targetAccount=$target.Account;allowCurrent=$false;project=$project;suite=$suite
-            snapshot=$snapshot;managed=$managed;overrides=[pscustomobject]$overrides;requestedAt=[DateTimeOffset]::UtcNow.ToString('o')}
+            snapshot=$snapshot;managed=$managed;ownerToken=$ownerToken;overrides=[pscustomobject]$overrides;requestedAt=[DateTimeOffset]::UtcNow.ToString('o')}
         Write-RdpJson (Join-Path $inbox "$id.json") $request
         [Console]::Error.WriteLine("Job $id -> session $($target.Id)")
         $receipt = @{time=[DateTimeOffset]::UtcNow.ToString('o');instance=$null;error=$null}

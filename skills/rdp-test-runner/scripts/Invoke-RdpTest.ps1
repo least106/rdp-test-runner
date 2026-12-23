@@ -34,6 +34,7 @@ try {
             $options += @('--session',"$SessionId")
         }
         if ($ExistingOnly) { $options += @('--desktop','existing') }
+        elseif (!$SessionId) { $options += @('--desktop','managed') }
         $options += @('--wait',"$WaitSeconds")
     } elseif ($ExistingOnly -or $SessionId -or $PSBoundParameters.ContainsKey('WaitSeconds')) { throw 'Session and wait options require probe or run.' }
 

@@ -8,8 +8,8 @@
 
 ## 使用前
 
-- **v0.2.0 支持自动桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 时，可以从没有 RDP 连接的状态直接发起测试。
-- 每台电脑只需配置一次最低权限的按需计划任务。无需常驻服务。已有外部 RDP 时仍可复用。系统无法自动登录时，可选择[一次性本地配置或手动连接](skills/rdp-test-runner/references/setup.md#windows-要求额外登录时)。
+- **v0.2.1 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
+- 每台电脑只需配置一次最低权限的按需计划任务。无需常驻服务。使用外部 RDP 时需指定专用测试连接。系统无法自动登录时，可选择[一次性本地配置或手动连接](skills/rdp-test-runner/references/setup.md#windows-要求额外登录时)。
 - 只登记可信的静音测试程序。桌面分离不会隔离同一账号的文件权限或音频设备。不同信任级别的项目应使用独立账号和安装目录。
 
 ## 1. 安装 Codex Skill
@@ -59,9 +59,13 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 | 操作 | 行为 |
 |---|---|
 | `-Action desktop` | 只读。查看系统支持、是否可尝试创建和 `managed` 归属。 |
-| `-Action probe` 或 `-Action run` | 先复用合格的独立测试桌面。没有候选且条件满足时，在本机自动建立 1920 × 1080 子会话。 |
+| `-Action probe` 或 `-Action run` | 复用 `managed=true` 的独立桌面。`canCreate=true` 且没有合格会话时，自动建立 1920 × 1080 子会话。 |
 | 加 `-ExistingOnly` 或指定 `-SessionId` | 仅使用已有连接，找不到合格目标就停止。 |
 | `-Action release` | 提前释放本工具创建的空闲桌面。外部登录保持原状。 |
+
+新登录前检查两类风险。检查器会比对工作会话的进程名与当前账号可见的、在 Microsoft 目录以外的交互式登录任务，也会检查当前用户的 `Run\WallpaperEngine` 与已运行的壁纸引擎。发现重名时，`logonConflicts` 给出程序名，`canCreate=false` 阻止新登录。该检查可能误报，无法覆盖脚本间接启动、服务、组任务或检查后发生的变更。不要为绕过检查而关闭用户程序或改启动配置。
+
+安装时用本机 .NET Framework 编译连接器，空闲释放后没有常驻进程。`desktop` 会报告 `viewerPid` 与 `shell`。Windows 可以忽略精简启动请求，`shell=system` 时仍可能运行普通桌面的启动项。即使 `shell=minimal`，登录任务仍可能触发。
 
 连接进程运行在非输入 Win32 桌面。测试程序通过最低权限的计划任务运行在另一个 RDP 会话，每次启动前核对账号、协议、会话和输入桌面。自动桌面连续复用，任务结束后约 60 秒空闲即注销，连接进程随之退出。请勿在其中保留未保存文件。Windows 同时只允许一个活动子会话。外部客户端的指针同步由该客户端控制。
 
@@ -126,7 +130,7 @@ $cli = Join-Path $runner 'rdp-test.ps1'
 & $cli run --project desktop-sample --suite smoke --wait 60
 ~~~
 
-原生命令也支持 `desktop`、`release` 与 `probe --desktop existing`。从 v0.2.0 起，即使旧清单有 `allowCurrent`，调度器和工作进程也拒绝来源会话。
+CLI 默认 `--desktop managed`，也支持 `desktop`、`release` 与 `probe --desktop existing`。显式 `--desktop auto` 沿用优先选择已有连接的旧行为，只可用于专用测试环境。从 v0.2.0 起，即使旧清单有 `allowCurrent`，调度器和工作进程也拒绝来源会话。
 
 ## 维护
 
@@ -142,6 +146,7 @@ $cli = Join-Path $runner 'rdp-test.ps1'
 .\tests\Test-JobProcess.ps1
 .\tests\Test-Worker.ps1
 .\tests\Test-AutoDesktop.ps1
+.\tests\Test-Upgrade.ps1
 .\tests\Test-Registration.ps1
 .\tests\Test-StatusRecovery.ps1
 .\tests\Test-Skill.ps1

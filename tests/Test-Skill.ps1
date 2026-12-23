@@ -28,7 +28,7 @@ try {
     $kit = "$root\portable\rdp-test-runner"
     $entry = "$kit\scripts\Invoke-RdpTest.ps1"
     $all = @(Get-ChildItem -LiteralPath "$root\portable" -Recurse -File -Force)
-    Require ($all.Count -eq 18 -and (Test-Path -LiteralPath "$kit\scripts\runner\Install-Runner.ps1")) 'Unexpected kit contents.'
+    Require ($all.Count -eq 19 -and (Test-Path -LiteralPath "$kit\scripts\runner\Install-Runner.ps1")) 'Unexpected kit contents.'
     foreach ($file in $all) {
         $relative = $file.FullName.Substring($kit.Length + 1)
         Require (($relative -ceq 'LICENSE' -or $file.Extension -in '.md','.yaml','.ps1','.cs') -and
@@ -75,7 +75,7 @@ exit 0
     Write-Output 'PASS no dispatch on missing configuration, caller session or invalid arguments'
 
     $reply = Call-Entry $run 0 | ConvertFrom-Json
-    Require (($reply.tokens -join ' ') -ceq 'run --project example --suite smoke --wait 0') 'Unexpected default arguments.'
+    Require (($reply.tokens -join ' ') -ceq 'run --project example --suite smoke --desktop managed --wait 0') 'Unexpected default arguments.'
     foreach ($action in 'desktop','release') {
         $reply = Call-Entry @('-Action',$action) 0 | ConvertFrom-Json
         Require (($reply.tokens -join ' ') -ceq $action) 'Unexpected lifecycle parameters.'
@@ -84,7 +84,7 @@ exit 0
     Require (($reply.tokens -join ' ') -ceq 'run --project example --suite smoke --desktop existing --wait 0') 'Lost existing-only selection.'
     $manifest = "$runner\runner.json"
     $reply = Call-Entry @('-Action','run','-Manifest',$manifest,'-Suite','smoke','-WaitSeconds','12') 0 | ConvertFrom-Json
-    Require ($reply.tokens.Count -eq 7 -and $reply.tokens[2] -ceq $manifest -and $reply.tokens[-1] -eq '12') 'Manifest path was split or lost.'
+    Require ($reply.tokens.Count -eq 9 -and $reply.tokens[2] -ceq $manifest -and $reply.tokens[-1] -eq '12') 'Manifest path was split or lost.'
     $id = [guid]::NewGuid().ToString('N')
     $reply = Call-Entry @('-Action','status','-JobId',$id) 17 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "status $id") 'Status ID changed.'

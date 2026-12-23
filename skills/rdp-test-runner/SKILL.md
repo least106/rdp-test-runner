@@ -15,7 +15,8 @@ powershell.exe -NoProfile -NonInteractive -File $entry -Action projects
 powershell.exe -NoProfile -NonInteractive -File $entry -Action desktop
 ~~~
 
-- `sessions`、`projects`、`desktop` 只查询。已有唯一合格的测试 RDP 时直接复用，多个候选时按用户指定传 `-SessionId`。没有候选且 `canCreate=true` 时，下一次 `probe` 或 `run` 会自动建立本机子会话，无需用户连接。只允许已有会话时传 `-ExistingOnly`。
+- `sessions`、`projects`、`desktop` 只读。默认只复用 `managed=true` 的专用桌面，或在 `canCreate=true` 时创建。其他客户端的会话即使 `eligible=true` 也可能有人在用。用户明确指定已有专用测试连接时，在探测和运行两步都传 `-SessionId`。不要把 `-ExistingOnly` 当作自动重试。
+- `logonConflicts` 非空时，新登录可能重复启动程序或唤起工作桌面窗口。报告冲突并停止创建。保留用户进程、启动项、任务和系统设置。登录前检查不能识别所有第三方自启动行为。
 - 自动创建要求同账号、未提权的本地控制台和已启用的 Windows 子会话。失败后停止，绝不回退到调用会话、控制台或会话 0。若系统拒绝自动登录，提示用户查阅[部署与接入](references/setup.md)。不要请求、查看或传递密码，不自动重试登录。
 - `managed=true` 表示本工具维护的专用测试桌面。任务结束后默认空闲 60 秒自动注销，连续任务可复用。仅在用户要求提前释放且所有任务已结束时使用 `-Action release`。禁止手动注销其他连接或按会话号结束进程。
 - 只选当前项目已登记的套件。目录中的 `snapshot` 标识已登记版本。要验证刚改的源码时，先按项目约定构建，准备并登记新快照，将下面的 `-Project $project` 换成 `-Manifest $manifest` 核对整份快照。不能把旧快照的结果归给新代码。
@@ -29,7 +30,7 @@ powershell.exe -NoProfile -NonInteractive -File $entry -Action run -Project $pro
 powershell.exe -NoProfile -NonInteractive -File $entry -Action status -JobId $id
 ~~~
 
-1. 首次使用或会话变化后先探测。探测只确认会话、身份、输入桌面和回传通道。通过后再提交套件。
+1. 首次使用或会话变化后先探测。探测也可能新建会话，先检查桌面状态。探测只确认会话、身份、输入桌面和回传通道。通过后再提交套件。
 2. 从标准输出的 JSON 保留 `id`。省略等待参数会在完成连接并提交后返回。`queued`、`running` 或 `waitExpired` 时查询同一 ID，避免重复提交。用户要求取消时只对指定任务使用 `-Action cancel -JobId $id`，确认终态。
 3. 只有终态 `passed` 且退出码为 0 才通过。核对 `jobDirectory\result.json` 的任务 ID、来源与目标会话、账号、项目、套件、快照和进程退出码。按项目规则检查 `output\` 内的报告和截图。失败时结合 `reason`、`error`、`stdout.txt` 和 `stderr.txt` 定位。
 4. 向用户报告任务 ID、实际会话、验证范围、结果和证据路径。区分已验证项目、失败和受阻项。不要公开账号标识、日志或桌面截图。
