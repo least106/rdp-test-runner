@@ -62,6 +62,7 @@ function Resolve-RdpSuite {
     [pscustomobject]@{Executable=(Get-RdpPowerShell); WorkingDirectory=$root; TimeoutSeconds=$clockSeconds
         Arguments=@('-NoProfile','-NonInteractive','-File',$fixture,$fixtureState,'{output}\test report.txt')
         Environment=@{FIXTURE_SESSION=[string]$workerSession; FIXTURE_OUT='{output}'; FIXTURE_CANCEL="$root\inbox\$sid\$script:job.cancel"}; Artifacts=@('report.txt')
+        IsScript=$true; RequiresAdministrator=$adminFixture; RequiresInteraction=$interactiveFixture
         Snapshot='v1'; AllowCurrent=$allowCurrent; DesktopProbe=$false}
 }
 function New-Submission([hashtable]$Change=@{}) {
@@ -100,6 +101,7 @@ switch ($Mode) {
         } catch [IO.IOException] { if (($_.Exception.HResult -band 65535) -notin @(32,33)) { exit 16 } }
     }
     fail { exit 19 }
+    numerical { exit 740 }
     cancel { [IO.File]::WriteAllText($env:FIXTURE_CANCEL,''); Start-Sleep 20 }
     disconnect { [IO.File]::WriteAllText((Join-Path $env:RDP_TEST_OUTPUT 'disconnect'),''); Start-Sleep 20 }
     hang { Start-Sleep 20 }
@@ -125,7 +127,27 @@ exit 0
         }
         $desktopName = 'Winlogon'
         New-Submission; $r = Run-Submitted 'environmentFailed'
-        Require ($r.error -like '*Winlogon*' -and ![IO.File]::Exists("$root\jobs\$script:job\started.json")) 'Wrong locked-desktop behavior.'
+        Require ($r.reason -eq 'inputDesktopUnavailable' -and $r.error -like '*Winlogon*' -and ![IO.File]::Exists("$root\jobs\$script:job\started.json")) 'Wrong locked-desktop behavior.'
+    }
+    Check 'worker rechecks permissions even if the submitter omits the requirements' {
+        $adminFixture = $true
+        New-Submission; $r = Run-Submitted 'environmentFailed'
+        Require ($r.reason -eq 'elevationRequired' -and !$r.processExitCode) 'Administrator suite admitted.'
+        $adminFixture = $false; $interactiveFixture = $true
+        New-Submission; $r = Run-Submitted 'environmentFailed'
+        Require ($r.reason -eq 'interactiveRequired' -and !$r.processExitCode) 'Interactive suite admitted.'
+    }
+    Check 'native launch codes and application exit codes use different classifications' {
+        $expected = @{740='elevationRequired';1223='userCancelled';5='accessDenied';193='invalidExecutable';2='launchFailed'}
+        foreach ($code in $expected.Keys) {
+            $record = @{state='environmentFailed';exitCode=1}
+            Set-RdpLaunchFailure $record $code
+            Require ($record.reason -eq $expected[$code] -and $record.nativeErrorCode -eq $code -and
+                ($record.state -eq 'cancelled') -eq ($code -eq 1223)) "Incorrect classification of $code."
+        }
+        $fixtureState = 'numerical'
+        New-Submission; $r = Run-Submitted 'testFailed'
+        Require ($r.reason -eq 'processExit' -and $r.processExitCode -eq 740 -and $null -eq $r.nativeErrorCode) 'App exit misclassified.'
     }
     Check 'a new child waits for Default and a pending cancellation wins during startup' {
         $script:warmup = 2
@@ -288,10 +310,10 @@ exit 0
         $blockPoll = $true
         $fixtureState = 'cancelling'
         New-Submission; $r = Run-Submitted 'cancelled'
-        Require ($r.exitCode -eq 125 -and $r.processExitCode -eq 0) 'Lost cancellation or child exit code.'
+        Require ($r.reason -eq 'userCancelled' -and $r.exitCode -eq 125 -and $r.processExitCode -eq 0) 'Lost cancellation or child exit code.'
         $fixtureState = 'late'; $clockSeconds = 2
         New-Submission; $r = Run-Submitted 'timedOut'
-        Require ($r.exitCode -eq 124 -and $r.processExitCode -eq 0) 'Lost timeout or child exit code.'
+        Require ($r.reason -eq 'runtimeTimeout' -and $r.exitCode -eq 124 -and $r.processExitCode -eq 0) 'Lost timeout or child exit code.'
     }
     Check 'runtime timeout then repeat same suite' {
         $clockSeconds = 1; $fixtureState = 'hang'

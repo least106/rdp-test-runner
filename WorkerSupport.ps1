@@ -129,11 +129,13 @@ function Assert-RdpRunPending {
     if ([IO.File]::Exists($Context.Cancel)) {
         $Context.Result.state = 'cancelled'
         $Context.Result.exitCode = 125
+        $Context.Result.reason = 'userCancelled'
         throw 'Cancellation requested.'
     }
     if ($Context.Clock.Elapsed.TotalSeconds -ge $Context.Seconds) {
         $Context.Result.state = 'timedOut'
         $Context.Result.exitCode = 124
+        $Context.Result.reason = 'runtimeTimeout'
         throw "Job exceeded its $($Context.Seconds) second runtime limit."
     }
 }
@@ -150,15 +152,23 @@ function Wait-RdpInitialDesktop($Context) {
         } catch {
             if ($_.Exception.GetBaseException() -isnot [ComponentModel.Win32Exception]) { throw }
         }
-        if ($Context.Clock.Elapsed.TotalSeconds -ge 12) { throw 'Managed input desktop did not become ready within 12 seconds.' }
+        if ($Context.Clock.Elapsed.TotalSeconds -ge 12) {
+            $Context.Result.reason = 'inputDesktopUnavailable'
+            throw 'Managed input desktop did not become ready within 12 seconds.'
+        }
         Start-Sleep -Milliseconds 150
     } while ($true)
 }
 
 function Assert-RdpRunReady($Context) {
     Assert-RdpRunPending $Context
-    $live = Assert-RdpLiveDesktop $Context.Request $Context.JobId $Context.Identity $Context.SubmitterSid
+    try { $live = Assert-RdpLiveDesktop $Context.Request $Context.JobId $Context.Identity $Context.SubmitterSid }
+    catch {
+        $Context.Result.reason = if ($_.Exception.Data['rdpReason']) { $_.Exception.Data['rdpReason'] } else { 'sessionUnavailable' }
+        throw
+    }
     if ($Context.Request.managed) {
+        $Context.Result.reason = 'viewerUnavailable'
         $token = $Context.Request.ownerToken
         $owner = $null
         $name = "Global\RdpTestRunner.Managed.$($Context.Identity.Session).$token"
@@ -166,10 +176,27 @@ function Assert-RdpRunReady($Context) {
             ![Threading.EventWaitHandle]::TryOpenExisting($name,[ref]$owner)) { throw 'Managed viewer is no longer live.' }
         try { if (!$owner.WaitOne(0)) { throw 'Managed viewer is no longer live.' } }
         finally { $owner.Dispose() }
+        $Context.Result.reason = $null
     }
     # WTS and account lookups can outlast the remaining budget.
     Assert-RdpRunPending $Context
     return $live
+}
+
+# Only failures of CreateProcess carry this classification. Application exit
+# codes (including 740 or 1223) belong to the suite, never to Windows.
+function Set-RdpLaunchFailure($Result, [int]$Code) {
+    $Result.stage = 'launch'
+    $Result.nativeErrorCode = $Code
+    $Result.reason = switch ($Code) {
+        740  { 'elevationRequired' }
+        1223 { 'userCancelled' }
+        5    { 'accessDenied' }
+        193  { 'invalidExecutable' }
+        default { 'launchFailed' }
+    }
+    if ($Code -eq 1223) { $Result.state = 'cancelled'; $Result.exitCode = 125 }
+    if ($Code -eq 740) { $Result.nextAction = 'Separate manual setup from the limited test. Do not retry elevated.' }
 }
 
 function Invoke-RdpJobProcess {
@@ -185,8 +212,18 @@ function Invoke-RdpJobProcess {
     [string[]]$childArguments = @(foreach ($argument in $Arguments) { $argument.Replace('{output}', $Output) })
     if (!('RdpTest.JobProcess' -as [type])) { Add-Type -Path "$PSScriptRoot\JobProcess.cs" -ErrorAction Stop }
     $null = Assert-RdpRunReady $Context
-    $process = [RdpTest.JobProcess]::Start($Program, $childArguments, $WorkingDirectory, $childEnvironment,
-        (Join-Path $LogDirectory 'stdout.txt'), (Join-Path $LogDirectory 'stderr.txt'))
+    $Context.Result.stage = 'launch'
+    try {
+        $process = [RdpTest.JobProcess]::Start($Program, $childArguments, $WorkingDirectory, $childEnvironment,
+            (Join-Path $LogDirectory 'stdout.txt'), (Join-Path $LogDirectory 'stderr.txt'))
+    } catch {
+        $failure = $_.Exception.GetBaseException()
+        if ($failure.GetType().FullName -ceq 'RdpTest.ProcessLaunchException') {
+            Set-RdpLaunchFailure $Context.Result $failure.NativeErrorCode
+        } else { $Context.Result.reason = 'processSetupFailed' }
+        throw
+    }
+    $Context.Result.stage = if ($ExitCodeField -eq 'probeExitCode') { 'probe' } else { 'test' }
     try {
         # Calling the getter as a method preserves native failures in Windows PowerShell 5.1.
         while ($process.get_ActiveProcesses() -gt 0) {
@@ -209,6 +246,16 @@ function Resolve-RdpBoundSuite {
     $request = $Context.Request
     $suite = Resolve-RdpSuite -Config $Config -Project $request.project -Suite $request.suite -SubmitterSid $Context.SubmitterSid -Overrides $request.overrides
     if ($suite.Snapshot -cne $request.snapshot) { throw 'The installed snapshot differs from the submitted snapshot. Submit a new job.' }
+    $requirements = Get-RdpRequirements $suite
+    if ($requirements.requiresAdministrator) {
+        $Context.Result.reason = 'elevationRequired'
+        throw 'The registered test needs administrator privileges. The worker never elevates.'
+    }
+    if (($requirements.requiresInteraction -or $request.interactive) -and
+        ($request.managed -isnot [bool] -or $request.managed -or $request.interactive -isnot [bool] -or !$request.interactive)) {
+        $Context.Result.reason = 'interactiveRequired'
+        throw 'The test requires a dedicated external interactive session.'
+    }
     return $suite
 }
 
@@ -225,6 +272,7 @@ function Invoke-RdpWorker {
     $claim = [IO.File]::Open((Join-Path $jobDirectory 'claimed'), 'CreateNew', 'Write', 'None')
     $result = [ordered]@{
         id=$JobId; state='environmentFailed'; exitCode=1; reason=$null; error=$null
+        stage='binding'; nativeErrorCode=$null; nextAction=$null; dispatched=$true
         session=$identity.Session; userSid=$identity.UserSid; account=$identity.Account; submitterSid=$submission.Sid
         project=$null; suite=$null; snapshot=$null; mode=$null; originSessionId=$null; managed=$false
         requestedAt=$null; started=[DateTime]::UtcNow.ToString('o'); finished=$null; inputDesktop=$null; protocol=$null; station=$null
@@ -268,12 +316,14 @@ function Invoke-RdpWorker {
         Set-RdpDesktopOccupant $desktopLock.Stream $JobId
         $context = [pscustomobject]@{Request=$request; JobId=$JobId; Identity=$identity; SubmitterSid=$submission.Sid
             Cancel=$submission.Cancel; Clock=[Diagnostics.Stopwatch]::StartNew(); Seconds=60; Result=$result}
+        $result.stage = 'desktop'
         Wait-RdpInitialDesktop $context
         $live = Assert-RdpRunReady $context
         $result.inputDesktop = 'Default'
         $result.protocol = $live.Protocol
         $result.station = $live.StationName
         if ($request.mode -eq 'run') {
+            $result.stage = 'preflight'
             $suite = Resolve-RdpBoundSuite $context $Config
             $context.Seconds = $suite.TimeoutSeconds
             $context.Clock.Restart()
@@ -294,17 +344,20 @@ function Invoke-RdpWorker {
                 $probeScript = Join-Path $PSScriptRoot 'probe\Test-Desktop.ps1'
                 $probeArgs = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-STA','-File',$probeScript)
                 Invoke-RdpJobProcess $context $shell $probeArgs $PSScriptRoot @{} $probeDirectory $probeDirectory 'probeExitCode'
-                if ($result.probeExitCode -ne 0) { throw "Desktop drawing/hit-test probe exited with $($result.probeExitCode). See probe logs." }
+                if ($result.probeExitCode -ne 0) { $result.reason = 'probeFailed'; throw "Desktop drawing/hit-test probe exited with $($result.probeExitCode). See probe logs." }
+                $result.stage = 'preflight'
                 $suite = Resolve-RdpBoundSuite $context $Config
             }
             Invoke-RdpJobProcess $context $suite.Executable $suite.Arguments $suite.WorkingDirectory $suite.Environment $output $jobDirectory 'processExitCode'
             if ($result.processExitCode -ne 0) {
                 $result.state = 'testFailed'
+                $result.reason = 'processExit'
                 $result.exitCode = $result.processExitCode
                 throw "Suite process exited with $($result.processExitCode)."
             }
         }
         $null = Assert-RdpRunReady $context
+        $result.stage = 'complete'
         $result.state = 'passed'
         $result.exitCode = 0
     } catch { $result.error = $_.Exception.Message }
@@ -316,11 +369,16 @@ function Invoke-RdpWorker {
                 if ($result.state -eq 'passed' -and $missing.Count) {
                     $result.state = 'testFailed'
                     $result.exitCode = 1
+                    $result.stage = 'artifacts'
+                    $result.reason = 'missingArtifacts'
                     $result.error = 'Missing declared artifacts: ' + (($missing | ForEach-Object { $_.path }) -join ', ')
                 }
             } catch {
                 $result.error = "$($result.error) Artifact verification: $($_.Exception.Message)".Trim()
-                if ($result.state -eq 'passed') { $result.state = 'environmentFailed'; $result.exitCode = 1 }
+                if ($result.state -eq 'passed') {
+                    $result.state = 'environmentFailed'; $result.exitCode = 1
+                    $result.stage = 'artifacts'; $result.reason = 'artifactCheckFailed'
+                }
             }
         }
         $result.finished = [DateTime]::UtcNow.ToString('o')

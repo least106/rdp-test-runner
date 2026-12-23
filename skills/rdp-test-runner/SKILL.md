@@ -1,28 +1,44 @@
 ---
 name: rdp-test-runner
-description: "在 Windows 本机按需创建或复用独立 RDP 子会话，运行已登记的 GUI 测试并核对截图，空闲后释放。用于桌面回归、鼠标点击、焦点或窗口测试，尤其是要求不抢工作桌面鼠标和焦点时。Use for isolated Windows desktop tests, not interactive remote control."
+description: "在 Windows 本机按需创建或复用独立 RDP 子会话，运行已登记的 GUI 测试并核对截图，空闲后释放。用于 GUI 回归、鼠标与焦点隔离、检查程序是否需管理员权限、等待和恢复人工协作测试。Use for isolated Windows desktop tests, permission checks and assisted runs."
 ---
 
 # 独立 RDP 桌面测试
 
 只从用户的工作会话调度。用本 Skill 目录中的 `scripts/Invoke-RdpTest.ps1`，下文以 `$entry` 表示它的绝对路径。使用 Windows PowerShell 5.1。保留项目的静音设置，禁止在工作桌面直接启动测试、点击、切换焦点或播放声音。
 
-## 选定目标
+## 先检查套件
 
 ~~~powershell
 powershell.exe -NoProfile -NonInteractive -File $entry -Action sessions
 powershell.exe -NoProfile -NonInteractive -File $entry -Action projects
+powershell.exe -NoProfile -NonInteractive -File $entry -Action inspect -Project $project -Suite $suite
 powershell.exe -NoProfile -NonInteractive -File $entry -Action desktop
 ~~~
 
-- `sessions`、`projects`、`desktop` 只读。默认只复用 `managed=true` 的专用桌面，或在 `canCreate=true` 时创建。其他客户端的会话即使 `eligible=true` 也可能有人在用。用户明确指定已有专用测试连接时，在探测和运行两步都传 `-SessionId`。不要把 `-ExistingOnly` 当作自动重试。
+先用 `projects` 定位已登记的套件，用 `inspect` 校验快照和权限。两步均不连接。根据 `recommendedMode` 决定下一步。直接 `run` 也会预检。
+
+- `unsupported` 或 `reason=elevationRequired` 时停止。报告程序要求管理员权限，建议将一次性准备和日常普通权限测试分开。切换可见会话无法为执行器提权。禁止代点 UAC、使用提权任务、要求降低系统防护或索取密码。
+- `auto` 是默认选择。检查 `desktop` 后再探测。脚本和未知的子进程可能另有要求，先核对项目约定。涉及用户确认的测试按下一条处理。
+- `interactive` 表示需要用户配合。没有用户明确指定的可见专用 RDP 时，用 `run -Mode interactive` 记录待办。已知要先人工准备时用 `run -Mode assisted`。两者均可在不连接时返回 `waitingForUser`。收到后向用户说明所需操作并给出 ID，停止轮询。
+
+- `sessions`、`desktop` 只读。默认只复用 `managed=true` 的专用桌面，或在 `canCreate=true` 时创建。其他客户端的会话即使 `eligible=true` 也可能有人在用。用户明确指定已有专用测试连接时，在探测和运行两步都传 `-SessionId`。不要把 `-ExistingOnly` 当作自动重试。
 - `logonConflicts` 非空时，新登录可能重复启动程序或唤起工作桌面窗口。报告冲突并停止创建。保留用户进程、启动项、任务和系统设置。登录前检查不能识别所有第三方自启动行为。只有仍在运行且设置了“忽略新实例”的任务可以免于重名拦截。用户另行要求调整 FanControl 和 Wallpaper Engine 启动行为时，参阅[可选的启动配置](references/setup.md#可选的启动配置)。普通测试、安装或升级都不运行应用或恢复配置的命令。
 - 自动创建要求同账号、未提权的本地控制台和已启用的 Windows 子会话。失败后停止，绝不回退到调用会话、控制台或会话 0。若系统拒绝自动登录，提示用户查阅[部署与接入](references/setup.md)。不要请求、查看或传递密码，不自动重试登录。
 - `managed=true` 表示本工具维护的专用测试桌面。任务结束后默认空闲 60 秒自动注销，连续任务可复用。仅在用户要求提前释放且所有任务已结束时使用 `-Action release`。禁止手动注销其他连接或按会话号结束进程。
 - 只选当前项目已登记的套件。目录中的 `snapshot` 标识已登记版本。要验证刚改的源码时，先按项目约定构建，准备并登记新快照，将下面的 `-Project $project` 换成 `-Manifest $manifest` 核对整份快照。不能把旧快照的结果归给新代码。
 - 执行器默认在 `%LOCALAPPDATA%\RdpTestRunner`，也可用 `RDP_TEST_RUNNER_HOME` 或 `-InstallRoot` 指定可信的本机安装目录。缺少执行器、项目或需更换快照时读 [部署与接入](references/setup.md)。注册系统任务、登记或替换可执行内容要有相应授权，不自动改机器设置。
 
-## 运行和核对
+## 人工准备好后
+
+仅在用户确认准备完成并指定专用连接后重新枚举，确认当前会话号和用途。在原提交会话中先探测，再恢复同一 ID。首次直接使用可见连接时也要先探测，再用 `-Action run -Mode interactive -SessionId $session`。不要操作其他客户端维护的工作会话。
+
+~~~powershell
+powershell.exe -NoProfile -NonInteractive -File $entry -Action probe -SessionId $session -WaitSeconds 30
+powershell.exe -NoProfile -NonInteractive -File $entry -Action resume -JobId $id -SessionId $session -WaitSeconds 120
+~~~
+
+## 自动运行和核对
 
 ~~~powershell
 powershell.exe -NoProfile -NonInteractive -File $entry -Action probe -WaitSeconds 30
@@ -31,6 +47,7 @@ powershell.exe -NoProfile -NonInteractive -File $entry -Action status -JobId $id
 ~~~
 
 1. 首次使用或会话变化后先探测。探测也可能新建会话，先检查桌面状态。探测只确认会话、身份、输入桌面和回传通道。通过后再提交套件。
-2. 从标准输出的 JSON 保留 `id`。省略等待参数会在完成连接并提交后返回。`queued`、`running` 或 `waitExpired` 时查询同一 ID，避免重复提交。用户要求取消时只对指定任务使用 `-Action cancel -JobId $id`，确认终态。
+2. 从标准输出的 JSON 保留 `id`。预检返回 `dispatched=false` 时没有远端目录。`waitingForUser` 的命令退出码为 4，任务退出码为空。省略等待参数会在完成连接并提交后返回。`queued`、`running` 或 `waitExpired` 时查询同一 ID，避免重复提交。用户要求取消时只对指定任务使用 `-Action cancel -JobId $id`，确认终态。
 3. 只有终态 `passed` 且退出码为 0 才通过。核对 `jobDirectory\result.json` 的任务 ID、来源与目标会话、账号、项目、套件、快照和进程退出码。按项目规则检查 `output\` 内的报告和截图。失败时结合 `reason`、`error`、`stdout.txt` 和 `stderr.txt` 定位。
-4. 向用户报告任务 ID、实际会话、验证范围、结果和证据路径。区分已验证项目、失败和受阻项。不要公开账号标识、日志或桌面截图。
+4. `inputDesktopUnavailable` 表示无法访问 Default，可能锁屏或已切换桌面。不要猜测为 UAC 或发送按键。`accessDenied` 需核实权限，`processExit` 需看程序日志。结合 `stage`、`nativeErrorCode` 和 `processExitCode` 判断，避免盲目重试。
+5. 向用户报告任务 ID、实际会话、验证范围、结果和证据路径。区分已验证项目、失败和受阻项。不要公开账号标识、日志或桌面截图。

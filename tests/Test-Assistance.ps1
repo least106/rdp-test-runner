@@ -1,0 +1,108 @@
+#requires -Version 5.1
+# A temporary registry, synthetic WTS and a fake scheduler. Never launches a test.
+$ErrorActionPreference = 'Stop'
+$runner = Split-Path $PSScriptRoot -Parent
+. "$runner\Common.ps1"
+$parent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+$leaf = 'rdp-intake-' + [guid]::NewGuid().ToString('N')
+$lab = Join-Path $parent $leaf
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$inbox = "$lab\state\inbox\$sid"
+$cli = "$lab\rdp-test.ps1"
+$ps = Get-RdpPowerShell
+function Require($Condition,[string]$Message) { if (!$Condition) { throw $Message } }
+function Invoke-TestCli([string[]]$Tokens,[int]$Expected,[string]$ErrorPattern) {
+    $ErrorActionPreference = 'Continue'
+    $stdout = @(& $ps -NoProfile -NonInteractive -File $cli @Tokens 2> "$lab\errors.log")
+    $code = $LASTEXITCODE
+    $details = Get-Content -Raw -LiteralPath "$lab\errors.log"
+    if ($code -ne $Expected -or ($ErrorPattern -and $details -notlike $ErrorPattern)) {
+        throw "Unexpected exit $code for $Tokens. $details $stdout"
+    }
+    if (!$ErrorPattern) { $stdout -join ' ' | ConvertFrom-Json }
+}
+$null = New-Item -ItemType Directory -Path $lab
+try {
+    foreach ($dir in $inbox,"$lab\registry","$lab\snapshots") { [void][IO.Directory]::CreateDirectory($dir) }
+    foreach ($file in 'Common.ps1','Session.ps1','JobProcess.cs','Register-Project.ps1','rdp-test.ps1') {
+        [IO.File]::Copy("$runner\$file","$lab\$file")
+    }
+    [IO.File]::WriteAllText("$lab\AutoDesktop.ps1",@'
+function Get-RdpExecutionIdentity { [pscustomobject]@{Session=1;UserSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value} }
+function Get-RdpTask {
+    $task = [pscustomobject]@{}
+    $task | Add-Member ScriptMethod RunEx { [pscustomobject]@{InstanceGuid=[guid]::NewGuid()} }
+    $task
+}
+function Enter-RdpLifecycle {}
+function Exit-RdpLifecycle {}
+function Get-IsolatedConsoleSessionId { 1 }
+function Get-IsolatedTestSessions {
+    [pscustomobject]@{Id=3;UserSid=$identity.UserSid;Account='lab\test';UserName='test';Protocol=2;State=0;Error=''}
+}
+function Get-RdpSubmissionTarget { (Get-IsolatedTestSessions) }
+function Get-RdpHostPath { "$PSScriptRoot\viewer" }
+function Get-RdpLiveHost($Path) { if (Test-Path -LiteralPath $Path) { [pscustomobject]@{session=3} } }
+'@)
+    Write-RdpJson "$lab\runner.json" @{version=1;stateRoot="$lab\state";registryRoot="$lab\registry";snapshotRoot="$lab\snapshots"
+        targetSid=$sid;submitterSids=@($sid);taskName='unused'}
+    & "$PSScriptRoot\New-PermissionFixture.ps1" -Destination "$lab\fixture"
+    $manifest = "$lab\fixture\desktop-tests.json"
+    $null = & "$lab\Register-Project.ps1" -Manifest $manifest -Submitter $sid
+    $select = @('--project','permission-check-023','--suite')
+    $report = Invoke-TestCli (@('inspect') + $select + 'admin') 0
+    Require ($report.requirements.executionLevel -ceq 'requireAdministrator' -and $report.recommendedMode -eq 'unsupported' -and
+        !(Get-ChildItem -LiteralPath $inbox)) 'Inspection missed the manifest or wrote a job.'
+    foreach ($suite in 'admin','declared') {
+        $r = Invoke-TestCli (@('run') + $select + @($suite,'--mode','assisted')) 1
+        Require ($r.reason -eq 'elevationRequired' -and $r.stage -eq 'preflight' -and $r.dispatched -eq $false -and
+            $r.state -eq 'environmentFailed' -and !$r.jobDirectory -and !(Test-Path "$inbox\$($r.id).json")) 'Elevation admitted.'
+        $status = Invoke-TestCli @('status',$r.id) 1
+        Require ($status.id -eq $r.id -and $status.reason -eq $r.reason) 'Lost preflight result.'
+        Invoke-TestCli @('resume',$r.id,'--session','3') 1 '*not waiting*'
+    }
+    'PASS embedded and declared administrator requirements win over assisted mode and cannot resume'
+    $r = Invoke-TestCli (@('run') + $select + @('native','--mode','assisted')) 4
+    $status = Invoke-TestCli @('status',$r.id) 4
+    Require ($status.state -eq 'waitingForUser' -and $status.reason -eq 'manualPreparation' -and $null -eq $status.exitCode) 'Waiting state lost.'
+    $cancel = Invoke-TestCli @('cancel',$r.id) 125
+    Require ($cancel.state -eq 'cancelled' -and $cancel.reason -eq 'userCancelled' -and !(Test-Path "$inbox\$($r.id).json")) 'Cancelled job dispatched.'
+    Invoke-TestCli @('resume',$r.id,'--session','3') 1 '*not waiting*'
+    'PASS waiting has no worker or terminal code and cancellation prevents resume'
+    $r = Invoke-TestCli (@('run') + $select + 'manual') 4
+    Require ($r.reason -eq 'interactiveRequired') 'Manual requirement ignored.'
+    Invoke-TestCli @('resume',$r.id) 1 '*requires a dedicated*'
+    Invoke-TestCli @('resume',$r.id,'--session','1') 1 '*calling session*'
+    Invoke-TestCli @('resume',$r.id,'--session','3','--set','a=b') 1 '*invalid or incomplete*'
+    [IO.File]::WriteAllText("$lab\viewer",'managed')
+    Invoke-TestCli @('resume',$r.id,'--session','3') 1 '*visible dedicated*'
+    [IO.File]::Delete("$lab\viewer")
+    $resumed = Invoke-TestCli @('resume',$r.id,'--session','3','--wait','0') 0
+    $request = Read-RdpJson "$inbox\$($r.id).json"
+    Require ($resumed.id -eq $r.id -and $resumed.state -eq 'queued' -and $request.interactive -and !$request.managed -and
+        $request.targetSessionId -eq 3 -and $request.snapshot -eq $r.snapshot -and $request.mode -eq 'run') 'Resume binding changed.'
+    Invoke-TestCli @('resume',$r.id,'--session','3') 1 '*not waiting*'
+    'PASS resume binds the explicit external session once and never accepts replacement parameters'
+    $r = Invoke-TestCli (@('run') + $select + @('native','--mode','interactive')) 4
+    [IO.File]::WriteAllText("$lab\fixture\revision.txt",'2')
+    $null = & "$lab\Register-Project.ps1" -Manifest $manifest -Submitter $sid -Replace
+    Invoke-TestCli @('resume',$r.id,'--session','3') 1 '*snapshot changed*'
+    Require (!(Test-Path "$inbox\$($r.id).json")) 'Changed snapshot was scheduled.'
+    'PASS changing the registered snapshot invalidates a pending job'
+    foreach ($invalid in '<!DOCTYPE a><assembly/>','<broken>') {
+        $rejected = $false
+        try { $null = Get-RdpExecutionLevel ([Text.Encoding]::UTF8.GetBytes($invalid)) } catch { $rejected = $true }
+        Require $rejected 'Unsafe or incomplete XML accepted.'
+    }
+    $bad = (Read-RdpJson $manifest).suites.manual
+    $bad.requiresInteraction = 'false'
+    $caught = $false
+    try { $null = ConvertTo-RdpSuite $bad "$lab\fixture" 'test' } catch { $caught = $_.Exception.Message -like '*Expected boolean*' }
+    Require $caught 'Accepted a non-boolean declaration.'
+    'PASS XML and requirement declarations fail closed'
+} finally {
+    $resolved = (Get-Item -LiteralPath $lab).FullName
+    if ([IO.Path]::GetDirectoryName($resolved) -ieq $parent -and [IO.Path]::GetFileName($resolved) -ceq $leaf) {
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
+}

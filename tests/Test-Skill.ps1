@@ -67,6 +67,12 @@ exit 0
         @('-Action','projects','-WaitSeconds','2'),
         @('-Action','release','-ExistingOnly'),
         @('-Action','desktop','-SessionId','7'),
+        ($run + @('-Mode','auto','-SessionId',"$($here+1)")),
+        ($run + @('-Mode','interactive','-ExistingOnly')),
+        @('-Action','inspect','-Project','sample','-Suite','smoke','-SessionId','7'),
+        @('-Action','resume','-JobId',('a'*32)),
+        @('-Action','resume','-JobId',('a'*32),'-SessionId',"$here"),
+        @('-Action','probe','-Mode','assisted'),
         ($run + @('-Command','unused'))
     )) {
         $null = Call-Entry $tokens 1
@@ -91,6 +97,15 @@ exit 0
     $reply = Call-Entry @('-Action','cancel','-JobId',$id) 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "cancel $id") 'Cancellation ID changed.'
     $remote = $here + 1
+    $reply = Call-Entry @('-Action','inspect','-Project','example','-Suite','smoke') 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq 'inspect --project example --suite smoke') 'Inspect changed selectors.'
+    foreach ($mode in 'auto','interactive','assisted') {
+        $reply = Call-Entry ($run + @('-Mode',$mode)) 0 | ConvertFrom-Json
+        Require (($reply.tokens -join ' ') -ceq "run --project example --suite smoke --mode $mode --wait 0") 'Incorrect mode selection.'
+    }
+    $reply = Call-Entry @('-Action','resume','-JobId',$id,'-SessionId',"$remote",'-WaitSeconds','12') 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "resume $id --session $remote --wait 12") 'Resume selection changed.'
+    'PASS inspection, mode and resume select a closed action and forward no unrelated flags'
     $reply = Call-Entry @('-Action','probe','-SessionId',"$remote",'-WaitSeconds','4','-InstallRoot',$runner) 3 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "probe --session $remote --wait 4") 'Probe options changed.'
     Write-Output 'PASS argument boundaries, job IDs, JSON and nonzero exit codes survive the wrapper'

@@ -8,7 +8,7 @@
 
 ## 使用前
 
-- **v0.2.2 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
+- **v0.2.3 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
 - 每台电脑只需配置一次最低权限的按需计划任务。无需常驻服务。使用外部 RDP 时需指定专用测试连接。系统无法自动登录时，可选择[一次性本地配置或手动连接](skills/rdp-test-runner/references/setup.md#windows-要求额外登录时)。
 - 只登记可信的静音测试程序。桌面分离不会隔离同一账号的文件权限或音频设备。不同信任级别的项目应使用独立账号和安装目录。
 
@@ -36,7 +36,7 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 
 ## 2. 每台电脑配置一次执行器
 
-下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。旧版用户请先[升级执行器](skills/rdp-test-runner/references/setup.md#从-v010-升级)，保留已有的计划任务与项目。
+下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。旧版用户请先[升级执行器](skills/rdp-test-runner/references/setup.md#从-v010-或-v020-至-v022-升级)，保留已有的计划任务与项目。
 
 ~~~powershell
 $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
@@ -88,6 +88,31 @@ $manifest = (Get-Item -LiteralPath '.\snapshot\desktop-tests.json').FullName
 
 以后按登记名调用即可。若要验证修改后的程序，先构建并准备全新快照，确认旧任务结束后重新登记并显式加 `-Replace`。用 `-Manifest` 提交会核对完整快照，能发现只有 EXE 或 DLL 变化的情况。按 `-Project` 提交使用已登记版本。
 
+### 权限与人工协作
+
+先运行 `& $entry -Action inspect -Project $project -Suite $suite`。它校验已登记的快照并读取 EXE 内嵌清单，不连接桌面。套件可用布尔字段 `requiresAdministrator` 和 `requiresInteraction` 声明额外要求。脚本、运行过程中启动的程序和 Windows 兼容性设置无法完全预判。
+
+| 预检建议 | 调度方式 |
+| --- | --- |
+| `auto` | 默认只创建或复用本工具维护的桌面。先确认允许创建或复用，再探测、运行。 |
+| `interactive` | 需要用户在可见的专用 RDP 中配合。没有明确的会话号时，`run` 会返回待办 ID。 |
+| `unsupported` | 入口要求管理员权限。`run` 返回 `environmentFailed/elevationRequired`，不调度、不提示提权。把管理员准备步骤和普通权限验证分开。 |
+
+需要人工准备时可主动选用 `assisted`。待办不启动任务或连接，不占用桌面。用户确认准备好后，从原提交会话检查并指定可见、专用的外部 RDP。恢复只接受原快照和参数，同一 ID 只能调度一次。
+
+~~~powershell
+$pending = & $entry -Action run -Project $project -Suite $suite -Mode assisted | ConvertFrom-Json
+# Set $session to the dedicated session confirmed by the operator
+if ($pending.state -eq 'waitingForUser') {
+    $probe = & $entry -Action probe -SessionId $session -WaitSeconds 30 | ConvertFrom-Json
+    if ($probe.state -eq 'passed' -and $probe.session -eq $session -and !$probe.managed) {
+        & $entry -Action resume -JobId $pending.id -SessionId $session -WaitSeconds 120
+    }
+}
+~~~
+
+`waitingForUser` 的命令退出码为 4，任务退出码为空。可用 `status` 查询或 `cancel` 取消。`dispatched=false` 表示没有执行端目录。运行中检查 `stage` 和 `reason`，进程创建失败的 `nativeErrorCode` 与程序自己的 `processExitCode` 分开记录。Windows 错误 740 表示启动需要提升，5 表示访问被拒绝，1223 表示操作取消。输入桌面不可用时仅报告 `inputDesktopUnavailable`，不能据此断言出现 UAC。
+
 ### 从源码试跑独立窗口示例
 
 需要 Visual C++ Build Tools 和 Windows SDK。在仓库根目录运行以下命令。只在独立 RDP 桌面运行窗口测试。
@@ -132,7 +157,7 @@ $cli = Join-Path $runner 'rdp-test.ps1'
 & $cli run --project desktop-sample --suite smoke --wait 60
 ~~~
 
-CLI 默认 `--desktop managed`，也支持 `desktop`、`release` 与 `probe --desktop existing`。显式 `--desktop auto` 沿用优先选择已有连接的旧行为，只可用于专用测试环境。从 v0.2.0 起，即使旧清单有 `allowCurrent`，调度器和工作进程也拒绝来源会话。
+CLI 可用 `inspect --project NAME --suite NAME`、`run --mode auto|interactive|assisted` 和 `resume ID --session N`。`--mode auto` 只选受管桌面，不与 `--desktop` 混用。CLI 默认 `--desktop managed`，也支持 `desktop`、`release` 与 `probe --desktop existing`。显式 `--desktop auto` 沿用优先选择已有连接的旧行为，只可用于专用测试环境。从 v0.2.0 起，即使旧清单有 `allowCurrent`，调度器和工作进程也拒绝来源会话。
 
 ## 维护
 
@@ -150,6 +175,7 @@ CLI 默认 `--desktop managed`，也支持 `desktop`、`release` 与 `probe --de
 .\tests\Test-AutoDesktop.ps1
 .\tests\Test-Upgrade.ps1
 .\tests\Test-ConsoleStartup.ps1
+.\tests\Test-Assistance.ps1
 .\tests\Test-Registration.ps1
 .\tests\Test-StatusRecovery.ps1
 .\tests\Test-Skill.ps1

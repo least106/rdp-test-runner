@@ -26,7 +26,7 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
 - `-Action desktop` 只读查询。`enabled` 表示系统功能已开启，`canCreate` 表示来源、空闲条件和启动检查通过，登录与绘制仍须实测。`childSessionId=-1` 表示没有编号。`reserved=true` 表示 Windows 保留了未登录的编号，未发现对应会话。不要自行按编号注销。
 - 若 `enabled=false`，请由电脑管理员按本机策略决定是否使用 [WTSEnableChildSessions](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsenablechildsessions) 启用。启用后可能需重新登录父会话。运行器不会改远程桌面、注册表、防火墙或凭据保护设置。也可继续连接独立测试 RDP，传 `-ExistingOnly`。
-- v0.2.2 的 `probe` 与 `run` 默认只复用本工具创建的桌面，空闲时可自动创建。Windows 同时只支持一个活动子会话。已有外部连接时，仅在确认专用于测试且不会转发鼠标移动后，在两个命令上都指定 `-SessionId`。仅有一个确定的专用会话时也可以显式使用 `-ExistingOnly`。
+- v0.2.3 的 `probe` 与 `run` 默认只复用本工具创建的桌面，空闲时可自动创建。Windows 同时只支持一个活动子会话。已有外部连接时，仅在确认专用于测试且不会转发鼠标移动后，在两个命令上都指定 `-SessionId`。仅有一个确定的专用会话时也可以显式使用 `-ExistingOnly`。
 - 新登录前检查两类风险。检查器会比对工作会话的进程名与当前账号可见的、在 Microsoft 目录以外的交互式登录任务，也会检查当前用户的 `Run\WallpaperEngine` 与已运行的壁纸引擎。仅当任务策略是 `IgnoreNew`、状态为运行中且任务计划程序仍持有实例时，才跳过此任务的重名警告。只有同名进程不能证明该任务仍在运行。其余发现重名时，`logonConflicts` 给出程序名，`canCreate=false` 阻止新登录。该检查可能误报，无法覆盖脚本间接启动、服务、组任务或检查后发生的变更。不要为绕过检查而关闭用户程序或改启动配置。
 - 安装时使用 .NET Framework 的本地编译器生成 `RdpDesktop.exe`，仅在维持连接时运行。工具申请用最小启动程序代替常规桌面。用 `-Action desktop` 查看 `viewerPid` 和 `shell`。值为 `minimal` 表示已收到该程序的启动信号，`system` 表示未确认，Windows 仍可能启动资源管理器与登录项。两种情况下系统登录任务都可能运行，不承诺账号隔离。
 - `managed=true` 表示当前安装持有连接。任务运行时保持连接，任务结束后空闲约 60 秒自动注销。要提前释放，确认所有任务结束后执行 `& $entry -Action release`。只对工具本次创建且身份仍匹配的空闲连接有效。不要在自动桌面进行日常工作或保留未保存文件。
@@ -63,9 +63,9 @@ Set-Location (Join-Path $env:LOCALAPPDATA 'RdpTestRunner')
 
 **一键恢复**时双击安装目录的 `Restore-ConsoleStartup.cmd`，使用原账号完成 Windows 的管理员确认。也可在该账号的管理员 PowerShell 执行 `.\Set-ConsoleStartup.ps1 -Action Restore`。成功后 `fan=Original`、`wallTask=false`、`wallRun=true`。恢复只修改已核对的触发器、Run 值与本工具创建的壁纸任务。遇到无法核对的改动会停止，请保留备份并检查差异。卸载前若要还原旧行为，先恢复再移除文件。
 
-### 从 v0.1.0、v0.2.0 或 v0.2.1 升级
+### 从 v0.1.0 或 v0.2.0 至 v0.2.2 升级
 
-等所有任务结束、自动桌面释放，备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，保留原安装目录、计划任务、项目和历史结果。更新 Skill 时也要更新执行器。新版 Skill 默认传 `--desktop managed`，旧版命令行会拒绝该选项。
+等所有任务结束、自动桌面释放，备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，保留原安装目录、计划任务、项目和历史结果。更新 Skill 时也要更新执行器。`inspect`、`resume` 和 `-Mode` 要求两者都升级到 v0.2.3。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -96,11 +96,15 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 }
 ~~~
 
+套件可指定布尔值 `requiresAdministrator` 和 `requiresInteraction`，默认均为 false。前者用于标记需要提升权限的入口或其子程序，后者要求人工可见的独立会话。直接启动的 EXE 还会检查嵌入式应用程序清单。显式 false 不能覆盖 `requireAdministrator`。脚本、外部清单、运行中启动的其他程序和兼容性设置无法完全预判，`highestAvailable` 的实际行为取决于账号。执行器始终使用最低权限，避免登记会自行请求提权或必须交互登录的无人值守用例。
+
 在项目工作目录把 `$manifest` 设为该快照清单的绝对路径。需更新现有登记时先确认旧任务已结束，核对项目名和授权的提交账号，再显式加 `-Replace`。只更换程序或 DLL 也要重新登记。
 
 ~~~powershell
 & "$runner\Register-Project.ps1" -Manifest $manifest -Submitter $user
 & $entry -Action projects -InstallRoot $runner
+& $entry -Action inspect -InstallRoot $runner -Manifest $manifest -Suite smoke
+# For an unattended suite, after checking desktop status and probing
 & $entry -Action run -InstallRoot $runner -Manifest $manifest -Suite smoke -WaitSeconds 120
 ~~~
 

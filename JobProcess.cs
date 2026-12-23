@@ -10,6 +10,12 @@ using Microsoft.Win32.SafeHandles;
 
 namespace RdpTest
 {
+    public sealed class ProcessLaunchException : Win32Exception
+    {
+        internal ProcessLaunchException(int error, string path)
+            : base(error, "CreateProcess(" + path + "): " + new Win32Exception(error).Message) {}
+    }
+
     // The worker owns a private, unnamed job until all descendants have exited.
     public sealed class JobProcess : IDisposable
     {
@@ -21,6 +27,47 @@ namespace RdpTest
         {
             job = jobHandle;
         }
+
+        // Read RT_MANIFEST / CREATEPROCESS_MANIFEST_RESOURCE_ID as data. Never
+        // execute a registered program (or its imports) as part of inspection.
+        public static byte[] ReadManifest(string executable)
+        {
+            if (!Path.IsPathRooted(executable) || !String.Equals(Path.GetExtension(executable), ".exe", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("Expected a registered EXE.");
+            IntPtr module = LoadLibraryExW(executable, IntPtr.Zero, 0x40 | 0x20);
+            if (module == IntPtr.Zero) throw Native.Error("LoadLibraryEx(data)");
+            try
+            {
+                IntPtr resource = FindResourceW(module, new IntPtr(1), new IntPtr(24));
+                if (resource == IntPtr.Zero)
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error >= 1812 && error <= 1815) return null;
+                    throw new Win32Exception(error);
+                }
+                uint size = SizeofResource(module, resource);
+                if (size == 0 || size > 1048576) throw new InvalidDataException("Invalid application manifest size.");
+                IntPtr loaded = LoadResource(module, resource);
+                if (loaded == IntPtr.Zero) throw Native.Error("LoadResource");
+                IntPtr data = LockResource(loaded);
+                if (data == IntPtr.Zero) throw new InvalidDataException("Cannot read application manifest.");
+                var bytes = new byte[size];
+                Marshal.Copy(data, bytes, 0, bytes.Length);
+                return bytes;
+            }
+            finally { FreeLibrary(module); }
+        }
+
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+        static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
+        [DllImport("kernel32.dll", ExactSpelling=true, SetLastError=true)]
+        static extern IntPtr FindResourceW(IntPtr module, IntPtr name, IntPtr type);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        static extern uint SizeofResource(IntPtr module, IntPtr resource);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        static extern IntPtr LoadResource(IntPtr module, IntPtr resource);
+        [DllImport("kernel32.dll")] static extern IntPtr LockResource(IntPtr resource);
+        [DllImport("kernel32.dll")] static extern bool FreeLibrary(IntPtr module);
 
         public static JobProcess Start(string executable, string[] arguments, string workingDirectory,
                                        IDictionary environment, string stdoutPath, string stderrPath)
@@ -86,7 +133,7 @@ namespace RdpTest
                 {
                     if (!Native.CreateProcessW(executable, command, IntPtr.Zero, IntPtr.Zero, true,
                                                flags, block, workingDirectory, ref startup, out info))
-                        throw Native.Error("CreateProcess(" + executable + ")");
+                        throw new ProcessLaunchException(Marshal.GetLastWin32Error(), executable);
                 }
                 finally { Marshal.FreeHGlobal(block); }
                 process = new SafeFileHandle(info.Process, true);

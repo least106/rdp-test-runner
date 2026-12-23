@@ -243,8 +243,13 @@ function Assert-RdpLiveDesktop {
     $rows = @(Get-IsolatedTestSessions)
     $live = Select-IsolatedTestSession -Sessions $rows -OriginSessionId $Request.originSessionId -ConsoleSessionId (Get-IsolatedConsoleSessionId) -SessionId $Request.targetSessionId -User $Request.targetUserSid -AllowCurrent:$Request.allowCurrent
     if ($live.Account -ne $Request.targetAccount) { throw 'The live RDP account differs from the request.' }
-    $name = Get-RdpInputDesktop
-    if ($name -ine 'Default') { throw "Input desktop is '$name'. Unlock the target RDP desktop." }
+    try {
+        $name = Get-RdpInputDesktop
+        if ($name -ine 'Default') { throw "Input desktop is '$name'. The dedicated session must be on Default." }
+    } catch {
+        $_.Exception.Data['rdpReason'] = 'inputDesktopUnavailable'
+        throw
+    }
     return $live
 }
 

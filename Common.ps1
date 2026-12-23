@@ -70,7 +70,7 @@ function Get-RdpSnapshotId([string]$Root) {
 
 function ConvertTo-RdpSuite {
     param($Definition, [string]$Root, [string]$Snapshot, $Overrides)
-    $fields = @('executable','arguments','workingDirectory','environment','timeoutSeconds','artifacts','desktopProbe','allowCurrent','argumentOverrides','fingerprints')
+    $fields = @('executable','arguments','workingDirectory','environment','timeoutSeconds','artifacts','desktopProbe','allowCurrent','argumentOverrides','fingerprints','requiresAdministrator','requiresInteraction')
     foreach ($key in $Definition.PSObject.Properties.Name) {
         if ($key -notin $fields) { throw "Unknown suite field: $key" }
     }
@@ -86,7 +86,7 @@ function ConvertTo-RdpSuite {
     if (-not [IO.Directory]::Exists($cwd)) { throw "Missing working directory: $cwd" }
     if ($Definition.timeoutSeconds -isnot [int] -and $Definition.timeoutSeconds -isnot [long] -or
         $Definition.timeoutSeconds -lt 1 -or $Definition.timeoutSeconds -gt 86400) { throw 'timeoutSeconds must be an integer from 1 to 86400.' }
-    foreach ($flag in 'desktopProbe','allowCurrent') {
+    foreach ($flag in 'desktopProbe','allowCurrent','requiresAdministrator','requiresInteraction') {
         if ($Definition.PSObject.Properties[$flag] -and $Definition.$flag -isnot [bool]) { throw "Expected boolean: $flag" }
     }
     foreach ($field in 'arguments','artifacts','fingerprints') {
@@ -125,13 +125,46 @@ function ConvertTo-RdpSuite {
             $entry.Value -isnot [string] -or $entry.Value.Contains([char]0)) { throw "Invalid environment entry: $($entry.Name)" }
         $environment[$entry.Name] = $entry.Value.Replace('{snapshot}', $Root)
     }
-    if ([IO.Path]::GetExtension($exe) -eq '.ps1') {
+    $isScript = [IO.Path]::GetExtension($exe) -eq '.ps1'
+    if ($isScript) {
         $argv.InsertRange(0, [string[]]@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$exe))
         $exe = Get-RdpPowerShell
     }
     [pscustomobject]@{Executable=$exe; Arguments=$argv.ToArray(); WorkingDirectory=$cwd; Environment=$environment
+        IsScript=$isScript; RequiresAdministrator=[bool]$Definition.requiresAdministrator; RequiresInteraction=[bool]$Definition.requiresInteraction
         TimeoutSeconds=[int]$Definition.timeoutSeconds; Artifacts=[string[]]$Definition.artifacts
         Snapshot=$Snapshot; AllowCurrent=[bool]$Definition.allowCurrent; DesktopProbe=[bool]$Definition.desktopProbe}
+}
+
+function Get-RdpExecutionLevel([byte[]]$Bytes) {
+    if (!$Bytes) { return 'unspecified' }
+    $settings = [Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = 'Prohibit'
+    $settings.XmlResolver = $null
+    $settings.MaxCharactersInDocument = 1048576
+    $stream = [IO.MemoryStream]::new($Bytes,$false)
+    $reader = [Xml.XmlReader]::Create($stream,$settings)
+    try {
+        $doc = [Xml.XmlDocument]::new()
+        $doc.XmlResolver = $null
+        $doc.Load($reader)
+        $nodes = $doc.SelectNodes("/*[local-name()='assembly']/*[local-name()='trustInfo']/*[local-name()='security']/*[local-name()='requestedPrivileges']/*[local-name()='requestedExecutionLevel']")
+        if (!$nodes.Count) { return 'unspecified' }
+        if ($nodes.Count -ne 1 -or $nodes[0].GetAttribute('level') -cnotin 'asInvoker','highestAvailable','requireAdministrator') {
+            throw 'Ambiguous or unsupported requestedExecutionLevel.'
+        }
+        $nodes[0].GetAttribute('level')
+    } finally { $reader.Dispose(); $stream.Dispose() }
+}
+
+function Get-RdpRequirements($Suite) {
+    $level = 'unknown'
+    if (!$Suite.IsScript -and $Suite.Executable -ne (Get-RdpPowerShell)) {
+        if (!('RdpTest.JobProcess' -as [type])) { Add-Type -Path "$PSScriptRoot\JobProcess.cs" -ErrorAction Stop }
+        $level = Get-RdpExecutionLevel ([RdpTest.JobProcess]::ReadManifest($Suite.Executable))
+    }
+    [pscustomobject]@{executionLevel=$level;requiresAdministrator=($Suite.RequiresAdministrator -or $level -ceq 'requireAdministrator')
+        requiresInteraction=[bool]$Suite.RequiresInteraction;script=[bool]$Suite.IsScript}
 }
 
 function Resolve-RdpSuite {
@@ -290,6 +323,7 @@ function Get-RdpStatus($Config, $Request, [string]$Inbox, [string]$SubmitterSid)
     $dispatch = if ([IO.File]::Exists($receipt)) { Read-RdpJson $receipt }
     if ($dispatch.error) {
         if ($started) { throw 'Dispatch failure conflicts with the worker start record.' }
+        $status.stage = 'dispatch'; $status.reason = 'dispatchFailed'
         $status.state = 'environmentFailed'; $status.exitCode = 1; $status.error = $dispatch.error
         return [pscustomobject]$status
     }
@@ -322,6 +356,7 @@ function Get-RdpStatus($Config, $Request, [string]$Inbox, [string]$SubmitterSid)
             throw 'Unbound pre-start observation.'
         }
         $status.state = 'environmentFailed'; $status.exitCode = 1
+        $status.stage = 'dispatch'; $status.reason = 'workerNotStarted'
         $status.error = if ($record.instance) { 'The scheduled instance ended before publishing its execution identity.' }
                         else { 'Dispatch was interrupted before a worker start or a scheduler receipt was published.' }
         return [pscustomobject]$status

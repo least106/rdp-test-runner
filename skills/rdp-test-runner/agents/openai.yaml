@@ -1,4 +1,4 @@
 interface:
   display_name: "RDP 桌面测试"
-  short_description: "按需创建并复用 Windows 测试桌面，保留工作桌面的鼠标和焦点"
+  short_description: "预检 Windows GUI 测试权限，隔离鼠标和焦点，需要人工准备时暂停"
   default_prompt: "用 $rdp-test-runner 在独立 RDP 会话运行当前项目的桌面测试，给我任务 ID 和验证结果。"
