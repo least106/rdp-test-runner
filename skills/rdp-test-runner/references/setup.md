@@ -26,7 +26,7 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
 - `-Action desktop` 只读查询。`enabled` 表示系统功能已开启，`canCreate` 表示来源、空闲条件和启动检查通过，登录与绘制仍须实测。`childSessionId=-1` 表示没有编号。`reserved=true` 表示 Windows 保留了未登录的编号，未发现对应会话。不要自行按编号注销。
 - 若 `enabled=false`，请由电脑管理员按本机策略决定是否使用 [WTSEnableChildSessions](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsenablechildsessions) 启用。启用后可能需重新登录父会话。运行器不会改远程桌面、注册表、防火墙或凭据保护设置。也可继续连接独立测试 RDP，传 `-ExistingOnly`。
-- v0.2.3 的 `probe` 与 `run` 默认只复用本工具创建的桌面，空闲时可自动创建。Windows 同时只支持一个活动子会话。已有外部连接时，仅在确认专用于测试且不会转发鼠标移动后，在两个命令上都指定 `-SessionId`。仅有一个确定的专用会话时也可以显式使用 `-ExistingOnly`。
+- v0.2.4 的 `probe` 与 `run` 默认只复用本工具创建的桌面，空闲时可自动创建。Windows 同时只支持一个活动子会话。已有外部连接时，仅在确认专用于测试且不会转发鼠标移动后，在两个命令上都指定 `-SessionId`。只有普通单次运行或探测且唯一候选已确认专供测试时才用 `-ExistingOnly`。它不能和 `-Mode interactive` 或 `-RequireAutoApproval` 组合。需要用户在场时只用 `-Mode interactive -SessionId $session`，未就绪时省略会话号。
 - 新登录前检查两类风险。检查器会比对工作会话的进程名与当前账号可见的、在 Microsoft 目录以外的交互式登录任务，也会检查当前用户的 `Run\WallpaperEngine` 与已运行的壁纸引擎。仅当任务策略是 `IgnoreNew`、状态为运行中且任务计划程序仍持有实例时，才跳过此任务的重名警告。只有同名进程不能证明该任务仍在运行。其余发现重名时，`logonConflicts` 给出程序名，`canCreate=false` 阻止新登录。该检查可能误报，无法覆盖脚本间接启动、服务、组任务或检查后发生的变更。不要为绕过检查而关闭用户程序或改启动配置。
 - 安装时使用 .NET Framework 的本地编译器生成 `RdpDesktop.exe`，仅在维持连接时运行。工具申请用最小启动程序代替常规桌面。用 `-Action desktop` 查看 `viewerPid` 和 `shell`。值为 `minimal` 表示已收到该程序的启动信号，`system` 表示未确认，Windows 仍可能启动资源管理器与登录项。两种情况下系统登录任务都可能运行，不承诺账号隔离。
 - `managed=true` 表示当前安装持有连接。任务运行时保持连接，任务结束后空闲约 60 秒自动注销。要提前释放，确认所有任务结束后执行 `& $entry -Action release`。只对工具本次创建且身份仍匹配的空闲连接有效。不要在自动桌面进行日常工作或保留未保存文件。
@@ -63,9 +63,9 @@ Set-Location (Join-Path $env:LOCALAPPDATA 'RdpTestRunner')
 
 **一键恢复**时双击安装目录的 `Restore-ConsoleStartup.cmd`，使用原账号完成 Windows 的管理员确认。也可在该账号的管理员 PowerShell 执行 `.\Set-ConsoleStartup.ps1 -Action Restore`。成功后 `fan=Original`、`wallTask=false`、`wallRun=true`。恢复只修改已核对的触发器、Run 值与本工具创建的壁纸任务。遇到无法核对的改动会停止，请保留备份并检查差异。卸载前若要还原旧行为，先恢复再移除文件。
 
-### 从 v0.1.0 或 v0.2.0 至 v0.2.2 升级
+### 升级执行器
 
-等所有任务结束、自动桌面释放，备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，保留原安装目录、计划任务、项目和历史结果。更新 Skill 时也要更新执行器。`inspect`、`resume` 和 `-Mode` 要求两者都升级到 v0.2.3。
+等所有任务结束、自动桌面释放，备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，保留原安装目录、计划任务、项目和历史结果。更新 Skill 时也要更新执行器。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.3 升级。`-RequireAutoApproval` 要求两者都升级到 v0.2.4。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -74,6 +74,38 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 ~~~
 
 核对成功后，将旧 Skill 移至技能目录之外，再将新目录装入同一位置。自定义执行器路径要相应替换。不要重复注册任务。
+
+## 自动审批
+
+授权保存在这台电脑执行器的登记目录，随工具包复制的只有代码。使用前确认测试程序和依赖可信、静音、只在独立会话操作，核对参数、环境变量和产物。普通权限程序依然能访问当前账号的文件。审批范围限于同一提交及执行账号、一份登记、一个套件、固定参数及完整快照。仅支持嵌入 `asInvoker` 清单且未申请 UIAccess 的直接 EXE。脚本、交互、管理员、权限不明的入口和参数覆盖均不支持自动审批。
+
+部署者在 Windows PowerShell 5.1 中用下面的命令管理授权。先检查 `$report`，从实际审查的版本填写 `$reviewed`，不要自动把当前快照当作已授权版本。将套件名和项目名替换为本机已登记的值。
+
+~~~powershell
+$project = 'my-app'
+$suite = 'smoke'
+$report = & $entry -Action inspect -Project $project -Suite $suite | ConvertFrom-Json
+$report | Select-Object project,suite,snapshot,requirements,autoApproval
+~~~
+
+明确同意后，部署者单独运行以下命令。只有安装目录的登记写入者能管理授权。授权不会改变 Windows 权限，也不代替 Codex 的命令审批。
+
+~~~powershell
+$reviewed = '<reviewed 64-character snapshot SHA-256>'
+& "$runner\Set-AutoApproval.ps1" -Action Grant -Project $project -Suite $suite -Snapshot $reviewed
+~~~
+
+每次重新运行 `inspect`，确认 `autoApproval.approved=true`，记录 `autoApproval.grantId`，再检查可用的受管桌面并探测。提交时保留审批检查。
+
+~~~powershell
+& $entry -Action run -Project $project -Suite $suite -RequireAutoApproval -WaitSeconds 120
+~~~
+
+撤销时使用授予时的原始快照标识。重新登记相同文件也会使原授权失效。撤销会阻止后续启动，已在运行的进程需另行按任务 ID 取消。用户明确要求的单次普通运行保留原有入口，它不会创建或续期授权。
+
+~~~powershell
+& "$runner\Set-AutoApproval.ps1" -Action Revoke -Project $project -Suite $suite -Snapshot $reviewed
+~~~
 
 ## 新项目
 
@@ -104,8 +136,8 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 & "$runner\Register-Project.ps1" -Manifest $manifest -Submitter $user
 & $entry -Action projects -InstallRoot $runner
 & $entry -Action inspect -InstallRoot $runner -Manifest $manifest -Suite smoke
-# For an unattended suite, after checking desktop status and probing
-& $entry -Action run -InstallRoot $runner -Manifest $manifest -Suite smoke -WaitSeconds 120
 ~~~
+
+以上步骤只登记和检查，不授予无人值守权限。需要重复运行时参阅[自动审批](#自动审批)。
 
 登记是由部署者授权程序在测试账号下运行。会话隔离只分开桌面输入，相同账号仍共享文件权限。只运行可信测试。安装授权仅限本机，本机的会话号也不能复用于另一台电脑。

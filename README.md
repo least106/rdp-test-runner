@@ -8,7 +8,7 @@
 
 ## 使用前
 
-- **v0.2.3 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
+- **v0.2.4 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
 - 每台电脑只需配置一次最低权限的按需计划任务。无需常驻服务。使用外部 RDP 时需指定专用测试连接。系统无法自动登录时，可选择[一次性本地配置或手动连接](skills/rdp-test-runner/references/setup.md#windows-要求额外登录时)。
 - 只登记可信的静音测试程序。桌面分离不会隔离同一账号的文件权限或音频设备。不同信任级别的项目应使用独立账号和安装目录。
 
@@ -36,7 +36,7 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 
 ## 2. 每台电脑配置一次执行器
 
-下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。旧版用户请先[升级执行器](skills/rdp-test-runner/references/setup.md#从-v010-或-v020-至-v022-升级)，保留已有的计划任务与项目。
+下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。旧版用户请先[升级执行器](skills/rdp-test-runner/references/setup.md#升级执行器)，保留已有的计划任务与项目。
 
 ~~~powershell
 $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
@@ -87,6 +87,19 @@ $manifest = (Get-Item -LiteralPath '.\snapshot\desktop-tests.json').FullName
 ~~~
 
 以后按登记名调用即可。若要验证修改后的程序，先构建并准备全新快照，确认旧任务结束后重新登记并显式加 `-Replace`。用 `-Manifest` 提交会核对完整快照，能发现只有 EXE 或 DLL 变化的情况。按 `-Project` 提交使用已登记版本。
+
+### 限定范围的自动审批
+
+v0.2.4 支持由部署者一次授权，在同一台电脑上按原参数重复运行普通权限的受管测试。授权与桌面选择分开。`-Mode auto` 只选择桌面，`-RequireAutoApproval` 要求命中既有授权。前者不能代替后者。
+
+1. 用 `-Action inspect` 核对程序、完整快照和 `autoApproval.eligible`。部署者按[授权与撤销说明](skills/rdp-test-runner/references/setup.md#自动审批)单独授予权限。登记项目和安装 Skill 不会授予持续授权。
+2. 每次无人值守运行前核对 `autoApproval.approved=true`，再探测、提交。使用 `& $entry -Action run -Project $project -Suite $suite -RequireAutoApproval -WaitSeconds 120`。原生命令使用 `run --project NAME --suite NAME --approval auto`。
+3. 只允许同账号、同一次登记、同一套件和完整快照、未覆盖的固定参数。入口须为嵌入 `asInvoker` 且未申请 UIAccess 的普通 EXE。脚本、外部会话、需交互或提权的程序均不能自动批准。工作进程启动子进程前再次检查。撤销或重新登记后旧授权失效，已运行的任务需另行取消。
+4. 要求自动审批的请求在预检未命中时返回 `approvalRequired`，保留任务 ID 和 `autoApproval.reason`。禁止降级重试。成功时核对 `autoApproved=true` 和与预检 `grantId` 一致的 `approvalId`。
+
+原有普通单次运行继续可用，须由用户当次授权。该机制不修改系统权限、UAC 或 Codex 审批设置，也不限制同账号程序访问文件。
+
+`-Mode interactive` 与 `-ExistingOnly` 互斥。用户已明确指定可见专用连接时，用 `-Mode interactive -SessionId $session`。未准备好时只传 `-Mode interactive` 生成待办。
 
 ### 权限与人工协作
 
@@ -176,6 +189,7 @@ CLI 可用 `inspect --project NAME --suite NAME`、`run --mode auto|interactive|
 .\tests\Test-Upgrade.ps1
 .\tests\Test-ConsoleStartup.ps1
 .\tests\Test-Assistance.ps1
+.\tests\Test-AutoApproval.ps1
 .\tests\Test-Registration.ps1
 .\tests\Test-StatusRecovery.ps1
 .\tests\Test-Skill.ps1

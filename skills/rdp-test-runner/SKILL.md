@@ -1,6 +1,6 @@
 ---
 name: rdp-test-runner
-description: "在 Windows 本机按需创建或复用独立 RDP 子会话，运行已登记的 GUI 测试并核对截图，空闲后释放。用于 GUI 回归、鼠标与焦点隔离、检查程序是否需管理员权限、等待和恢复人工协作测试。Use for isolated Windows desktop tests, permission checks and assisted runs."
+description: "在 Windows 本机按需创建或复用独立 RDP 子会话，运行已登记的 GUI 测试并核对截图，空闲后释放。用于 GUI 回归、鼠标与焦点隔离、预检权限、按授权自动运行和恢复人工协作测试。Use for isolated Windows desktop tests, permission checks and assisted runs."
 ---
 
 # 独立 RDP 桌面测试
@@ -16,11 +16,13 @@ powershell.exe -NoProfile -NonInteractive -File $entry -Action inspect -Project 
 powershell.exe -NoProfile -NonInteractive -File $entry -Action desktop
 ~~~
 
-先用 `projects` 定位已登记的套件，用 `inspect` 校验快照和权限。两步均不连接。根据 `recommendedMode` 决定下一步。直接 `run` 也会预检。
+先用 `projects` 定位已登记的套件，用 `inspect` 校验快照和权限。两步均不连接。`recommendedMode` 只说明所需的桌面类型。审批与桌面模式分开判断。
 
 - `unsupported` 或 `reason=elevationRequired` 时停止。报告程序要求管理员权限，建议将一次性准备和日常普通权限测试分开。切换可见会话无法为执行器提权。禁止代点 UAC、使用提权任务、要求降低系统防护或索取密码。
-- `auto` 是默认选择。检查 `desktop` 后再探测。脚本和未知的子进程可能另有要求，先核对项目约定。涉及用户确认的测试按下一条处理。
-- `interactive` 表示需要用户配合。没有用户明确指定的可见专用 RDP 时，用 `run -Mode interactive` 记录待办。已知要先人工准备时用 `run -Mode assisted`。两者均可在不连接时返回 `waitingForUser`。收到后向用户说明所需操作并给出 ID，停止轮询。
+- `auto` 是默认桌面模式。只在任务范围内操作。只读检查、查询本次结果与核对产物不需要新建授权。
+- 无人值守重复测试必须先核对 `autoApproval.approved=true`，用 `-RequireAutoApproval` 提交。该参数只检查现有授权。预检未获批时不新建桌面。发现授权变化或 `approvalRequired` 时停止，不改用无此参数的命令重试。报告 `autoApproval.reason` 和快照，必要时说明[授权范围](references/setup.md#自动审批)。不能自行授予或扩大授权。
+- 用户当次已经明确要求运行某个可信普通测试，且未要求必须命中已有自动审批时，可以按本次指令使用普通 `run`，不建立持续授权。核实脚本、子进程和项目约定。
+- `interactive` 表示需要用户配合。没有用户明确指定的可见专用 RDP 时，用 `run -Mode interactive` 记录待办。已知要先人工准备时用 `run -Mode assisted`。两者均可在不连接时返回 `waitingForUser`。收到后向用户说明所需操作并给出 ID，停止轮询。`-Mode interactive` 已要求外部专用连接，不能再传 `-ExistingOnly`。
 
 - `sessions`、`desktop` 只读。默认只复用 `managed=true` 的专用桌面，或在 `canCreate=true` 时创建。其他客户端的会话即使 `eligible=true` 也可能有人在用。用户明确指定已有专用测试连接时，在探测和运行两步都传 `-SessionId`。不要把 `-ExistingOnly` 当作自动重试。
 - `logonConflicts` 非空时，新登录可能重复启动程序或唤起工作桌面窗口。报告冲突并停止创建。保留用户进程、启动项、任务和系统设置。登录前检查不能识别所有第三方自启动行为。只有仍在运行且设置了“忽略新实例”的任务可以免于重名拦截。用户另行要求调整 FanControl 和 Wallpaper Engine 启动行为时，参阅[可选的启动配置](references/setup.md#可选的启动配置)。普通测试、安装或升级都不运行应用或恢复配置的命令。
@@ -40,14 +42,16 @@ powershell.exe -NoProfile -NonInteractive -File $entry -Action resume -JobId $id
 
 ## 自动运行和核对
 
+下面是已获批套件的命令。只使用自动模式，不加会话选择参数。自动审批不改变 Codex 的命令权限和 Windows UAC。
+
 ~~~powershell
 powershell.exe -NoProfile -NonInteractive -File $entry -Action probe -WaitSeconds 30
-powershell.exe -NoProfile -NonInteractive -File $entry -Action run -Project $project -Suite $suite -WaitSeconds 120
+powershell.exe -NoProfile -NonInteractive -File $entry -Action run -Project $project -Suite $suite -RequireAutoApproval -WaitSeconds 120
 powershell.exe -NoProfile -NonInteractive -File $entry -Action status -JobId $id
 ~~~
 
 1. 首次使用或会话变化后先探测。探测也可能新建会话，先检查桌面状态。探测只确认会话、身份、输入桌面和回传通道。通过后再提交套件。
 2. 从标准输出的 JSON 保留 `id`。预检返回 `dispatched=false` 时没有远端目录。`waitingForUser` 的命令退出码为 4，任务退出码为空。省略等待参数会在完成连接并提交后返回。`queued`、`running` 或 `waitExpired` 时查询同一 ID，避免重复提交。用户要求取消时只对指定任务使用 `-Action cancel -JobId $id`，确认终态。
-3. 只有终态 `passed` 且退出码为 0 才通过。核对 `jobDirectory\result.json` 的任务 ID、来源与目标会话、账号、项目、套件、快照和进程退出码。按项目规则检查 `output\` 内的报告和截图。失败时结合 `reason`、`error`、`stdout.txt` 和 `stderr.txt` 定位。
+3. 自动审批的终态回执必须有 `autoApproved=true`，且 `approvalId` 应匹配预检的 `autoApproval.grantId`。缺失或不一致时停止并报告，不判为通过。只有终态 `passed` 且退出码为 0 才通过。核对 `jobDirectory\result.json` 的任务 ID、来源与目标会话、账号、项目、套件、快照和进程退出码。按项目规则检查 `output\` 内的报告和截图。失败时结合 `reason`、`error`、`stdout.txt` 和 `stderr.txt` 定位。
 4. `inputDesktopUnavailable` 表示无法访问 Default，可能锁屏或已切换桌面。不要猜测为 UAC 或发送按键。`accessDenied` 需核实权限，`processExit` 需看程序日志。结合 `stage`、`nativeErrorCode` 和 `processExitCode` 判断，避免盲目重试。
 5. 向用户报告任务 ID、实际会话、验证范围、结果和证据路径。区分已验证项目、失败和受阻项。不要公开账号标识、日志或桌面截图。

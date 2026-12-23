@@ -136,7 +136,7 @@ function ConvertTo-RdpSuite {
         Snapshot=$Snapshot; AllowCurrent=[bool]$Definition.allowCurrent; DesktopProbe=[bool]$Definition.desktopProbe}
 }
 
-function Get-RdpExecutionLevel([byte[]]$Bytes) {
+function Get-RdpExecutionLevel([byte[]]$Bytes, [ref]$UiAccess) {
     if (!$Bytes) { return 'unspecified' }
     $settings = [Xml.XmlReaderSettings]::new()
     $settings.DtdProcessing = 'Prohibit'
@@ -153,17 +153,21 @@ function Get-RdpExecutionLevel([byte[]]$Bytes) {
         if ($nodes.Count -ne 1 -or $nodes[0].GetAttribute('level') -cnotin 'asInvoker','highestAvailable','requireAdministrator') {
             throw 'Ambiguous or unsupported requestedExecutionLevel.'
         }
+        if ($UiAccess) {
+            $UiAccess.Value = $nodes[0].GetAttribute('uiAccess') -cnotin '','false','0'
+        }
         $nodes[0].GetAttribute('level')
     } finally { $reader.Dispose(); $stream.Dispose() }
 }
 
 function Get-RdpRequirements($Suite) {
     $level = 'unknown'
+    $ui = $false
     if (!$Suite.IsScript -and $Suite.Executable -ne (Get-RdpPowerShell)) {
         if (!('RdpTest.JobProcess' -as [type])) { Add-Type -Path "$PSScriptRoot\JobProcess.cs" -ErrorAction Stop }
-        $level = Get-RdpExecutionLevel ([RdpTest.JobProcess]::ReadManifest($Suite.Executable))
+        $level = Get-RdpExecutionLevel ([RdpTest.JobProcess]::ReadManifest($Suite.Executable)) ([ref]$ui)
     }
-    [pscustomobject]@{executionLevel=$level;requiresAdministrator=($Suite.RequiresAdministrator -or $level -ceq 'requireAdministrator')
+    [pscustomobject]@{executionLevel=$level;uiAccess=$ui;requiresAdministrator=($Suite.RequiresAdministrator -or $level -ceq 'requireAdministrator')
         requiresInteraction=[bool]$Suite.RequiresInteraction;script=[bool]$Suite.IsScript}
 }
 
@@ -183,7 +187,57 @@ function Resolve-RdpSuite {
     $manifest = Read-RdpJson (Join-Path $root $record.manifest)
     $entry = $manifest.suites.PSObject.Properties[$Suite]
     if ($manifest.version -ne 1 -or $manifest.project -cne $Project -or -not $entry -or $entry.Name -cne $Suite) { throw "Unknown project version or suite: $Project/$Suite" }
-    ConvertTo-RdpSuite -Definition $entry.Value -Root $root -Snapshot $snapshot -Overrides $Overrides
+    $bound = ConvertTo-RdpSuite -Definition $entry.Value -Root $root -Snapshot $snapshot -Overrides $Overrides
+    # A new registration has a fresh installation-local directory even for identical bytes.
+    $bound | Add-Member NoteProperty RegistrationId ([IO.Path]::GetFileName($root))
+    return $bound
+}
+
+# Only the deployment operator writes the registry. The inbox, test manifest
+# and portable kit must never be sources of authorization.
+function Get-RdpApprovalPath($Config,[string]$Project,[string]$Suite,[string]$Sid) {
+    Assert-RdpName $Project
+    Assert-RdpName $Suite
+    if ($Sid -cnotmatch '\AS-1-[0-9]+(-[0-9]+)+\z' -or $Config.submitterSids -notcontains $Sid) { throw 'Unknown approval owner.' }
+    $path = Join-Path $Config.registryRoot "$Project.$Suite.$Sid.approval"
+    foreach ($item in $Config.registryRoot,$path) {
+        if ((Test-Path -LiteralPath $item) -and ([IO.File]::GetAttributes($item) -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Approval storage must not contain links.'
+        }
+    }
+    return $path
+}
+
+function Get-RdpAutoApproval($Config,$Project,$Suite,$Sid,$Bound,$Requirements,$Overrides) {
+    $decision = [ordered]@{eligible=$false;approved=$false;reason=$null;grantId=$null}
+    $decision.reason = if ($Requirements.requiresAdministrator) { 'elevationRequired' }
+        elseif ($Requirements.requiresInteraction) { 'interactiveRequired' }
+        elseif ($Requirements.script -or $Requirements.executionLevel -cne 'asInvoker' -or $Requirements.uiAccess) { 'unverifiedPermissions' }
+        elseif ($Sid -ne $Config.targetSid) { 'differentAccount' }
+        elseif ($null -ne $Overrides -and @($Overrides.PSObject.Properties).Count) { 'argumentsChanged' }
+        elseif ($Bound.RegistrationId -cnotmatch '\A[0-9a-f]{32}\z') { 'unknownRegistration' }
+    if ($decision.reason) { return [pscustomobject]$decision }
+    $decision.eligible = $true
+    $path = Get-RdpApprovalPath $Config $Project $Suite $Sid
+    $decision.reason = 'approvalRequired'
+    if ([IO.File]::Exists($path)) {
+        $grant = Read-RdpJson $path
+        if ($grant -isnot [pscustomobject] -or $grant.version -isnot [int] -and $grant.version -isnot [long] -or
+            $grant.version -ne 1 -or $grant.grantId -isnot [string] -or $grant.grantId -cnotmatch '\A[0-9a-f]{32}\z' -or
+            $grant.scope -isnot [string] -or $grant.scope -cne 'managed-default-args' -or
+            $grant.project -isnot [string] -or $grant.project -cne $Project -or $grant.suite -isnot [string] -or $grant.suite -cne $Suite -or
+            $grant.submitterSid -isnot [string] -or $grant.submitterSid -cne $Sid -or
+            $grant.targetSid -isnot [string] -or $grant.targetSid -cne $Config.targetSid -or
+            $grant.snapshot -isnot [string] -or $grant.snapshot -cne $Bound.Snapshot -or
+            $grant.registrationId -isnot [string] -or $grant.registrationId -cne $Bound.RegistrationId) {
+            $decision.reason = 'approvalMismatch'
+        } else {
+            $decision.approved = $true
+            $decision.grantId = $grant.grantId
+            $decision.reason = 'approved'
+        }
+    }
+    [pscustomobject]$decision
 }
 
 function Get-RdpSid([string]$User) {
@@ -222,7 +276,8 @@ function Assert-RdpRecordBinding($Record, $Request, [string]$SubmitterSid) {
         $Record.userSid -ne $Request.targetUserSid -or $Record.account -ne $Request.targetAccount -or
         $Record.submitterSid -ne $SubmitterSid -or $Record.mode -cne $Request.mode -or
         $Record.originSessionId -ne $Request.originSessionId -or $Record.project -cne $Request.project -or
-        $Record.suite -cne $Request.suite -or $Record.snapshot -cne $Request.snapshot) {
+        $Record.suite -cne $Request.suite -or $Record.snapshot -cne $Request.snapshot -or
+        $Record.approvalId -cne $Request.approvalId) {
         throw "Result binding mismatch for $($Request.id)."
     }
 }

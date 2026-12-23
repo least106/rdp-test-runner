@@ -42,7 +42,7 @@ try {
     } finally { $signal.Dispose() }
     'PASS upgrade blocks busy tasks, custom files and live viewers'
     $null = & "$source\Update-Runner.ps1" -InstallRoot $lab
-    if ([Reflection.AssemblyName]::GetAssemblyName("$lab\RdpDesktop.exe").Version -ne [version]'0.2.3.0') { throw 'Incorrect version.' }
+    if ([Reflection.AssemblyName]::GetAssemblyName("$lab\RdpDesktop.exe").Version -ne [version]'0.2.4.0') { throw 'Incorrect version.' }
     $binary = (Get-FileHash -LiteralPath "$lab\RdpDesktop.exe").Hash
     $null = & "$source\Update-Runner.ps1" -InstallRoot $lab
     if ($configHash -ne (Get-FileHash -LiteralPath "$lab\runner.json").Hash -or

@@ -212,6 +212,10 @@ function Invoke-RdpJobProcess {
     [string[]]$childArguments = @(foreach ($argument in $Arguments) { $argument.Replace('{output}', $Output) })
     if (!('RdpTest.JobProcess' -as [type])) { Add-Type -Path "$PSScriptRoot\JobProcess.cs" -ErrorAction Stop }
     $null = Assert-RdpRunReady $Context
+    if ($Context.Request.requireAutoApproval) {
+        # Recheck grant revocation immediately before each child, including the desktop probe.
+        Assert-RdpAutoApproval $Context
+    }
     $Context.Result.stage = 'launch'
     try {
         $process = [RdpTest.JobProcess]::Start($Program, $childArguments, $WorkingDirectory, $childEnvironment,
@@ -241,6 +245,20 @@ function Invoke-RdpJobProcess {
     }
 }
 
+function Assert-RdpAutoApproval($Context) {
+    $request = $Context.Request
+    $Context.Result.autoApproved = $false
+    $Context.Result.reason = 'approvalRequired'
+    if ($request.requireAutoApproval -isnot [bool] -or !$request.requireAutoApproval -or
+        $request.approvalId -isnot [string] -or $request.approvalId -cnotmatch '\A[0-9a-f]{32}\z' -or
+        $request.managed -isnot [bool] -or !$request.managed -or
+        $request.interactive -isnot [bool] -or $request.interactive) { throw 'Invalid auto-approval binding.' }
+    $check = Get-RdpAutoApproval $Context.Config $request.project $request.suite $Context.SubmitterSid $Context.Bound $Context.Requirements $request.overrides
+    if (!$check.approved -or $check.grantId -cne $request.approvalId) { throw 'Auto-approval unavailable, revoked or changed.' }
+    $Context.Result.reason = $null
+    $Context.Result.autoApproved = $true
+}
+
 function Resolve-RdpBoundSuite {
     param($Context, $Config)
     $request = $Context.Request
@@ -255,6 +273,11 @@ function Resolve-RdpBoundSuite {
         ($request.managed -isnot [bool] -or $request.managed -or $request.interactive -isnot [bool] -or !$request.interactive)) {
         $Context.Result.reason = 'interactiveRequired'
         throw 'The test requires a dedicated external interactive session.'
+    }
+    if ($request.requireAutoApproval -or $null -ne $request.approvalId) {
+        $Context.Bound = $suite
+        $Context.Requirements = $requirements
+        Assert-RdpAutoApproval $Context
     }
     return $suite
 }
@@ -272,6 +295,7 @@ function Invoke-RdpWorker {
     $claim = [IO.File]::Open((Join-Path $jobDirectory 'claimed'), 'CreateNew', 'Write', 'None')
     $result = [ordered]@{
         id=$JobId; state='environmentFailed'; exitCode=1; reason=$null; error=$null
+        autoApproved=$false; approvalId=$null
         stage='binding'; nativeErrorCode=$null; nextAction=$null; dispatched=$true
         session=$identity.Session; userSid=$identity.UserSid; account=$identity.Account; submitterSid=$submission.Sid
         project=$null; suite=$null; snapshot=$null; mode=$null; originSessionId=$null; managed=$false
@@ -285,6 +309,12 @@ function Invoke-RdpWorker {
     try {
         $request = Read-RdpSubmission $submission.Path
         Assert-RdpBinding $request $JobId $identity $submission.Sid
+        $result.approvalId = $request.approvalId
+        if (($request.PSObject.Properties['requireAutoApproval'] -and $request.requireAutoApproval -isnot [bool]) -or
+            ($request.mode -ne 'run' -and ($request.requireAutoApproval -or $null -ne $request.approvalId))) {
+            $result.reason = 'approvalRequired'
+            throw 'Invalid approval request.'
+        }
         if ($request.allowCurrent -or $request.originSessionId -eq $identity.Session) {
             throw 'Tests require a separate dispatching session.'
         }
@@ -314,7 +344,7 @@ function Invoke-RdpWorker {
             }
         }
         Set-RdpDesktopOccupant $desktopLock.Stream $JobId
-        $context = [pscustomobject]@{Request=$request; JobId=$JobId; Identity=$identity; SubmitterSid=$submission.Sid
+        $context = [pscustomobject]@{Config=$Config; Bound=$null; Requirements=$null; Request=$request; JobId=$JobId; Identity=$identity; SubmitterSid=$submission.Sid
             Cancel=$submission.Cancel; Clock=[Diagnostics.Stopwatch]::StartNew(); Seconds=60; Result=$result}
         $result.stage = 'desktop'
         Wait-RdpInitialDesktop $context

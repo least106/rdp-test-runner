@@ -1,5 +1,5 @@
 #requires -Version 5.1
-# Upgrade stock v0.1.0 through v0.2.2 files. Leave the scheduled task, ACLs and all site data in place.
+# Upgrade stock v0.1.0 through v0.2.3 files. Leave the scheduled task, ACLs and all site data in place.
 param([Parameter(Mandatory)][string]$InstallRoot)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Common.ps1"
@@ -11,15 +11,16 @@ if ($root -notmatch '^[a-zA-Z]:\\' -or (Get-Item -LiteralPath $root).Attributes 
 $config = Read-RdpJson "$root\runner.json"
 if ($config.version -ne 1 -or $config.stateRoot -ine "$root\state") { throw 'Unexpected installation.' }
 $old = [ordered]@{
-    'Common.ps1' = @('ECEDC8A30BDAD7865C081096CEB97D7F3B8830027D8928AF588DE8F21E5C0F5E')
+    'Set-AutoApproval.ps1' = @($null)
+    'Common.ps1' = @('ECEDC8A30BDAD7865C081096CEB97D7F3B8830027D8928AF588DE8F21E5C0F5E','FC25381834E7FCE865088CDA1B7F84147328CD798AB520CB69BC513BB202348F')
     'JobProcess.cs' = @('DC907D627A2A661278F232DB49B31A6CA66DB3BD314BB9C510C917823924F822')
     'Set-ConsoleStartup.ps1' = @($null)
     'Restore-ConsoleStartup.cmd' = @($null)
-    'HostMain.cs' = @($null,'7798DD656D7C9B4F411C51DA8A3C7EB29F17919777AEB4F9E7DA72861AA68E23','ED8071A70E21767D2ACFE817BE97E9F2541031F9B953991B8C26BCD78536D368')
+    'HostMain.cs' = @($null,'7798DD656D7C9B4F411C51DA8A3C7EB29F17919777AEB4F9E7DA72861AA68E23','ED8071A70E21767D2ACFE817BE97E9F2541031F9B953991B8C26BCD78536D368','FAAF0A56405DD0A3E64CE729C0D3D94961F09A580A11AC8A61804E89BD33E4E4')
     'DesktopHost.cs' = @($null,'194F4807F3255907C5FC20DC034A58A2CD569043D617CCF4150F2FCADD52D67E')
     'AutoDesktop.ps1' = @($null,'E752FE2F5082151282E9C5D2D443BCF9AD3E1BDF9B747EB3CE457AACCB6259B8','E3522561C70A7A194B15A71A6D85C1DC8C35DE3BDD16B4FEBF3059883C0700A9')
-    'WorkerSupport.ps1' = @('71A84CA49176E0FA83965C9610ABE423CF6102638301E71EA4C1F228773EA8E5','317A098C29118189D641BF8A2D408FE8B944552B01BD090130BB0A0ADEC44D25','749A1CEC72D5BC8AFF327ADE30BD0D6D80B1920D37BADADFB95DA57F53EC07F8')
-    'rdp-test.ps1' = @('017F550A468FFB1C8835470C56276B14023A62A6BB3D6FC37D0ACFEB7AFF6826','64700B1049B7B86D3B17EE0D3244308083ED067BACDE47E4CAE6D103DD630537','EB8EEA875893FAD2B6862CB5B812F822AA98947BFC358851D1EC26D91FCC866A')
+    'WorkerSupport.ps1' = @('71A84CA49176E0FA83965C9610ABE423CF6102638301E71EA4C1F228773EA8E5','317A098C29118189D641BF8A2D408FE8B944552B01BD090130BB0A0ADEC44D25','749A1CEC72D5BC8AFF327ADE30BD0D6D80B1920D37BADADFB95DA57F53EC07F8','51AE273ED00F58F8C19FD65C8A78147E12B1A1A6C5DC74A7151443DE1005410C')
+    'rdp-test.ps1' = @('017F550A468FFB1C8835470C56276B14023A62A6BB3D6FC37D0ACFEB7AFF6826','64700B1049B7B86D3B17EE0D3244308083ED067BACDE47E4CAE6D103DD630537','EB8EEA875893FAD2B6862CB5B812F822AA98947BFC358851D1EC26D91FCC866A','319FE3DAEBAFA838BCD60E2C31CEFECFC60DCE34F7AB404E19F6F915C4606818')
     'Session.ps1' = @('9C84C3C7145FBDA1E5CE70C41AF373A3D19B579013FADB24E7CCF2C273006F04','6F3C7578930C9777F5DE008DE024354BAF412876B643851A42F834C99A9A6F15')
 }
 function Get-NormalizedHash([string]$Path) {
@@ -58,11 +59,11 @@ try {
             throw 'Linked desktop host. No files updated.'
         }
         $version = [Reflection.AssemblyName]::GetAssemblyName($binary).Version
-        if (!$changes.Count -and $version -eq [version]'0.2.3.0') {
-            'v0.2.3 already installed.'
+        if (!$changes.Count -and $version -eq [version]'0.2.4.0') {
+            'v0.2.4 already installed.'
             return
         }
-        if ($version -notin @([version]'0.2.1.0',[version]'0.2.2.0') -or !(Test-Path -LiteralPath (Join-Path $root 'HostMain.cs'))) {
+        if ($version -notin @([version]'0.2.1.0',[version]'0.2.2.0',[version]'0.2.3.0') -or !(Test-Path -LiteralPath (Join-Path $root 'HostMain.cs'))) {
             throw 'Unexpected existing RdpDesktop.exe. Check the installation. No files updated.'
         }
     }
@@ -81,5 +82,5 @@ try {
         if ($upgrade) { [IO.File]::Replace($built,$binary,[System.Management.Automation.Language.NullString]::Value) }
         else { [IO.File]::Move($built,$binary) }
     } finally { if ([IO.File]::Exists($built)) { [IO.File]::Delete($built) } }
-    "v0.2.3 runner ready. Updated $($changes.Count) source file(s) and built the local desktop host."
+    "v0.2.4 runner ready. Updated $($changes.Count) source file(s) and built the local desktop host."
 } finally { Exit-RdpLifecycle $gate }

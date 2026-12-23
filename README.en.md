@@ -8,7 +8,7 @@ Run Windows GUI tests in another active RDP session **on the same machine**. Kee
 
 ## Requirements
 
-**v0.2.3** can create an isolated desktop on demand from the local console. Use Windows PowerShell 5.1, the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
+**v0.2.4** can create an isolated desktop on demand from the local console. Use Windows PowerShell 5.1, the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
 
 Only register trusted test programs. Sessions separate desktop input. Accounts can still share files and audio hardware, so configure silent playback in the suite and use different accounts for different trust levels.
 
@@ -57,7 +57,7 @@ Expect `passed` and exit code 0 for the probe. A new project list is empty. If s
 - Installation builds a small local .NET Framework viewer on a non-input Win32 desktop. `desktop` reports its `viewerPid` and `shell`. Windows may ignore the per-connection start program. With `system`, Explorer and its startup apps may still run. Even with `minimal`, scheduled logon tasks can fire. Test programs run in a separate RDP session.
 - After the last job, a managed child logs off after about 60 seconds of inactivity. Use `-Action release` for early cleanup. Keep unsaved work out of that desktop. Existing external sessions are left connected. Their clients control pointer synchronization.
 - If single sign-on fails with error 2055 or login times out, check the local policy. If permitted, use **Control Panel → Credential Manager → Windows Credentials → Add a generic credential**. Enter `rdp-test-runner/localhost` as the address, the exact output of `whoami` as the username, and the Windows account password in that local dialog. A PIN will not work. The local child viewer uses this optional entry only for the current account. Other software running as the same user may read a generic credential. Delete the entry in Credential Manager to revoke it. Never put secrets into chats, command lines, manifests or logs.
-- To upgrade from a stock v0.1.0 or v0.2.0–v0.2.2 installation, wait for jobs and the managed desktop to finish, extract the ZIP into a fresh directory and run `& "$kit\scripts\runner\Update-Runner.ps1" -InstallRoot $runner` from the new kit. Keep the task, configuration and snapshots. Move the old Skill outside the skills directory before installing the new one.
+- To upgrade from a stock v0.1.0 or v0.2.0–v0.2.3 installation, wait for jobs and the managed desktop to finish, extract the ZIP into a fresh directory and run `& "$kit\scripts\runner\Update-Runner.ps1" -InstallRoot $runner` from the new kit. Keep the task, configuration and snapshots. Move the old Skill outside the skills directory before installing the new one.
 
 Each worker serializes access to the test desktop across installations. To coordinate with another tool using exclusive file locking, pass its existing local `.lock` file to `-SharedLockFile` during installation. The worker opens it read-only and exclusively for the job. A missing or inaccessible file blocks execution.
 
@@ -98,6 +98,23 @@ Prepare a dedicated snapshot containing the executable, dependencies and `deskto
 ~~~
 
 Write the declared report under `RDP_TEST_OUTPUT`. Tests also receive `RDP_TEST_JOB_ID` and `RDP_TEST_SESSION_ID`. Use the same registration command as above, with `$manifest` pointing to your manifest. To verify a new build, finish pending jobs, register a fresh snapshot using `-Replace`, then submit with `-Manifest $manifest` instead of `-Project desktop-sample`. This checks the entire snapshot including binaries and dependencies.
+
+## Opt in to unattended tests
+
+Use `-Action inspect` and review the registered executable, dependencies, arguments and complete snapshot before granting approval. The operator can authorize one registered suite under the same submitting and executing account. Only managed desktops, fixed arguments and an embedded `asInvoker` EXE without UIAccess are eligible. Scripts, overrides, interactive tests and elevation are excluded. Grants are local to one registration. Re-registering even identical files invalidates them.
+
+~~~powershell
+$reviewed = '<reviewed 64-character snapshot SHA-256>'
+& "$runner\Set-AutoApproval.ps1" -Action Grant -Project $project -Suite $suite -Snapshot $reviewed
+# Inspect again. Check autoApproval.approved, the desktop and a successful probe before running.
+& $entry -Action run -Project $project -Suite $suite -RequireAutoApproval -WaitSeconds 120
+# To revoke the original grant
+& "$runner\Set-AutoApproval.ps1" -Action Revoke -Project $project -Suite $suite -Snapshot $reviewed
+~~~
+
+For unattended runs require `-RequireAutoApproval` or CLI `--approval auto`. Check `autoApproved=true` and compare `approvalId` to the inspected `autoApproval.grantId`. The worker rechecks the grant before each child. An `approvalRequired` response stops the workflow. Never retry by dropping the guard. Revocation blocks future launches. Cancel a running task separately. Ordinary one-off invocations remain available when specifically authorized. These controls do not change UAC, Codex permissions or file access.
+
+Use `-Mode interactive -SessionId $session` for a designated visible session. Omit the session ID to wait for an operator. Never combine `-Mode interactive` and `-ExistingOnly`.
 
 ## Check permissions and request operator assistance
 

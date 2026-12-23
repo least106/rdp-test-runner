@@ -28,7 +28,7 @@ try {
     $kit = "$root\portable\rdp-test-runner"
     $entry = "$kit\scripts\Invoke-RdpTest.ps1"
     $all = @(Get-ChildItem -LiteralPath "$root\portable" -Recurse -File -Force)
-    Require ($all.Count -eq 21 -and (Test-Path -LiteralPath "$kit\scripts\runner\Install-Runner.ps1")) 'Unexpected kit contents.'
+    Require ($all.Count -eq 22 -and (Test-Path -LiteralPath "$kit\scripts\runner\Set-AutoApproval.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Install-Runner.ps1")) 'Unexpected kit contents.'
     foreach ($file in $all) {
         $relative = $file.FullName.Substring($kit.Length + 1)
         Require (($relative -ceq 'LICENSE' -or $relative -ceq 'scripts\runner\Restore-ConsoleStartup.cmd' -or $file.Extension -in '.md','.yaml','.ps1','.cs') -and
@@ -69,6 +69,10 @@ exit 0
         @('-Action','desktop','-SessionId','7'),
         ($run + @('-Mode','auto','-SessionId',"$($here+1)")),
         ($run + @('-Mode','interactive','-ExistingOnly')),
+        ($run + @('-RequireAutoApproval','-Mode','assisted')),
+        ($run + @('-RequireAutoApproval','-SessionId',"$($here+1)")),
+        ($run + @('-RequireAutoApproval','-ExistingOnly')),
+        @('-Action','probe','-RequireAutoApproval'),
         @('-Action','inspect','-Project','sample','-Suite','smoke','-SessionId','7'),
         @('-Action','resume','-JobId',('a'*32)),
         @('-Action','resume','-JobId',('a'*32),'-SessionId',"$here"),
@@ -78,10 +82,17 @@ exit 0
         $null = Call-Entry $tokens 1
         Require (![IO.File]::Exists("$runner\called")) "Unsafe arguments forwarded: $tokens"
     }
+    $detail = Call-Entry ($run + @('-Mode','interactive','-ExistingOnly','-SessionId',"$($here+1)")) 1
+    Require ($detail -like '*-Mode interactive*-ExistingOnly*-Mode interactive -SessionId*alone to wait*' -and
+        ![IO.File]::Exists("$runner\called")) 'Missing corrective guidance, or an unsafe call was forwarded.'
     Write-Output 'PASS no dispatch on missing configuration, caller session or invalid arguments'
 
     $reply = Call-Entry $run 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq 'run --project example --suite smoke --desktop managed --wait 0') 'Unexpected default arguments.'
+    $reply = Call-Entry ($run + @('-RequireAutoApproval')) 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq 'run --project example --suite smoke --approval auto --desktop managed --wait 0') 'Lost the approval guard.'
+    $reply = Call-Entry ($run + @('-Mode','interactive','-SessionId',"$($here+1)")) 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "run --project example --suite smoke --mode interactive --session $($here+1) --wait 0") 'Bad interactive guidance.'
     foreach ($action in 'desktop','release') {
         $reply = Call-Entry @('-Action',$action) 0 | ConvertFrom-Json
         Require (($reply.tokens -join ' ') -ceq $action) 'Unexpected lifecycle parameters.'

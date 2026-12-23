@@ -12,7 +12,7 @@ function Write-RdpReply($Value) { ConvertTo-Json -InputObject $Value -Depth 10 }
 function Read-RdpIntake($Inbox,$Id,$Identity) {
     $record = Read-RdpJson (Join-Path $Inbox "$Id.intake.json")
     if ($record.id -cne $Id -or $record.submitterSid -ne $Identity.UserSid -or
-        $record.reason -cnotin 'elevationRequired','interactiveRequired','manualPreparation') { throw 'Invalid preflight record.' }
+        $record.reason -cnotin 'elevationRequired','interactiveRequired','manualPreparation','approvalRequired') { throw 'Invalid preflight record.' }
     return $record
 }
 
@@ -24,12 +24,15 @@ function Write-RdpIntakeStatus($Record,$Inbox) {
     if ($reason -eq 'elevationRequired') {
         $state = 'environmentFailed'; $code = 1
         $next = 'Administrator execution is unsupported. Separate manual setup from the limited test. Changing sessions cannot elevate it.'
+    } elseif ($reason -eq 'approvalRequired') {
+        $state = 'environmentFailed'; $code = 1
+        $next = 'No matching auto-approval. Review the snapshot and ask the operator. Do not retry without the guard.'
     } elseif ([IO.File]::Exists((Join-Path $Inbox "$($Record.id).cancel"))) {
         $state = 'cancelled'; $code = 125; $reason = 'userCancelled'; $next = $null
     }
     Write-RdpReply ([pscustomobject]@{id=$Record.id;state=$state;exitCode=$code;reason=$reason;stage='preflight'
         project=$Record.project;suite=$Record.suite;snapshot=$Record.snapshot;requirements=$Record.requirements
-        dispatched=$false;session=$null;processExitCode=$null;nextAction=$next})
+        dispatched=$false;autoApproval=$Record.autoApproval;autoApproved=$false;session=$null;processExitCode=$null;nextAction=$next})
     if ($null -eq $code) { exit 4 }
     exit $code
 }
@@ -37,7 +40,7 @@ function Write-RdpIntakeStatus($Record,$Inbox) {
 try {
     $command = $args[0]
     if ($command -notin 'sessions','projects','desktop','release','probe','inspect','run','resume','status','cancel') {
-        throw 'Usage: rdp-test sessions | projects | desktop | release | probe [--session N] [--desktop managed|existing|auto] | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N | status ID | cancel ID'
+        throw 'Usage: rdp-test sessions | projects | desktop | release | probe [--session N] [--desktop managed|existing|auto] | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N | status ID | cancel ID'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -82,7 +85,7 @@ try {
         $id = $args[1]
         if (![IO.File]::Exists((Join-Path $inbox "$id.json")) -and [IO.File]::Exists((Join-Path $inbox "$id.intake.json"))) {
             $record = Read-RdpIntake $inbox $id $identity
-            if ($command -eq 'cancel' -and $record.reason -ne 'elevationRequired') {
+            if ($command -eq 'cancel' -and $record.reason -in 'interactiveRequired','manualPreparation') {
                 $marker = [IO.File]::Open((Join-Path $inbox "$id.cancel"),'OpenOrCreate','Write','ReadWrite')
                 $marker.Dispose()
             }
@@ -106,13 +109,13 @@ try {
     $pending = $null
     $first = 1
     $allowed = @('--session','--wait','--desktop')
-    if ($command -eq 'run') { $allowed += @('--project','--suite','--set','--mode') }
+    if ($command -eq 'run') { $allowed += @('--project','--suite','--set','--mode','--approval') }
     if ($command -eq 'inspect') { $allowed = @('--project','--suite','--set') }
     if ($command -eq 'resume') {
         if ($args.Count -lt 2 -or $args[1] -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Resume requires a canonical waiting job ID.' }
         $id = $args[1]
         $pending = Read-RdpIntake $inbox $id $identity
-        if ($pending.reason -eq 'elevationRequired' -or $pending.originSessionId -ne $identity.Session -or
+        if ($pending.reason -notin 'interactiveRequired','manualPreparation' -or $pending.originSessionId -ne $identity.Session -or
             [IO.File]::Exists("$inbox\$id.json") -or [IO.File]::Exists("$inbox\$id.cancel")) {
             throw 'Job is not waiting in this origin session.'
         }
@@ -140,6 +143,15 @@ try {
     if ($options.ContainsKey('--session') -and (-not [int]::TryParse($options['--session'],[ref]$session) -or $session -le 0)) { throw 'Invalid explicit session ID.' }
     $mode = $options['--mode']
     if ($mode -and $mode -cnotin 'auto','interactive','assisted') { throw 'Expected --mode auto, interactive or assisted.' }
+    if ($mode -eq 'interactive' -and $options['--desktop'] -eq 'existing') {
+        throw 'Do not combine --mode interactive with --desktop existing. Use --mode interactive --session <ID> for a dedicated visible RDP, or --mode interactive alone to wait.'
+    }
+    $guarded = $options.ContainsKey('--approval')
+    $approvalId = $null
+    if ($guarded -and ($options['--approval'] -cne 'auto' -or ($mode -and $mode -ne 'auto') -or
+        $session -ne -1 -or ($options.ContainsKey('--desktop') -and $options['--desktop'] -ne 'managed'))) {
+        throw '--approval auto requires managed automatic execution without an explicit session.'
+    }
     if ($options.ContainsKey('--mode') -and (!$mode -or $options.ContainsKey('--desktop') -or
         ($session -ne -1 -and $mode -ne 'interactive'))) { throw 'Conflicting mode or desktop selection.' }
     if ($pending) {
@@ -175,23 +187,28 @@ try {
         $snapshot = $bound.Snapshot
         if ($pending -and $snapshot -cne $pending.snapshot) { throw 'The waiting snapshot changed. Cancel and submit a new job.' }
         $requirements = Get-RdpRequirements $bound
+        $approval = Get-RdpAutoApproval $config $project $suite $identity.UserSid $bound $requirements ([pscustomobject]$overrides)
+        if ($guarded -and $identity.Elevated) { throw 'Auto-approval requires a limited caller.' }
         if ($command -eq 'inspect') {
             Write-RdpReply ([pscustomobject]@{project=$project;suite=$suite;snapshot=$snapshot;requirements=$requirements
+                autoApproval=$approval
                 recommendedMode=$(if ($requirements.requiresAdministrator) {'unsupported'} elseif ($requirements.requiresInteraction) {'interactive'} else {'auto'})})
             exit 0
         }
         $interactive = $interactive -or $requirements.requiresInteraction
         $block = if ($requirements.requiresAdministrator) { 'elevationRequired' }
+                 elseif ($guarded -and !$approval.approved) { 'approvalRequired' }
                  elseif ($mode -eq 'assisted') { 'manualPreparation' }
                  elseif ($interactive -and $session -lt 1) { 'interactiveRequired' }
         if ($block) {
             if ($pending) { throw 'Requirements changed while waiting. Cancel and resubmit.' }
             $id = [guid]::NewGuid().ToString('N')
-            $record = [ordered]@{id=$id;reason=$block;project=$project;suite=$suite;snapshot=$snapshot;requirements=$requirements
+            $record = [ordered]@{id=$id;reason=$block;autoApproval=$approval;project=$project;suite=$suite;snapshot=$snapshot;requirements=$requirements
                 submitterSid=$identity.UserSid;originSessionId=$identity.Session;overrides=[pscustomobject]$overrides;created=[DateTime]::UtcNow.ToString('o')}
             Write-RdpJson (Join-Path $inbox "$id.intake.json") $record
             Write-RdpIntakeStatus $record $inbox
         }
+        if ($guarded) { $approvalId = $approval.grantId }
     }
     $task = Get-RdpTask $config
     $gate = Enter-RdpLifecycle
@@ -219,7 +236,7 @@ try {
         } else { $id = [guid]::NewGuid().ToString('N') }
         $request = [pscustomobject]@{version=1;id=$id;mode=$command;originSessionId=$identity.Session;targetSessionId=$target.Id
             targetUserSid=$target.UserSid;targetAccount=$target.Account;allowCurrent=$false;project=$project;suite=$suite
-            snapshot=$snapshot;interactive=$interactive;managed=$managed;ownerToken=$ownerToken;overrides=[pscustomobject]$overrides;requestedAt=[DateTimeOffset]::UtcNow.ToString('o')}
+            snapshot=$snapshot;requireAutoApproval=$guarded;approvalId=$approvalId;interactive=$interactive;managed=$managed;ownerToken=$ownerToken;overrides=[pscustomobject]$overrides;requestedAt=[DateTimeOffset]::UtcNow.ToString('o')}
         Write-RdpJson (Join-Path $inbox "$id.json") $request
         [Console]::Error.WriteLine("Job $id -> session $($target.Id)")
         $receipt = @{time=[DateTimeOffset]::UtcNow.ToString('o');instance=$null;error=$null}

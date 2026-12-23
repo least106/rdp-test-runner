@@ -8,6 +8,7 @@ param(
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Suite,
     [ValidateSet('auto','interactive','assisted')][string]$Mode,
     [switch]$ExistingOnly,
+    [switch]$RequireAutoApproval,
     [ValidateRange(1,2147483647)][int]$SessionId,
     [ValidateRange(0,86400)][int]$WaitSeconds = 0,
     [ValidatePattern('\A[0-9a-f]{32}\z')][string]$JobId
@@ -32,10 +33,19 @@ try {
         $options += $JobId
     } elseif ($JobId) { throw 'Job ID requires status, cancel or resume.' }
     if ($Mode) {
-        if ($Action -ne 'run' -or $ExistingOnly -or ($SessionId -and $Mode -ne 'interactive')) {
-            throw 'Mode requires run and conflicts with existing-only or automatic session selection.'
+        if ($Action -ne 'run') { throw '-Mode is only valid with -Action run.' }
+        if ($ExistingOnly -and $Mode -eq 'interactive') {
+            throw 'Do not combine -Mode interactive with -ExistingOnly. Use -Mode interactive -SessionId <ID> for a dedicated visible RDP, or -Mode interactive alone to wait for the operator.'
         }
+        if ($ExistingOnly) { throw 'Use -ExistingOnly without -Mode to select an existing dedicated RDP.' }
+        if ($SessionId -and $Mode -ne 'interactive') { throw 'Use -Mode interactive with -SessionId, or omit -SessionId.' }
         $options += @('--mode',$Mode.ToLowerInvariant())
+    }
+    if ($RequireAutoApproval) {
+        if ($Action -ne 'run' -or $ExistingOnly -or $SessionId -or ($Mode -and $Mode -ne 'auto')) {
+            throw '-RequireAutoApproval is only valid for automatic managed runs. Omit -SessionId and -ExistingOnly.'
+        }
+        $options += @('--approval','auto')
     }
     if ($Action -eq 'resume' -and (!$SessionId -or $ExistingOnly)) { throw 'Resume requires a specific dedicated -SessionId.' }
     if ($Action -in 'probe','run','resume') {
