@@ -98,7 +98,12 @@ function Get-RdpLogonProgram($Task, [string]$Sid, [hashtable]$Running) {
         if ($action.Type -ne 0 -or !$action.Path) { continue }
         $path = [Environment]::ExpandEnvironmentVariables($action.Path).Trim().Trim('"')
         $name = [IO.Path]::GetFileNameWithoutExtension($path)
-        if ($Running.ContainsKey($name)) { $name }
+        if (!$Running.ContainsKey($name)) { continue }
+        # IgnoreNew protects only a live task instance. A detached application
+        # can still be running after its scheduled launcher has already exited.
+        if ($def.Settings.MultipleInstances -eq 2 -and $Task.State -eq 4 -and
+            $Task.GetInstances(0).Count -gt 0 -and $Task.State -eq 4) { continue }
+        $name
     }
 }
 

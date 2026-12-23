@@ -39,6 +39,25 @@ $job = @{Enabled=$true;Definition=$definition}
 $running = @{FanControl=$true}
 Require ((Get-RdpLogonProgram $job $sid $running) -eq 'FanControl') 'Missed an all-users interactive logon task.'
 Require (!(Get-RdpLogonProgram $job $sid @{})) 'Reported an absent console app.'
+$definition.Settings = @{MultipleInstances=2}
+$job.State = 4
+$job.InstanceCount = 1
+$job | Add-Member ScriptMethod GetInstances { [pscustomobject]@{Count=$this.InstanceCount} }
+Require (!(Get-RdpLogonProgram $job $sid $running)) 'IgnoreNew with a live task was blocked.'
+$job.State = 3
+Require ((Get-RdpLogonProgram $job $sid $running) -eq 'FanControl') 'Detached launcher was trusted.'
+$job.State = 4
+$job.InstanceCount = 0
+Require ((Get-RdpLogonProgram $job $sid $running) -eq 'FanControl') 'Stale Running state was trusted.'
+$job.InstanceCount = 1
+foreach ($policy in 0,1,3) {
+    $definition.Settings.MultipleInstances = $policy
+    Require ((Get-RdpLogonProgram $job $sid $running) -eq 'FanControl') 'Parallel, queue or restart was treated as IgnoreNew.'
+}
+$trigger.Type = 0
+Require (!(Get-RdpLogonProgram $job $sid $running)) 'Console event trigger treated as a logon trigger.'
+$trigger.Type = 9
+'PASS only a currently running IgnoreNew task can suppress a duplicate launch warning'
 $trigger.UserId = $other
 Require (!(Get-RdpLogonProgram $job $sid $running)) 'Reported a different target account.'
 $trigger.UserId = $sid

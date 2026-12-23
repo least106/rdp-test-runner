@@ -1,5 +1,5 @@
 #requires -Version 5.1
-# Upgrade stock v0.1.0 or v0.2.0 files. Leave the scheduled task, ACLs and all site data in place.
+# Upgrade stock v0.1.0 through v0.2.1 files. Leave the scheduled task, ACLs and all site data in place.
 param([Parameter(Mandatory)][string]$InstallRoot)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Common.ps1"
@@ -11,9 +11,11 @@ if ($root -notmatch '^[a-zA-Z]:\\' -or (Get-Item -LiteralPath $root).Attributes 
 $config = Read-RdpJson "$root\runner.json"
 if ($config.version -ne 1 -or $config.stateRoot -ine "$root\state") { throw 'Unexpected installation.' }
 $old = [ordered]@{
-    'HostMain.cs' = @($null)
+    'Set-ConsoleStartup.ps1' = @($null)
+    'Restore-ConsoleStartup.cmd' = @($null)
+    'HostMain.cs' = @($null,'7798DD656D7C9B4F411C51DA8A3C7EB29F17919777AEB4F9E7DA72861AA68E23')
     'DesktopHost.cs' = @($null,'194F4807F3255907C5FC20DC034A58A2CD569043D617CCF4150F2FCADD52D67E')
-    'AutoDesktop.ps1' = @($null,'E752FE2F5082151282E9C5D2D443BCF9AD3E1BDF9B747EB3CE457AACCB6259B8')
+    'AutoDesktop.ps1' = @($null,'E752FE2F5082151282E9C5D2D443BCF9AD3E1BDF9B747EB3CE457AACCB6259B8','E3522561C70A7A194B15A71A6D85C1DC8C35DE3BDD16B4FEBF3059883C0700A9')
     'WorkerSupport.ps1' = @('71A84CA49176E0FA83965C9610ABE423CF6102638301E71EA4C1F228773EA8E5','317A098C29118189D641BF8A2D408FE8B944552B01BD090130BB0A0ADEC44D25')
     'rdp-test.ps1' = @('017F550A468FFB1C8835470C56276B14023A62A6BB3D6FC37D0ACFEB7AFF6826','64700B1049B7B86D3B17EE0D3244308083ED067BACDE47E4CAE6D103DD630537')
     'Session.ps1' = @('9C84C3C7145FBDA1E5CE70C41AF373A3D19B579013FADB24E7CCF2C273006F04')
@@ -48,13 +50,19 @@ try {
         $name
     })
     $binary = Join-Path $root 'RdpDesktop.exe'
-    if (Test-Path -LiteralPath $binary) {
-        if ($changes.Count -or (Get-Item -LiteralPath $binary).Attributes -band [IO.FileAttributes]::ReparsePoint -or
-            [Reflection.AssemblyName]::GetAssemblyName($binary).Version -ne [version]'0.2.1.0') {
+    $upgrade = Test-Path -LiteralPath $binary
+    if ($upgrade) {
+        if ((Get-Item -LiteralPath $binary).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Linked desktop host. No files updated.'
+        }
+        $version = [Reflection.AssemblyName]::GetAssemblyName($binary).Version
+        if (!$changes.Count -and $version -eq [version]'0.2.2.0') {
+            'v0.2.2 already installed.'
+            return
+        }
+        if ($version -ne [version]'0.2.1.0' -or !(Test-Path -LiteralPath (Join-Path $root 'HostMain.cs'))) {
             throw 'Unexpected existing RdpDesktop.exe. Check the installation. No files updated.'
         }
-        'v0.2.1 already installed.'
-        return
     }
     $built = Join-Path $root ([guid]::NewGuid().ToString('N') + '.exe')
     try {
@@ -68,7 +76,8 @@ try {
                 else { [IO.File]::Move($temp,$path) }
             } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
         }
-        [IO.File]::Move($built,$binary)
+        if ($upgrade) { [IO.File]::Replace($built,$binary,[System.Management.Automation.Language.NullString]::Value) }
+        else { [IO.File]::Move($built,$binary) }
     } finally { if ([IO.File]::Exists($built)) { [IO.File]::Delete($built) } }
-    "v0.2.1 runner ready. Updated $($changes.Count) source file(s) and built the local desktop host."
+    "v0.2.2 runner ready. Updated $($changes.Count) source file(s) and built the local desktop host."
 } finally { Exit-RdpLifecycle $gate }

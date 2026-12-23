@@ -8,7 +8,7 @@
 
 ## 使用前
 
-- **v0.2.1 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
+- **v0.2.2 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
 - 每台电脑只需配置一次最低权限的按需计划任务。无需常驻服务。使用外部 RDP 时需指定专用测试连接。系统无法自动登录时，可选择[一次性本地配置或手动连接](skills/rdp-test-runner/references/setup.md#windows-要求额外登录时)。
 - 只登记可信的静音测试程序。桌面分离不会隔离同一账号的文件权限或音频设备。不同信任级别的项目应使用独立账号和安装目录。
 
@@ -63,7 +63,9 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 | 加 `-ExistingOnly` 或指定 `-SessionId` | 仅使用已有连接，找不到合格目标就停止。 |
 | `-Action release` | 提前释放本工具创建的空闲桌面。外部登录保持原状。 |
 
-新登录前检查两类风险。检查器会比对工作会话的进程名与当前账号可见的、在 Microsoft 目录以外的交互式登录任务，也会检查当前用户的 `Run\WallpaperEngine` 与已运行的壁纸引擎。发现重名时，`logonConflicts` 给出程序名，`canCreate=false` 阻止新登录。该检查可能误报，无法覆盖脚本间接启动、服务、组任务或检查后发生的变更。不要为绕过检查而关闭用户程序或改启动配置。
+新登录前检查两类风险。检查器会比对工作会话的进程名与当前账号可见的、在 Microsoft 目录以外的交互式登录任务，也会检查当前用户的 `Run\WallpaperEngine` 与已运行的壁纸引擎。仅当任务策略是 `IgnoreNew`、状态为运行中且任务计划程序仍持有实例时，才跳过此任务的重名警告。只有同名进程不能证明该任务仍在运行。其余发现重名时，`logonConflicts` 给出程序名，`canCreate=false` 阻止新登录。该检查可能误报，无法覆盖脚本间接启动、服务、组任务或检查后发生的变更。不要为绕过检查而关闭用户程序或改启动配置。
+
+对 FanControl 和 Wallpaper Engine 同时启用本地登录筛选时，先读[可选的启动配置](skills/rdp-test-runner/references/setup.md#可选的启动配置)。设置工具单独执行，保留原始备份并提供一键恢复。手动 RDP 也会跳过这两项。
 
 安装时用本机 .NET Framework 编译连接器，空闲释放后没有常驻进程。`desktop` 会报告 `viewerPid` 与 `shell`。Windows 可以忽略精简启动请求，`shell=system` 时仍可能运行普通桌面的启动项。即使 `shell=minimal`，登录任务仍可能触发。
 
@@ -147,6 +149,7 @@ CLI 默认 `--desktop managed`，也支持 `desktop`、`release` 与 `probe --de
 .\tests\Test-Worker.ps1
 .\tests\Test-AutoDesktop.ps1
 .\tests\Test-Upgrade.ps1
+.\tests\Test-ConsoleStartup.ps1
 .\tests\Test-Registration.ps1
 .\tests\Test-StatusRecovery.ps1
 .\tests\Test-Skill.ps1

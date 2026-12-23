@@ -28,10 +28,10 @@ try {
     $kit = "$root\portable\rdp-test-runner"
     $entry = "$kit\scripts\Invoke-RdpTest.ps1"
     $all = @(Get-ChildItem -LiteralPath "$root\portable" -Recurse -File -Force)
-    Require ($all.Count -eq 19 -and (Test-Path -LiteralPath "$kit\scripts\runner\Install-Runner.ps1")) 'Unexpected kit contents.'
+    Require ($all.Count -eq 21 -and (Test-Path -LiteralPath "$kit\scripts\runner\Install-Runner.ps1")) 'Unexpected kit contents.'
     foreach ($file in $all) {
         $relative = $file.FullName.Substring($kit.Length + 1)
-        Require (($relative -ceq 'LICENSE' -or $file.Extension -in '.md','.yaml','.ps1','.cs') -and
+        Require (($relative -ceq 'LICENSE' -or $relative -ceq 'scripts\runner\Restore-ConsoleStartup.cmd' -or $file.Extension -in '.md','.yaml','.ps1','.cs') -and
             (Get-FileHash -LiteralPath $file.FullName).Hash -eq (Get-FileHash -LiteralPath "$installed\$relative").Hash) "Unexpected file: $relative"
     }
     Require ((Get-FileHash -LiteralPath "$kit\LICENSE").Hash -ceq (Get-FileHash -LiteralPath "$source\LICENSE").Hash) 'License missing or changed.'

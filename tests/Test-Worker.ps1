@@ -27,8 +27,12 @@ $fixtureState = 'ok'
 $allowCurrent = $false
 $desktopName = 'Default'
 $originId = 1
-function Get-RdpExecutionIdentity { [pscustomobject]@{Session=7; UserSid=$sid; Account=$account; Elevated=$false} }
-function Row([int]$Id=7, [int]$Protocol=2, [int]$State=0) {
+# The worker acquires real named events even with fake WTS rows. Keep both test
+# identities out of the normal session range and distinct across concurrent runs.
+$workerSession = 1000000000 + 2 * $PID
+$otherSession = $workerSession + 1
+function Get-RdpExecutionIdentity { [pscustomobject]@{Session=$workerSession; UserSid=$sid; Account=$account; Elevated=$false} }
+function Row([int]$Id=$workerSession, [int]$Protocol=2, [int]$State=0) {
     [pscustomobject]@{Id=$Id; Protocol=$Protocol; State=$State; Account=$account; UserName='sample'; UserSid=$sid; Error=''}
 }
 function Get-IsolatedTestSessions {
@@ -57,12 +61,12 @@ function Resolve-RdpSuite {
     if ($Project -cne 'sample' -or $Suite -cne 'smoke' -or $SubmitterSid -ne $sid) { throw 'Unregistered test suite.' }
     [pscustomobject]@{Executable=(Get-RdpPowerShell); WorkingDirectory=$root; TimeoutSeconds=$clockSeconds
         Arguments=@('-NoProfile','-NonInteractive','-File',$fixture,$fixtureState,'{output}\test report.txt')
-        Environment=@{FIXTURE_OUT='{output}'; FIXTURE_CANCEL="$root\inbox\$sid\$script:job.cancel"}; Artifacts=@('report.txt')
+        Environment=@{FIXTURE_SESSION=[string]$workerSession; FIXTURE_OUT='{output}'; FIXTURE_CANCEL="$root\inbox\$sid\$script:job.cancel"}; Artifacts=@('report.txt')
         Snapshot='v1'; AllowCurrent=$allowCurrent; DesktopProbe=$false}
 }
 function New-Submission([hashtable]$Change=@{}) {
     $script:job = [guid]::NewGuid().ToString('N')
-    $request = @{version=1; id=$script:job; mode='run'; originSessionId=$originId; targetSessionId=7
+    $request = @{version=1; id=$script:job; mode='run'; originSessionId=$originId; targetSessionId=$workerSession
         targetUserSid=$sid; targetAccount=$account; allowCurrent=$false; project='sample'; suite='smoke'; snapshot='v1'; overrides=@{}
         requestedAt=[DateTimeOffset]::UtcNow.ToString('o')}
     foreach ($key in $Change.Keys) { $request[$key] = $Change[$key] }
@@ -72,7 +76,7 @@ function Run-Submitted([string]$State) {
     $code = Invoke-RdpWorker $config $script:job
     $result = Read-RdpJson "$root\jobs\$script:job\result.json"
     Require ($code -eq $result.exitCode -and $result.state -ceq $State) "Expected $State, got $($result | ConvertTo-Json -Compress)"
-    Require ($result.id -eq $script:job -and $result.session -eq 7 -and $result.userSid -eq $sid) 'Result binding lost.'
+    Require ($result.id -eq $script:job -and $result.session -eq $workerSession -and $result.userSid -eq $sid) 'Result binding lost.'
     return $result
 }
 try {
@@ -80,7 +84,7 @@ try {
     @'
 param([string]$Mode,[string]$ReportPath)
 $ErrorActionPreference = 'Stop'
-if ($env:FIXTURE_OUT -ne $env:RDP_TEST_OUTPUT -or $env:RDP_TEST_SESSION_ID -ne '7') { exit 13 }
+if ($env:FIXTURE_OUT -ne $env:RDP_TEST_OUTPUT -or $env:RDP_TEST_SESSION_ID -ne $env:FIXTURE_SESSION) { exit 13 }
 if ($ReportPath -ne (Join-Path $env:RDP_TEST_OUTPUT 'test report.txt')) { exit 14 }
 [Console]::WriteLine("stdout $env:RDP_TEST_JOB_ID")
 [Console]::Error.WriteLine("stderr $env:RDP_TEST_JOB_ID")
@@ -115,7 +119,7 @@ exit 0
     }
     Check 'invalid job nonce never affects the filesystem' { Reject { Invoke-RdpWorker $config '..\bad' } '*nonce*' }
     Check 'ID mismatch, wrong target, wrong SID, wrong origin and locked desktop refuse before launch' {
-        foreach ($overrides in @(@{id='wrong'},@{targetSessionId=3},@{targetUserSid=$otherSid},@{originSessionId=7})) {
+        foreach ($overrides in @(@{id='wrong'},@{targetSessionId=3},@{targetUserSid=$otherSid},@{originSessionId=$workerSession})) {
             New-Submission $overrides; $r = Run-Submitted 'environmentFailed'
             Require ($r.error -and ![IO.File]::Exists("$root\jobs\$script:job\stdout.txt")) 'Invalid request ran a suite.'
         }
@@ -126,7 +130,7 @@ exit 0
     Check 'a new child waits for Default and a pending cancellation wins during startup' {
         $script:warmup = 2
         $token = [guid]::NewGuid().ToString('N')
-        $viewer = [Threading.EventWaitHandle]::new($true,'ManualReset',"Global\RdpTestRunner.Managed.7.$token")
+        $viewer = [Threading.EventWaitHandle]::new($true,'ManualReset',"Global\RdpTestRunner.Managed.$workerSession.$token")
         try {
             New-Submission @{mode='probe';managed=$true;ownerToken=$token}
             $r = Run-Submitted 'passed'
@@ -142,7 +146,7 @@ exit 0
     }
     Check 'missing viewer and stale or cross-session ownership cannot launch a suite' {
         $token = [guid]::NewGuid().ToString('N')
-        $other = [Threading.EventWaitHandle]::new($true,'ManualReset',"Global\RdpTestRunner.Managed.8.$token")
+        $other = [Threading.EventWaitHandle]::new($true,'ManualReset',"Global\RdpTestRunner.Managed.$otherSession.$token")
         try {
             foreach ($value in @('', 'bad', $token)) {
                 New-Submission @{managed=$true;ownerToken=$value}
@@ -152,7 +156,7 @@ exit 0
         } finally { $other.Dispose() }
     }
     Check 'parent release holds the cross-session lease' {
-        $guard = [Threading.EventWaitHandle]::new($false,'ManualReset',"Global\RdpTestRunner.Desktop.7")
+        $guard = [Threading.EventWaitHandle]::new($false,'ManualReset',"Global\RdpTestRunner.Desktop.$workerSession")
         try {
             New-Submission
             $r = Run-Submitted 'environmentFailed'
@@ -170,14 +174,14 @@ exit 0
     Check 'old snapshot and caller session are rejected even with a legacy manifest opt-in' {
         New-Submission @{snapshot='v0'}; $r = Run-Submitted 'environmentFailed'
         Require ($r.error -like '*snapshot differs*') 'Snapshot mismatch accepted.'
-        New-Submission @{originSessionId=7;allowCurrent=$true}; $r = Run-Submitted 'environmentFailed'
+        New-Submission @{originSessionId=$workerSession;allowCurrent=$true}; $r = Run-Submitted 'environmentFailed'
         Require ($r.error -like '*separate dispatching*') 'Project current-session rule was ignored.'
         $allowCurrent = $true
-        New-Submission @{originSessionId=7;allowCurrent=$true}; $r = Run-Submitted 'environmentFailed'
+        New-Submission @{originSessionId=$workerSession;allowCurrent=$true}; $r = Run-Submitted 'environmentFailed'
         Require ($r.error -like '*separate dispatching*' -and !$r.processExitCode) 'Legacy current session ran a suite.'
     }
     Check 'concurrent worker is busy and a subsequent submission can enter' {
-        $lock = Enter-RdpDesktop $root 7
+        $lock = Enter-RdpDesktop $root $workerSession
         try {
             New-Submission; $r = Run-Submitted 'environmentFailed'
             Require ($r.reason -eq 'busy') 'No busy reason recorded.'
@@ -206,15 +210,15 @@ exit 0
     Check 'different installations serialize the same desktop and let other sessions proceed' {
         $other = Join-Path $root 'other-install'
         $null = [IO.Directory]::CreateDirectory("$other\desktops")
-        $first = Enter-RdpDesktop $root 7
+        $first = Enter-RdpDesktop $root $workerSession
         try {
-            $second = Enter-RdpDesktop $other 7
+            $second = Enter-RdpDesktop $other $workerSession
             try { Require ($first -and !$second) 'Two installations entered one desktop.' }
             finally { if ($second) { $second.Dispose() } }
-            $free = Enter-RdpDesktop $other 8
+            $free = Enter-RdpDesktop $other $otherSession
             try { Require ($null -ne $free) 'An unrelated session was blocked.' } finally { if ($free) { $free.Dispose() } }
         } finally { $first.Dispose() }
-        $next = Enter-RdpDesktop $other 7
+        $next = Enter-RdpDesktop $other $workerSession
         Require ($null -ne $next) 'Desktop remained locked after release.'
         $next.Dispose()
     }
@@ -234,13 +238,13 @@ exit 0
             $r = Run-Submitted 'environmentFailed'
             Require ($r.reason -ceq 'busy' -and $null -eq $r.processExitCode -and
                 ![IO.Directory]::Exists("$root\jobs\$delayed\output")) 'A delayed overlapping submission launched tests.'
-            Require ([IO.File]::ReadAllText("$root\desktops\7.lock") -ceq $firstId) 'Rejected request replaced the desktop receipt.'
+            Require ([IO.File]::ReadAllText("$root\desktops\$workerSession.lock") -ceq $firstId) 'Rejected request replaced the desktop receipt.'
         }
         New-Submission; $r = Run-Submitted 'passed'
     }
     Check 'unfinished worker receipt and clock rollback allow an idle desktop to recover' {
         $lostId = [guid]::NewGuid().ToString('N')
-        [IO.File]::WriteAllText("$root\desktops\7.lock",$lostId)
+        [IO.File]::WriteAllText("$root\desktops\$workerSession.lock",$lostId)
         New-Submission; $r = Run-Submitted 'passed'
         $previousPath = "$root\jobs\$script:job\result.json"
         $r.finished = [DateTimeOffset]::UtcNow.AddDays(1).ToString('o')

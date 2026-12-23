@@ -16,7 +16,7 @@ powershell.exe -NoProfile -NonInteractive -File $entry -Action desktop
 ~~~
 
 - `sessions`、`projects`、`desktop` 只读。默认只复用 `managed=true` 的专用桌面，或在 `canCreate=true` 时创建。其他客户端的会话即使 `eligible=true` 也可能有人在用。用户明确指定已有专用测试连接时，在探测和运行两步都传 `-SessionId`。不要把 `-ExistingOnly` 当作自动重试。
-- `logonConflicts` 非空时，新登录可能重复启动程序或唤起工作桌面窗口。报告冲突并停止创建。保留用户进程、启动项、任务和系统设置。登录前检查不能识别所有第三方自启动行为。
+- `logonConflicts` 非空时，新登录可能重复启动程序或唤起工作桌面窗口。报告冲突并停止创建。保留用户进程、启动项、任务和系统设置。登录前检查不能识别所有第三方自启动行为。只有仍在运行且设置了“忽略新实例”的任务可以免于重名拦截。用户另行要求调整 FanControl 和 Wallpaper Engine 启动行为时，参阅[可选的启动配置](references/setup.md#可选的启动配置)。普通测试、安装或升级都不运行应用或恢复配置的命令。
 - 自动创建要求同账号、未提权的本地控制台和已启用的 Windows 子会话。失败后停止，绝不回退到调用会话、控制台或会话 0。若系统拒绝自动登录，提示用户查阅[部署与接入](references/setup.md)。不要请求、查看或传递密码，不自动重试登录。
 - `managed=true` 表示本工具维护的专用测试桌面。任务结束后默认空闲 60 秒自动注销，连续任务可复用。仅在用户要求提前释放且所有任务已结束时使用 `-Action release`。禁止手动注销其他连接或按会话号结束进程。
 - 只选当前项目已登记的套件。目录中的 `snapshot` 标识已登记版本。要验证刚改的源码时，先按项目约定构建，准备并登记新快照，将下面的 `-Project $project` 换成 `-Manifest $manifest` 核对整份快照。不能把旧快照的结果归给新代码。
