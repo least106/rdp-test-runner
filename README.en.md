@@ -8,7 +8,7 @@ Run Windows GUI tests in another active RDP session **on the same machine**. Kee
 
 ## Requirements
 
-**v0.2.6** can create an isolated desktop on demand from the local console. Use Windows PowerShell 5.1, the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
+**v0.2.7** can create an isolated desktop on demand from the local console. Use Windows PowerShell 5.1, the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
 
 Only register trusted test programs. Sessions separate desktop input. Accounts can still share files and audio hardware, so configure silent playback in the suite and use different accounts for different trust levels.
 
@@ -57,7 +57,7 @@ Expect `passed` and exit code 0 for the probe. A new project list is empty. If s
 - Installation builds a small local .NET Framework viewer on a non-input Win32 desktop. `desktop` reports its `viewerPid` and `shell`. Windows may ignore the per-connection start program. With `system`, Explorer and its startup apps may still run. Even with `minimal`, scheduled logon tasks can fire. Test programs run in a separate RDP session.
 - After the last job, a managed child logs off after about 60 seconds of inactivity. Use `-Action release` for early cleanup. Keep unsaved work out of that desktop. Existing external sessions are left connected. Their clients control pointer synchronization.
 - If single sign-on fails with error 2055 or login times out, check the local policy. If permitted, use **Control Panel → Credential Manager → Windows Credentials → Add a generic credential**. Enter `rdp-test-runner/localhost` as the address, the exact output of `whoami` as the username, and the Windows account password in that local dialog. A PIN will not work. The local child viewer uses this optional entry only for the current account. Other software running as the same user may read a generic credential. Delete the entry in Credential Manager to revoke it. Never put secrets into chats, command lines, manifests or logs.
-- To upgrade from a stock v0.1.0 or v0.2.0–v0.2.5 installation, wait for jobs and the managed desktop to finish, extract the ZIP into a fresh directory and run `& "$kit\scripts\runner\Update-Runner.ps1" -InstallRoot $runner` from the new kit. Keep the task, configuration and snapshots. Move the old Skill outside the skills directory before installing the new one.
+- To upgrade from a stock v0.1.0 or v0.2.0–v0.2.6 installation, wait for jobs and the managed desktop to finish, extract the ZIP into a fresh directory and run `& "$kit\scripts\runner\Update-Runner.ps1" -InstallRoot $runner` from the new kit. Update both the Skill and the worker for v0.2.7 notifications. Keep the task, configuration and snapshots. Move the old Skill outside the skills directory before installing the new one.
 
 Each worker serializes access to the test desktop across installations. To coordinate with another tool using exclusive file locking, pass its existing local `.lock` file to `-SharedLockFile` during installation. The worker opens it read-only and exclusively for the job. A missing or inaccessible file blocks execution.
 
@@ -136,15 +136,23 @@ When `dispatched=false`, use the returned JSON and `status` instead of looking f
 
 ## Share one desktop across projects
 
-Use the same installation and Windows submitting account for all projects. v0.2.6 admits probes, runs, resumed tests, refreshes and integrated legacy dispatchers in FIFO order. Check `& $entry -Action queue` for position, project, suite and age. The first item may be waiting for an external lock. Separate installations or accounts retain mutual exclusion without shared ordering.
+Use the same installation and Windows submitting account for all projects. The queue admits probes, runs, resumed tests, refreshes and integrated legacy dispatchers in FIFO order. Check `& $entry -Action queue` for position, project, suite and age. The first item may be waiting for an external lock. Separate installations or accounts retain mutual exclusion without shared ordering.
 
-For a new probe or run, generate a fresh `$key = [guid]::NewGuid().ToString('N')`, save it and pass `-RequestId $key -WaitSeconds 0`. Poll `-Action status -JobId $key` if the client loses the reply. Repeating the same request with this ID does not dispatch again. The native CLI accepts `queue` and `--request-id`. A queued request can still run after a client timeout. Use `-Action cancel -JobId $key` to cancel your own queued job.
+For a new probe or run, generate a fresh `$key = [guid]::NewGuid().ToString('N')`, save it and pass `-RequestId $key -WaitSeconds 0`. If the client loses the reply, use `-Action wait -JobId $key` to follow that same ID. Repeating the same request with this ID does not dispatch again. The native CLI accepts `queue` and `--request-id`. A queued request can still run after a client timeout. Use `-Action cancel -JobId $key` to cancel your own queued job.
 
 Only contention starts a temporary hidden PowerShell coordinator. It exits after handoff. Waiting is limited to two hours, independent of test runtime. The dispatcher rechecks session ownership, snapshot and grant at the head. Lost coordinators fail pending requests without replay. The legacy submitter and refresh run synchronously in their original processes. A shared lock alone protects mutual exclusion. To join FIFO, legacy callers must [reserve their own turn](skills/rdp-test-runner/references/setup.md#接入已有调度器) before taking the shared lock.
 
 ## Retrieve results
 
-The Skill returns immediately by default. Use `& $entry -Action status -JobId $job.id` to poll, or `-Action cancel` to request cancellation. Keep the same ID when the state is `queued` or `running`, or the wait expires with CLI code 3. A wait deadline does not cancel the job.
+The v0.2.7 Skill can wait for a job while Codex continues other work. Hosts with background notifications can deliver the result to the active turn. A finished turn stays closed. With PowerShell, the command returns the receipt directly.
+
+~~~powershell
+& $entry -Action wait -JobId $job.id
+~~~
+
+- Add `-Until started` to receive a verified `running` state or an earlier terminal result. For `running`, wait again without that option for the final result.
+- The waiter listens for file events and rechecks every 15 seconds if no event arrives. A worker holding its job file can keep the job pending even when the observer lacks Task Scheduler access. Recovery still checks the scheduler before declaring a lost instance. Keep the same ID if the result cannot be verified.
+- Waiting defaults to 24 hours. A local deadline returns code 3 with `waitExpired=true`. The job can still run. Use `-Action status` for a single lookup or `-Action cancel` to request cancellation. Operator requests return immediately with code 4.
 
 Only `passed` with exit code 0 indicates success. Check `result.json`, the snapshot, `stdout.txt`, `stderr.txt` and `output` under `jobDirectory`. A suite timeout returns 124 and cancellation returns 125. Check `reason` and `error` for environment failures. Keep raw logs and screenshots out of public issues.
 

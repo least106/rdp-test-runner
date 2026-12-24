@@ -8,7 +8,7 @@
 
 ## 使用前
 
-- **v0.2.6 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
+- **v0.2.7 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
 - 每台电脑只需配置一次最低权限的按需计划任务。无需常驻服务。使用外部 RDP 时需指定专用测试连接。系统无法自动登录时，可选择[一次性本地配置或手动连接](skills/rdp-test-runner/references/setup.md#windows-要求额外登录时)。
 - 只登记可信的静音测试程序。桌面分离不会隔离同一账号的文件权限或音频设备。不同信任级别的项目应使用独立账号和安装目录。
 
@@ -36,7 +36,7 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 
 ## 2. 每台电脑配置一次执行器
 
-下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。旧版用户请先[升级执行器](skills/rdp-test-runner/references/setup.md#升级执行器)，保留已有的计划任务与项目。
+下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。从 v0.2.6 等旧版升级时，请同时更新 Skill 并按说明[升级执行器](skills/rdp-test-runner/references/setup.md#升级执行器)，保留已有的计划任务与项目。
 
 ~~~powershell
 $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
@@ -90,17 +90,29 @@ $manifest = (Get-Item -LiteralPath '.\snapshot\desktop-tests.json').FullName
 
 ### 多个项目同时提交
 
-v0.2.6 默认按进入队列的顺序自动交接测试桌面。同一安装、同一提交账号共用一个队列。不同项目可以并行开发和打包。已接入的旧入口和 `refresh` 保持同步等待，探测和测试可以异步提交。没有常驻服务。
+默认按进入队列的顺序自动交接测试桌面。同一安装、同一提交账号共用一个队列。不同项目可以并行开发和打包。已接入的旧入口和 `refresh` 保持同步等待，探测和测试可以异步提交。没有常驻服务。
 
 ~~~powershell
 & $entry -Action queue
 $key = [guid]::NewGuid().ToString('N')
 # For a reviewed, approved suite after a successful probe
 $job = & $entry -Action run -Project $project -Suite $suite -RequireAutoApproval -RequestId $key -WaitSeconds 0 | ConvertFrom-Json
-& $entry -Action status -JobId $key
+if ($job.state -in 'queued','running') {
+    & $entry -Action wait -JobId $job.id
+} else {
+    $job
+}
 ~~~
 
-`queue` 显示项目、用例、位置和入队时长。遇到 `queued` 或 `waitExpired` 继续查询原 ID。重发同一请求时复用 `-RequestId`，另一次测试生成新 ID。排队时间上限两小时，独立于调用方等待和用例运行时间。排到队首时再次核对会话、快照和授权。失效或已取消的任务不会启动测试。详见[多项目排队及旧入口接入](skills/rdp-test-runner/references/setup.md#多项目排队)。
+`queue` 显示项目、用例、位置和入队时长。用 `wait` 接收原 ID 的结果。重发同一请求时复用 `-RequestId`，另一次测试生成新 ID。排队时间上限两小时，独立于调用方等待和用例运行时间。排到队首时再次核对会话、快照和授权。失效或已取消的任务不会启动测试。详见[多项目排队及旧入口接入](skills/rdp-test-runner/references/setup.md#多项目排队)。
+
+### 在当前对话接收通知
+
+v0.2.7 的 Skill 可以在后台等待任务。支持后台通知的 Codex 环境会把结果交回当前仍在执行的调用，期间可以继续做其他工作。结束本轮后不会自动重启对话。没有通知接口时，PowerShell 的等待命令直接返回 JSON 和退出码。详见[接收通知](skills/rdp-test-runner/references/setup.md#把结果送回当前对话)。
+
+- `-Action wait -JobId $id` 等待最终结果或人工处理请求。已完成的任务立即返回。中断后用原 ID 继续等。
+- 需要确认启动时加 `-Until started`。收到 `running` 后再等终态。快速结束的任务可能直接返回终态。
+- 等待命令只监听本次任务的文件变化，没有事件时每 15 秒复核状态。未能确认结果时保留原 ID，不重新提交。
 
 ### 快照授权和项目授权
 
@@ -161,7 +173,7 @@ if ($job.state -eq 'passed') { .\tests\Confirm-DesktopResult.ps1 -JobDirectory $
 
 ## 4. 查询、取消和排查
 
-Skill 默认立即返回任务 ID。保存这个 ID，在同一提交账号下查询。仅在确实要停止任务时执行取消。
+Skill 提交默认立即返回任务 ID。保存这个 ID，在同一提交账号下查询。仅在确实要停止任务时执行取消。
 
 ~~~powershell
 & $entry -Action status -JobId $job.id
@@ -170,7 +182,7 @@ Skill 默认立即返回任务 ID。保存这个 ID，在同一提交账号下�
 
 | 结果 | 处理方式 |
 | --- | --- |
-| `queued`、`running` 或 `waitExpired` | 继续查询原 ID。等待到期时命令行返回 3，远端任务仍可能运行。 |
+| `queued`、`running` 或 `waitExpired` | 用 `wait` 继续等待原 ID。等待到期返回 3 和 `waitExpired=true`，不会取消测试。 |
 | `passed` 且退出码为 0 | 核对 `result.json`、快照标识和项目断言。 |
 | `testFailed` | 查看 `stdout.txt`、`stderr.txt` 和 `output`。声明的产物缺失也会导致失败。 |
 | `environmentFailed` | 检查 `reason`、`error`、会话和输入桌面。遇到 `busy` 先等占用者结束。 |

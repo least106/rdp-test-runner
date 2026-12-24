@@ -27,7 +27,7 @@ $probeKey = [guid]::NewGuid().ToString('N')
 
 - `-Action desktop` 只读查询。`enabled` 表示系统功能已开启，`canCreate` 表示来源、空闲条件和启动检查通过，登录与绘制仍须实测。`childSessionId=-1` 表示没有编号。`reserved=true` 表示 Windows 保留了未登录的编号，未发现对应会话。不要自行按编号注销。
 - 若 `enabled=false`，请由电脑管理员按本机策略决定是否使用 [WTSEnableChildSessions](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsenablechildsessions) 启用。启用后可能需重新登录父会话。运行器不会改远程桌面、注册表、防火墙或凭据保护设置。也可继续连接独立测试 RDP，传 `-ExistingOnly`。
-- v0.2.6 的 `probe` 与 `run` 默认只复用本工具创建的桌面，空闲时可自动创建。Windows 同时只支持一个活动子会话。已有外部连接时，仅在确认专用于测试且不会转发鼠标移动后，在两个命令上都指定 `-SessionId`。只有普通单次运行或探测且唯一候选已确认专供测试时才用 `-ExistingOnly`。它不能和 `-Mode interactive` 或 `-RequireAutoApproval` 组合。需要用户在场时只用 `-Mode interactive -SessionId $session`，未就绪时省略会话号。
+- v0.2.7 的 `probe` 与 `run` 默认只复用本工具创建的桌面，空闲时可自动创建。Windows 同时只支持一个活动子会话。已有外部连接时，仅在确认专用于测试且不会转发鼠标移动后，在两个命令上都指定 `-SessionId`。只有普通单次运行或探测且唯一候选已确认专供测试时才用 `-ExistingOnly`。它不能和 `-Mode interactive` 或 `-RequireAutoApproval` 组合。需要用户在场时只用 `-Mode interactive -SessionId $session`，未就绪时省略会话号。
 - 新登录前检查两类风险。检查器会比对工作会话的进程名与当前账号可见的、在 Microsoft 目录以外的交互式登录任务，也会检查当前用户的 `Run\WallpaperEngine` 与已运行的壁纸引擎。仅当任务策略是 `IgnoreNew`、状态为运行中且任务计划程序仍持有实例时，才跳过此任务的重名警告。只有同名进程不能证明该任务仍在运行。其余发现重名时，`logonConflicts` 给出程序名，`canCreate=false` 阻止新登录。该检查可能误报，无法覆盖脚本间接启动、服务、组任务或检查后发生的变更。不要为绕过检查而关闭用户程序或改启动配置。
 - 安装时使用 .NET Framework 的本地编译器生成 `RdpDesktop.exe`，仅在维持连接时运行。工具申请用最小启动程序代替常规桌面。用 `-Action desktop` 查看 `viewerPid` 和 `shell`。值为 `minimal` 表示已收到该程序的启动信号，`system` 表示未确认，Windows 仍可能启动资源管理器与登录项。两种情况下系统登录任务都可能运行，不承诺账号隔离。
 - `managed=true` 表示当前安装持有连接。任务运行时保持连接，任务结束后空闲约 60 秒自动注销。要提前释放，确认所有任务结束后执行 `& $entry -Action release`。只对工具本次创建且身份仍匹配的空闲连接有效。不要在自动桌面进行日常工作或保留未保存文件。
@@ -66,7 +66,7 @@ Set-Location (Join-Path $env:LOCALAPPDATA 'RdpTestRunner')
 
 ### 升级执行器
 
-等所有任务结束、自动桌面释放，备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，保留原安装目录、计划任务、项目和历史结果。更新 Skill 时也要更新执行器。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.5 升级。队列要求两者都升级到 v0.2.6。
+等所有任务结束、自动桌面释放，备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，保留原安装目录、计划任务、项目和历史结果。v0.2.7 的通知功能需要同时更新 Skill 和本机执行器。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.6 升级。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -85,7 +85,11 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 $key = [guid]::NewGuid().ToString('N')
 # Choose a new ID per test, and keep it if the client loses the reply.
 $job = & $entry -Action run -Project $project -Suite $suite -RequestId $key -RequireAutoApproval -WaitSeconds 0 | ConvertFrom-Json
-& $entry -Action status -JobId $key
+if ($job.state -in 'queued','running') {
+    & $entry -Action wait -JobId $job.id
+} else {
+    $job
+}
 # Only on an explicit cancellation request
 # & $entry -Action cancel -JobId $key
 ~~~
@@ -96,6 +100,36 @@ $job = & $entry -Action run -Project $project -Suite $suite -RequestId $key -Req
 - `-WaitSeconds` 限制调用方等待时间，返回 3 后仍可能自动运行。排队最长两小时，不占用套件的运行超时。提前取消会返回 125 且不启动测试。撤销、暂停、重新授权、快照变化或桌面所有权变化会阻止不匹配的任务运行。不要在排队期间替换测试文件。
 - 遇到竞争时按需启动一个隐藏的普通权限 PowerShell 调度进程，所有待提交的独立任务交接后退出。提交终端退出不代表取消。若调度进程异常退出，查询或下次提交会将未派发的任务标为 `coordinatorStopped`。不会自动重放。已派发的任务继续按原 ID 追踪。
 - `refresh` 和接入队列的旧调度器保持同步等待，调用方自行执行原有操作。它们不接受独立执行器的 `cancel`。同步提交者退出后，活动的旧计划任务仍占用位置。管理或升级前确认队列已空、任务已经停止并且受管桌面已释放。
+
+### 把结果送回当前对话
+
+使用 v0.2.7 Skill 和执行器。`wait` 是 Skill 入口的动作。沿用提交时的安装目录和账号。等待命令只跟踪一个已有 ID，临时监听该任务的收件箱或结果目录，收到文件事件后用执行器的 `status` 重新验证。监听前后都读取状态，任务已结束时直接返回。若一直没有文件事件，等待进程每 15 秒复核一次。它不会发起连接、授权、重新提交或取消任务。
+
+执行器运行期间会独占任务文件。校验任务绑定后，观察者可用占用状态确认任务仍待完成，只有已验证的启动记录能证明测试已启动。文件锁无法证明成功。缺少结果且文件锁已释放时，恢复逻辑仍会核对计划任务实例。当前环境无法核对时，保留 ID，从有权查询的普通权限环境重新等待。不要重提测试。
+
+- 默认等到终态或需要人工处理，返回一次 JSON 和相应退出码。需要单独确认启动时加 `-Until started`，以执行器的 `running` 回执为准。若先收到终态，直接处理该结果。只有 `running` 时才继续等待完成。
+- `wait` 默认最多等 86400 秒，`-WaitSeconds 0` 只查一次。等候到期返回 3 和 `waitExpired=true`，原任务继续。用原 ID 重新等待。测试本身也可能返回 3，要核对回执。人工待办立即返回 4，先处理人工步骤。
+- 在有 `functions.exec`、`notify` 和后台命令会话的 Codex 环境里，替换下面的 ID，在一个后台调用内运行。示例使用 Windows PowerShell 和默认 Skill 路径。自定义目录时沿用原入口与 `-InstallRoot`。只把任务 ID 带入命令，不拼接测试输出。 外层 PowerShell 用 `exit $LASTEXITCODE` 保留具体退出码。
+
+~~~javascript
+// @exec: {"yield_time_ms": 1}
+const id = "REPLACE_WITH_JOB_ID"
+if (!/^[0-9a-f]{32}$/.test(id)) throw Error("Invalid job ID")
+const cmd = 'powershell.exe -NoProfile -NonInteractive -File "$HOME\\.codex\\skills\\rdp-test-runner\\scripts\\Invoke-RdpTest.ps1" -Action wait -JobId ' + id + '\nexit $LASTEXITCODE'
+let task = await tools.exec_command({cmd, yield_time_ms: 30000})
+let output = task.output
+while (task.session_id) {
+  task = await tools.write_stdin({session_id: task.session_id, chars: "", yield_time_ms: 300000})
+  output += task.output
+}
+let receipt
+try { receipt = JSON.parse(output) } catch {}
+const state = receipt?.id === id ? receipt.state : "unverified"
+notify({id, state, exitCode: task.exit_code, waitExpired: receipt?.waitExpired === true})
+text(output)
+~~~
+
+保留本轮调用。用 `functions.wait` 收取同一调用的完整结果，没有其他工作时可以直接挂起等待。核对命令退出码及 JSON 中的 ID、状态、审批和结果文件，`unverified` 需要排查命令错误。这里的空输入只收取同一进程的输出。旧入口和 `refresh` 可以用相同方式等待原提交命令返回，不能对这两类任务另发 `wait`。若宿主没有后台通知接口，直接等待同一条 PowerShell 命令返回。工具中断时保留 ID，恢复后再等同一个任务。关闭对话或结束本轮后不会自动发起新对话。不要为此添加定时任务、弹窗或跨对话消息。
 
 ### 接入已有调度器
 

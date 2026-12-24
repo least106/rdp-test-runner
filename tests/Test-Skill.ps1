@@ -64,6 +64,14 @@ exit 0
         @('-Action','run','-Suite','smoke'),
         @('-Action','cancel','-JobId','..\other'),
         @('-Action','status'),
+        @('-Action','wait'),
+        @('-Action','wait','-JobId','..\other'),
+        @('-Action','wait','-JobId',('A'*32)),
+        @('-Action','wait','-JobId',('a'*32),'-SessionId','7'),
+        @('-Action','wait','-JobId',('a'*32),'-ExistingOnly'),
+        @('-Action','wait','-JobId',('a'*32),'-RequestId',('b'*32)),
+        @('-Action','wait','-JobId',('a'*32),'-Until','queued'),
+        @('-Action','status','-JobId',('a'*32),'-Until','started'),
         @('-Action','projects','-WaitSeconds','2'),
         @('-Action','release','-ExistingOnly'),
         @('-Action','desktop','-SessionId','7'),
@@ -115,6 +123,8 @@ exit 0
     $id = [guid]::NewGuid().ToString('N')
     $reply = Call-Entry @('-Action','status','-JobId',$id) 17 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "status $id") 'Status ID changed.'
+    $invalid = Call-Entry @('-Action','wait','-JobId',$id) 1
+    Require ($invalid -like '*Unexpected status ID*') 'An unbound reply was treated as a notification.'
     $reply = Call-Entry @('-Action','cancel','-JobId',$id) 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "cancel $id") 'Cancellation ID changed.'
     $remote = $here + 1
@@ -130,6 +140,15 @@ exit 0
     $reply = Call-Entry @('-Action','probe','-SessionId',"$remote",'-WaitSeconds','4','-InstallRoot',$runner) 3 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "probe --session $remote --wait 4") 'Probe options changed.'
     Write-Output 'PASS argument boundaries, job IDs, JSON and nonzero exit codes survive the wrapper'
+
+    [IO.File]::WriteAllText("$runner\rdp-test.ps1",@'
+if ($args.Count -ne 2 -or $args[0] -cne 'status') { throw 'Wait can only request an existing status.' }
+ConvertTo-Json -InputObject @{id=$args[1];state='waitingForUser';exitCode=$null;dispatched=$false}
+exit 4
+'@)
+    $reply = Call-Entry @('-Action','wait','-JobId',$id,'-Until','started','-WaitSeconds','1') 4 | ConvertFrom-Json
+    Require ($reply.id -ceq $id -and $reply.state -ceq 'waitingForUser' -and !$reply.waitExpired) 'Unexpected wait for operator.'
+    'PASS waiting for a receipt stops at a human decision without resuming the job'
 } finally {
     $env:RDP_TEST_RUNNER_HOME = $previous
     $resolved = (Get-Item -LiteralPath $root).FullName

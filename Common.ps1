@@ -452,7 +452,14 @@ function Get-RdpStatus($Config, $Request, [string]$Inbox, [string]$SubmitterSid)
             return [pscustomobject]$status
         }
     }
-    if (!$cached -and $instance -and (Test-RdpInstanceRunning $Config $instance)) { return [pscustomobject]$status }
+    if (!$cached -and $instance) {
+        # A bound worker keeps an exclusive claim through atomic result publication.
+        # An observer may be unable to enumerate scheduled tasks. A live claim can
+        # only keep the job pending; recovery still requires the scheduler check.
+        if ([IO.File]::Exists((Join-Path $dir 'claimed')) -and !(Test-RdpClaimReleased $dir)) { return [pscustomobject]$status }
+        if ([IO.File]::Exists($resultPath)) { return Get-RdpTerminalStatus (Read-RdpJson $resultPath) $Request $SubmitterSid $dir }
+        if (Test-RdpInstanceRunning $Config $instance) { return [pscustomobject]$status }
+    }
     if ([IO.File]::Exists($resultPath)) { return Get-RdpTerminalStatus (Read-RdpJson $resultPath) $Request $SubmitterSid $dir }
     if (!$started) {
         # Avoid reporting failure while the worker is still acquiring its desktop

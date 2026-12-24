@@ -106,6 +106,25 @@ try {
             Require ($running.state -ceq 'running' -and ![IO.File]::Exists($f.ResultPath)) 'A worker still holding its claim was recovered.'
         } finally { $claimed.Dispose() }
     }
+    Check 'a live worker can be observed without scheduler access, but a free claim cannot prove completion' {
+        foreach ($queued in $false,$true) {
+            $f = New-StatusFixture -Queued:$queued -Age 60
+            $script:onQuery = { throw 'Scheduler unavailable to this observer.' }
+            $held = [IO.File]::Open((Join-Path $f.Dir 'claimed'),'OpenOrCreate','Write','None')
+            try {
+                $pending = Status $f
+                $expected = if ($queued) { 'queued' } else { 'running' }
+                Require ($queries -eq 0 -and $pending.state -ceq $expected -and $null -eq $pending.exitCode) 'Live claim required scheduler access.'
+            } finally { $held.Dispose() }
+            Expect-Rejection { Status $f }
+            Require ($queries -eq 1 -and ![IO.File]::Exists($f.ResultPath) -and ![IO.File]::Exists($f.ReceiptPath) -and
+                ![IO.File]::Exists("$($f.Inbox)\$($f.Request.id).not-started.json")) 'Scheduler failure closed an uncertain job.'
+            if (!$queued) {
+                Write-WorkerResult $f
+                Require ((Status $f).exitCode -eq 27 -and $queries -eq 1) 'Terminal result was lost.'
+            }
+        }
+    }
     Check 'lost same-account instance publishes once for each WTS observation' {
         foreach ($reason in @('removed','disconnected','workerStopped')) {
             $f = New-StatusFixture

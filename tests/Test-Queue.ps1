@@ -11,7 +11,29 @@ $cli="$lab\rdp-test.ps1"
 $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $inbox="$lab\state\inbox\$sid"
 $lock=$null
+$observers=[Collections.Generic.List[object]]::new()
 function Require($Test,[string]$Message) { if (!$Test) { throw $Message } }
+function Start-ReceiptWait([string]$Id,[string]$Until='finished',[int]$Seconds=20) {
+    $entry="$runner\skills\rdp-test-runner\scripts\Invoke-RdpTest.ps1"
+    $base="$lab\wait-$Id-$Until-$Seconds"
+    $tokens=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"{0}"' -f $entry),
+        '-InstallRoot',('"{0}"' -f $lab),'-Action','wait','-JobId',$Id,'-Until',$Until,'-WaitSeconds',$Seconds)
+    $child=Start-Process -FilePath $ps -ArgumentList $tokens -WindowStyle Hidden -PassThru -RedirectStandardOutput "$base.out" -RedirectStandardError "$base.err"
+    # Windows PowerShell needs an open handle to read ExitCode after redirection.
+    $null=$child.Handle
+    $observers.Add($child)
+    [pscustomobject]@{process=$child;base=$base;id=$Id}
+}
+function Receive-Receipt($Observer,[int]$Code,[string]$State) {
+    $p=$Observer.process
+    Require ($p.WaitForExit(7000)) "No event for $($Observer.id) before recovery timer."
+    $p.WaitForExit()
+    $err=[IO.File]::ReadAllText("$($Observer.base).err")
+    Require ($p.ExitCode -eq $Code -and !$err) "Receipt exit $($p.ExitCode), expected $Code. $err $([IO.File]::ReadAllText("$($Observer.base).out"))"
+    $reply=Read-RdpJson "$($Observer.base).out"
+    Require ($reply.id -ceq $Observer.id -and $reply.state -ceq $State) "Unexpected receipt for $($Observer.id)."
+    $reply
+}
 function Invoke-TestCli([string[]]$Tokens,[int]$Expected=0,[string]$Pattern) {
     $ErrorActionPreference='Continue'
     $raw=@(& $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $cli @Tokens 2> "$lab\err.txt")
@@ -49,6 +71,7 @@ function Get-RdpSubmissionTarget { Get-IsolatedTestSessions }
 function Get-RdpHostPath { "$PSScriptRoot\owner" }
 function Get-RdpLiveHost($Path) { if ([IO.File]::Exists($Path)) { [pscustomobject]@{session=3;token='changed'} } }
 function Test-RdpTaskBusy { return $false }
+function Test-RdpInstanceRunning { throw 'The observer cannot read Task Scheduler.' }
 function Get-RdpTask {
     $stub=[pscustomobject]@{Root=$PSScriptRoot}
     $stub | Add-Member ScriptMethod RunEx {
@@ -57,6 +80,7 @@ function Get-RdpTask {
         $r=Read-RdpJson "$root\state\inbox\$User\$Job.json"
         if ($Flags -ne 12 -or $Target -ne 3) { throw 'Unexpected synthetic session.' }
         $dir="$root\state\jobs\$Job"
+        if ([IO.File]::Exists("$root\$Job.defer")) { return [pscustomobject]@{InstanceGuid=[guid]::NewGuid()} }
         [void][IO.Directory]::CreateDirectory($dir)
         [IO.File]::AppendAllText("$root\order.txt",$Job+[Environment]::NewLine)
         Write-RdpJson "$dir\result.json" @{id=$Job;session=3;userSid=$User;account=$r.targetAccount;submitterSid=$User
@@ -84,10 +108,20 @@ function Get-RdpTask {
     $owner=(Read-RdpJson "$inbox\$a.turn.json").owner
     Require ($owner.pid -eq (Read-RdpJson "$inbox\$c.turn.json").owner.pid) 'More than one coordinator.'
     'PASS shared lock, FIFO positions, one coordinator, idempotency, key collision and wait timeout'
+    $watchA=Start-ReceiptWait $a 'started'
+    $watchB=Start-ReceiptWait $b
+    $watchC=Start-ReceiptWait $c
+    $expires=Receive-Receipt (Start-ReceiptWait $c 'started' 1) 3 'queued'
+    Require ($expires.waitExpired -and !$expires.dispatched -and !$watchC.process.HasExited) 'A local deadline changed the job.'
     $cancel=Invoke-TestCli @('cancel',$b) 125
     $cancelled=Invoke-TestCli @('status',$b) 125
     Require ($cancelled.state -eq 'cancelled' -and !$cancel.dispatched) 'Cancellation failed.'
+    $notice=Receive-Receipt $watchB 125 'cancelled'
+    Require (!$notice.dispatched -and !$watchA.process.HasExited -and !$watchC.process.HasExited) 'Cancellation notified an unrelated observer.'
     $lock.Dispose();$lock=$null
+    $null=Receive-Receipt $watchA 0 'passed'
+    $null=Receive-Receipt $watchC 0 'passed'
+    'PASS concurrent waiters distinguish their own fast finish, cancellation and local deadline'
     Wait-ForFile "$lab\state\jobs\$c\result.json"
     $repeat=Submit-Probe $a
     $done=Invoke-TestCli @('status',$c)
@@ -129,6 +163,32 @@ function Get-RdpTask {
     $order=@(Get-Content "$lab\order.txt" | Select-Object -Skip 2)
     Require (($order -join ',') -ceq ($batch.items.id -join ',')) 'Execution order differs from admission order.'
     'PASS five simultaneous submissions produce four FIFO jobs with one coordinator'
+    # Release the synthetic worker in two stages. No file is written to the live installation.
+    $slow=[guid]::NewGuid().ToString('N')
+    [IO.File]::WriteAllText("$lab\$slow.defer",'')
+    $null=Submit-Probe $slow
+    $onStart=Start-ReceiptWait $slow 'started'
+    $onEnd=Start-ReceiptWait $slow
+    $pending=Receive-Receipt (Start-ReceiptWait $slow 'finished' 1) 3 'queued'
+    Require ($pending.waitExpired -and $pending.jobDirectory -and !$onStart.process.HasExited) 'Dispatch was mistaken for startup.'
+    $dir="$lab\state\jobs\$slow"
+    [void][IO.Directory]::CreateDirectory($dir)
+    $claim=[IO.File]::Open("$dir\claimed",'CreateNew','Write','None')
+    try {
+        $record=Read-RdpJson "$lab\state\jobs\$a\result.json"
+        $record.id=$slow
+        $record.state='running'
+        $record.exitCode=$null
+        Write-RdpJson "$dir\started.json" $record
+        $null=Receive-Receipt $onStart 0 'running'
+        Require (!$onEnd.process.HasExited) 'Started was reported as finished.'
+        $record.state='testFailed'
+        $record.exitCode=23
+        Write-RdpJson "$dir\result.json" $record
+    } finally { $claim.Dispose() }
+    $null=Receive-Receipt $onEnd 23 'testFailed'
+    $null=Receive-Receipt (Start-ReceiptWait $slow 'started') 23 'testFailed'
+    'PASS scheduled, running and finished are distinct and reattaching preserves the test failure'
     & "$PSScriptRoot\New-PermissionFixture.ps1" -Destination "$lab\fixture"
     $manifest="$lab\fixture\desktop-tests.json"
     $null=& "$lab\Register-Project.ps1" -Manifest $manifest -Submitter $sid
@@ -156,6 +216,10 @@ function Get-RdpTask {
     'PASS abandoned or expired reservations fail without dispatch or replay'
 } finally {
     if ($lock) { $lock.Dispose() }
+    foreach ($child in $observers) {
+        if (!$child.HasExited) { $null=$child.WaitForExit(23000) }
+        $child.Dispose()
+    }
     if ($owner) {
         $process=Get-Process -Id $owner.pid -ErrorAction SilentlyContinue
         if ($process -and $process.StartTime.ToUniversalTime().Ticks -eq $owner.start) { $null=$process.WaitForExit(4000) }

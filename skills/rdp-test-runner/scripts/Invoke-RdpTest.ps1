@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','wait','cancel')][string]$Action,
     [string]$InstallRoot = $env:RDP_TEST_RUNNER_HOME,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Project,
     [ValidateNotNullOrEmpty()][string]$Manifest,
@@ -12,9 +12,79 @@ param(
     [ValidateRange(1,2147483647)][int]$SessionId,
     [ValidatePattern('\A[0-9a-f]{32}\z')][string]$RequestId,
     [ValidateRange(0,86400)][int]$WaitSeconds = 0,
+    [ValidateSet('started','finished')][string]$Until = 'finished',
     [ValidatePattern('\A[0-9a-f]{32}\z')][string]$JobId
 )
 $ErrorActionPreference = 'Stop'
+
+# The installed CLI remains the sole authority for binding and recovery. File
+# notifications only wake this invocation. Never dispatch, resume or cancel here.
+function Wait-RdpReceipt {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $token = 'RdpReceipt.' + [guid]::NewGuid().ToString('N')
+    $watch = $null
+    try {
+        while ($true) {
+            $raw = & $cli status $JobId
+            $code = $LASTEXITCODE
+            if (!$raw) { throw "No status returned for $JobId." }
+            $receipt = ConvertFrom-Json -InputObject ($raw -join ' ')
+            if ($receipt.id -cne $JobId) { throw 'Unexpected status ID.' }
+            if ($code -ne 0 -or $receipt.state -cnotin 'queued','running' -or
+                ($Until -eq 'started' -and $receipt.state -ceq 'running') -or !$WaitSeconds) {
+                $raw
+                exit $code
+            }
+            $left = $WaitSeconds - $timer.Elapsed.TotalSeconds
+            if ($left -le 0) {
+                $receipt | Add-Member NoteProperty waitExpired $true
+                ConvertTo-Json -InputObject $receipt -Depth 10
+                exit 3
+            }
+
+            # Watch one directory at a time. The runner publishes JSON by atomic rename.
+            if (!$watch) {
+                $root = ([IO.File]::ReadAllText("$InstallRoot\runner.json") | ConvertFrom-Json).stateRoot
+                $inbox = Join-Path $root ('inbox\' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+                $jobs = Join-Path $root 'jobs'
+            }
+            $path = $inbox
+            $filter = "$JobId.*"
+            $eventName = 'Renamed'
+            if ($receipt.jobDirectory) {
+                if ([IO.Directory]::Exists("$jobs\$JobId")) {
+                    $path = "$jobs\$JobId"
+                    $filter = '*.json'
+                } elseif ([IO.File]::Exists("$inbox\$JobId.dispatch.json")) {
+                    $path = $jobs
+                    $filter = $JobId
+                    $eventName = 'Created'
+                }
+            }
+            if (!$watch -or $watch.Path -ine $path) {
+                if ($watch) {
+                    Unregister-Event -SourceIdentifier $token
+                    $watch.Dispose()
+                }
+                $watch = [IO.FileSystemWatcher]::new($path,$filter)
+                $null = Register-ObjectEvent -InputObject $watch -EventName $eventName -SourceIdentifier $token
+                $watch.EnableRaisingEvents = $true
+                # Re-read after subscribing so a fast handoff cannot be missed.
+                continue
+            }
+            # A crashed coordinator/worker may never publish another file.
+            $change = Wait-Event -SourceIdentifier $token -Timeout ([Math]::Min(15,[int][Math]::Ceiling($left)))
+            if ($change) { Remove-Event -EventIdentifier $change.EventIdentifier }
+        }
+    } finally {
+        if ($watch) {
+            Unregister-Event -SourceIdentifier $token -ErrorAction SilentlyContinue
+            $watch.Dispose()
+            Remove-Event -SourceIdentifier $token -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 try {
     # Forward a closed argument list. Even a suite allowing the current RDP must use another session.
     $options = @($Action.ToLowerInvariant())
@@ -30,10 +100,11 @@ try {
         $options += @('--project',$selector,'--suite',$Suite)
     } elseif ($Project -or $Manifest -or $Suite) { throw 'Project and suite options require inspect, refresh or run.' }
 
-    if ($Action -in 'status','cancel','resume') {
+    if ($Action -in 'status','wait','cancel','resume') {
         if ($JobId -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Specify a canonical -JobId.' }
         $options += $JobId
-    } elseif ($JobId) { throw 'Job ID requires status, cancel or resume.' }
+    } elseif ($JobId) { throw 'Job ID requires status, wait, cancel or resume.' }
+    if ($Action -ne 'wait' -and $PSBoundParameters.ContainsKey('Until')) { throw '-Until requires -Action wait.' }
     if ($PSBoundParameters.ContainsKey('RequestId')) {
         if ($Action -notin 'probe','run' -or $RequestId -cnotmatch '\A[0-9a-f]{32}\z' -or $RequestId -ceq [guid]::Empty.ToString('N')) {
             throw '-RequestId requires a canonical non-empty GUID without dashes for probe or run.'
@@ -66,7 +137,10 @@ try {
         if ($ExistingOnly) { $options += @('--desktop','existing') }
         elseif (!$SessionId -and !$Mode) { $options += @('--desktop','managed') }
         $options += @('--wait',"$WaitSeconds")
-    } elseif ($ExistingOnly -or $SessionId -or $PSBoundParameters.ContainsKey('WaitSeconds')) { throw 'Session and wait options require probe, run or resume.' }
+    } elseif ($Action -eq 'wait') {
+        if ($ExistingOnly -or $SessionId) { throw 'Wait does not select a desktop.' }
+        if (!$PSBoundParameters.ContainsKey('WaitSeconds')) { $WaitSeconds = 86400 }
+    } elseif ($ExistingOnly -or $SessionId -or $PSBoundParameters.ContainsKey('WaitSeconds')) { throw 'Session and wait options require probe, run, resume or wait.' }
 
     if (!$InstallRoot) { $InstallRoot = Join-Path $env:LOCALAPPDATA 'RdpTestRunner' }
     if ($Action -eq 'sessions' -and (Test-Path -LiteralPath "$PSScriptRoot\runner\rdp-test.ps1")) {
@@ -76,8 +150,11 @@ try {
         throw 'No configured local runner. Check -InstallRoot or RDP_TEST_RUNNER_HOME and references/setup.md.'
     }
     $cli = Join-Path $InstallRoot 'rdp-test.ps1'
-    & $cli @options
-    exit $LASTEXITCODE
+    if ($Action -eq 'wait') { Wait-RdpReceipt }
+    else {
+        & $cli @options
+        exit $LASTEXITCODE
+    }
 } catch {
     [Console]::Error.WriteLine($_.Exception.Message)
     exit 1
