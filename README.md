@@ -8,7 +8,7 @@
 
 ## 使用前
 
-- **v0.2.9 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
+- **v0.2.10 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
 - 每台电脑只需配置一次最低权限的按需计划任务。无需常驻服务。使用外部 RDP 时需指定专用测试连接。系统无法自动登录时，可选择[一次性本地配置或手动连接](skills/rdp-test-runner/references/setup.md#windows-要求额外登录时)。
 - 只登记可信的静音测试程序。桌面分离不会隔离同一账号的文件权限或音频设备。不同信任级别的项目应使用独立账号和安装目录。
 
@@ -36,7 +36,7 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 
 ## 2. 每台电脑配置一次执行器
 
-下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。从 v0.2.8 等旧版升级时，请同时更新 Skill 并按说明[升级执行器](skills/rdp-test-runner/references/setup.md#升级执行器)，保留已有的计划任务与项目。
+下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。从 v0.2.9 等旧版升级时，请同时更新 Skill 并按说明[升级执行器](skills/rdp-test-runner/references/setup.md#升级执行器)，保留已有的计划任务与项目。
 
 ~~~powershell
 $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
@@ -203,6 +203,10 @@ Skill 提交默认立即返回任务 ID。保存这个 ID，在同一提交账�
 `jobDirectory` 下保存结果与产物。若会话消失，查询可能返回恢复生成的失败回执。请勿把含账号、路径或桌面内容的回执和截图直接贴到公开 issue。
 
 ### 手动启动的程序和退出授权
+
+可选的[一次确认](skills/rdp-test-runner/references/setup.md#一次确认)适用于单独登记、仅用于测试的管理员窗口程序。AI 说明程序用途，执行器在同账号可见 RDP 内复核项目、套件、路径、哈希、进程创建时间与会话。用例通过后先显示 8 秒说明，再请求 Windows UAC。确认后只结束本次核验的实例，不需要打开授权列表。未保存的修改会丢失。拒绝或超时不重试。应用启动时需要的 UAC 仍由本人确认。
+
+登记时给 `Register-Project.ps1` 添加 `-CleanupSuite observe -CleanupApp TestWindow.exe`。提交交互任务时带 `-ConfirmCleanup TestWindow.exe -CleanupDescription '本次验证设置窗口的专用样例'`。程序须位于原清单所在目录。不要登记日常使用的程序。调用方需检查 `exitReview.state` 和残留记录。身份不明或存在冲突时保留手动勾选流程。
 
 `activity.json` 保存主进程身份、起止时间、退出码和执行器发出的终止请求。控制退出码不能确定是谁关了窗口。对专用可见 RDP 里的 `interactive` 用例，执行器还会记录用例启动后新出现的外部窗口进程。时间关联不能证明归属，已有进程、短暂窗口和无窗口程序可能不在记录内。
 

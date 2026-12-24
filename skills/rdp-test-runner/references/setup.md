@@ -66,7 +66,7 @@ Set-Location (Join-Path $env:LOCALAPPDATA 'RdpTestRunner')
 
 ### 升级执行器
 
-等所有任务结束、自动桌面释放，关闭退出授权窗口并备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，默认保留原计划任务、项目和历史结果。退出授权提示和自动识别需要同时更新 Skill 和本机执行器。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.8 升级。
+等所有任务结束、自动桌面释放，关闭退出授权窗口并备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，默认保留原计划任务、项目和历史结果。一次确认和退出授权提示需要同时更新 Skill 和本机执行器。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.9 升级。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -77,6 +77,22 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 核对成功后，将旧 Skill 移至技能目录之外，再将新目录装入同一位置。自定义执行器路径要相应替换。不要重复注册任务。
 
 新安装默认用 `RdpDesktop.exe --worker` 无控制台启动。旧安装只更新文件会保留 PowerShell 入口，核对身份和独立桌面后，执行器只脱离自己的控制台，启动瞬间仍可能短暂显示终端。`workerConsole` 为 `none` 表示没有控制台，`detached` 表示已脱离，`attached` 或 `detachFailed` 表示仍需检查。经部署者授权，备份任务定义和权限，再对上面的更新命令加 `-WorkerHost Windowless`。回退入口用 `-WorkerHost Legacy`。两个入口都强制校验账号、最低权限、无触发器和原安装路径。此选项不影响测试应用主动创建的窗口，也不修改其他调度器的任务。
+
+### 一次确认
+
+从 v0.2.10 起，部署者可以在登记项目时给一个交互套件指定一个独立、仅供测试的窗口程序。程序必须放在原清单目录顶层并随快照登记。文件名只用英文字母、数字、下划线或连字符，扩展名为 `.exe`。请使用与日常程序分开的测试副本。不要把常用应用、系统工具、服务或可能承载未保存工作的程序设为退出目标。只在信任同账号程序、安装目录和快照的环境使用。
+
+~~~powershell
+& "$runner\Register-Project.ps1" -Manifest $manifest -Submitter $sid -CleanupSuite observe -CleanupApp TestWindow.exe
+$info = & $entry -Action inspect -Manifest $manifest -Suite observe | ConvertFrom-Json
+& $entry -Action run -Mode interactive -SessionId $session -Manifest $manifest -Suite observe -ConfirmCleanup $info.cleanupTarget.image -CleanupDescription '本次验证设置窗口的专用样例'
+~~~
+
+`$sid` 是当前同账号的 SID，`$session` 是已探测且由本人指定的可见测试 RDP。`observe` 需要 `requiresInteraction=true`，测试入口本身仍须以普通权限运行。登记时固定原路径和文件哈希，清单不能自行声明此能力。重新登记需再次指定，自动刷新不会继承。调用方可在 `resume` 时传同样的参数。原生命令用 `--cleanup confirm --cleanup-app TestWindow.exe --cleanup-description "Test settings window"`。说明为 4 至 80 个字符的单行文字，只用于展示。不要包含敏感信息、命令或换行。
+
+用户在套件运行期间从登记的原目录手动打开专用程序，自行确认启动所需的 UAC。此功能不会启动管理员程序。测试成功后，执行器只对本次新观测到、仍可见且唯一匹配的实例显示说明，约 8 秒内可点「保留程序」。确认 Windows 对 `RdpCleanup.exe` 的提升请求后，它再次核验原任务的有效期、会话、账号、注册记录、路径、哈希、进程创建时间与保护状态，强制结束该管理员实例，随后退出。清理确认最多有效 60 秒。超时无法替用户关闭 Windows 安全桌面上的弹窗，迟到的确认不会执行清理。
+
+AI 说明不构成授权依据。常驻程序、隐藏窗口、同名多实例、异常记录或文件变化均不能依靠名称猜测。程序用途无法确认时不要使用此模式。`manualReview` 时可在测试 RDP 手动打开 `RdpCleanup.exe`。`nothingToClose` 表示没有待处理的观测对象。测试未通过时跳过一次确认。拒绝后不重试。结果保存在 `exitReview`，和测试结论分开判断。测试已通过时也要检查退出状态和残留。
 
 ### 本次退出授权
 

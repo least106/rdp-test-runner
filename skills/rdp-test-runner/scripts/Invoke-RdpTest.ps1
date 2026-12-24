@@ -10,6 +10,8 @@ param(
     [switch]$ExistingOnly,
     [switch]$RequireAutoApproval,
     [switch]$PromptForCleanup,
+    [string]$ConfirmCleanup,
+    [string]$CleanupDescription,
     [ValidateRange(1,2147483647)][int]$SessionId,
     [ValidatePattern('\A[0-9a-f]{32}\z')][string]$RequestId,
     [ValidateRange(0,86400)][int]$WaitSeconds = 0,
@@ -128,6 +130,14 @@ try {
         $options += @('--approval','auto')
     }
     if ($Action -eq 'resume' -and (!$SessionId -or $ExistingOnly)) { throw 'Resume requires a specific dedicated -SessionId.' }
+    if ($PSBoundParameters.ContainsKey('ConfirmCleanup') -or $PSBoundParameters.ContainsKey('CleanupDescription')) {
+        if (!$SessionId -or ($Action -ne 'resume' -and ($Action -ne 'run' -or $Mode -ne 'interactive')) -or
+            $PromptForCleanup -or $ConfirmCleanup -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,62}\.exe\z' -or
+            [string]::IsNullOrWhiteSpace($CleanupDescription)) {
+            throw 'Use -ConfirmCleanup <registered.exe> -CleanupDescription <purpose> with a dedicated interactive -SessionId, without -PromptForCleanup.'
+        }
+        $options += @('--cleanup','confirm','--cleanup-app',$ConfirmCleanup,'--cleanup-description',$CleanupDescription)
+    }
     if ($PromptForCleanup) {
         if (!$SessionId -or ($Action -ne 'resume' -and ($Action -ne 'run' -or $Mode -ne 'interactive'))) {
             throw '-PromptForCleanup requires a visible -SessionId with -Action run -Mode interactive or -Action resume.'

@@ -60,6 +60,7 @@ function Resolve-RdpSuite {
     param($Config, $Project, $Suite, $SubmitterSid, $Overrides)
     if ($Project -cne 'sample' -or $Suite -cne 'smoke' -or $SubmitterSid -ne $sid) { throw 'Unregistered test suite.' }
     [pscustomobject]@{Executable=(Get-RdpPowerShell); WorkingDirectory=$root; TimeoutSeconds=$clockSeconds
+        CleanupTarget=$companionFixture
         Arguments=@('-NoProfile','-NonInteractive','-File',$fixture,$fixtureState,'{output}\test report.txt')
         Environment=@{FIXTURE_SESSION=[string]$workerSession; FIXTURE_OUT='{output}'; FIXTURE_CANCEL="$root\inbox\$sid\$script:job.cancel"}; Artifacts=@('report.txt')
         IsScript=$true; RequiresAdministrator=$adminFixture; RequiresInteraction=$interactiveFixture
@@ -322,6 +323,26 @@ exit 0
         New-Submission @{managed=$false;interactive=$true;promptForCleanup=$true}
         $noticed = Run-Submitted 'passed'
         Require ($script:notices -eq 1 -and $noticed.cleanupNotice -eq 'launched') 'Expected one notice for the interactive job.'
+        $interactiveFixture=$true
+        $reg=[guid]::NewGuid().ToString('N')
+        $pick=@{image='TestWindow.exe';registration=$reg;description='Small test window'}
+        $companionFixture=@{image='TestWindow.exe';registration=$reg}
+        New-Submission @{managed=$false;interactive=$true;confirmCleanup=$pick}
+        $ambiguous=Run-Submitted 'passed'
+        Require ($ambiguous.exitReview.state -eq 'manualReview' -and !$ambiguous.exitReview.requestedAt) 'Unrelated window escalated.'
+        foreach ($bad in @(@{interactive=$false;managed=$false},@{interactive=$true;managed=$true},
+            @{interactive=$true;managed=$false;promptForCleanup=$true},@{interactive=$true;managed=$false;mode='probe'})) {
+            $bad.confirmCleanup=$pick
+            New-Submission $bad
+            $r=Run-Submitted 'environmentFailed'
+            Require ($null -eq $r.processExitCode -and !$r.exitReview) 'Non-interactive confirmation admitted.'
+        }
+        $pick.registration=[guid]::NewGuid().ToString('N')
+        New-Submission @{managed=$false;interactive=$true;confirmCleanup=$pick}
+        $r=Run-Submitted 'environmentFailed'
+        Require (!$r.exitReview -and $r.error -like '*registration has changed*') 'Old registration accepted.'
+        $interactiveFixture=$false
+        $companionFixture=$null
         foreach ($bad in @(@{managed=$true;interactive=$true},@{managed=$false;interactive=$false},@{managed=$false;interactive=$true;mode='probe'})) {
             $bad.promptForCleanup=$true
             New-Submission $bad

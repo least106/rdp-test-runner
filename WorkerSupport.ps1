@@ -398,7 +398,69 @@ function Resolve-RdpBoundSuite {
         $Context.Requirements = $requirements
         Assert-RdpAutoApproval $Context
     }
+    if ($request.confirmCleanup) {
+        $companion=$suite.CleanupTarget
+        if (!$requirements.requiresInteraction -or !$companion -or
+            $companion.image -cne $request.confirmCleanup.image -or
+            $companion.registration -cne $request.confirmCleanup.registration) {
+            throw 'Companion registration has changed. Use manual review.'
+        }
+        $Context.Result.confirmCleanup=$request.confirmCleanup
+    }
     return $suite
+}
+
+function Invoke-RdpExitConfirmation($Context) {
+    # Only the ordinary worker can initiate the handoff, after the root and all
+    # tests have finished. Closing this exclusive claim invalidates late UAC.
+    $result=$Context.Result
+    $a=$result.activity
+    $review=[ordered]@{state='manualReview';image=$result.confirmCleanup.image}
+    if ($result.state -ne 'passed') { $review.state='skipped'; return $review }
+    if (!$a -or $a.observationError -or !$a.rootExitedAt -or $a.rootExitCode -ne 0) { return $review }
+    $live=@($a.externalProcesses|Where-Object state -notin 'exited','replaced')
+    if (!$live.Count) { $review.state='nothingToClose'; return $review }
+    if ($live.Count -ne 1 -or $live[0].state -cne 'present' -or $live[0].image -cne $review.image -or
+        @($a.externalProcesses|Where-Object image -eq $review.image).Count -ne 1) { return $review }
+    $review.pid=$live[0].pid
+    $review.created=$live[0].created
+    if (!$result.interactive -or $result.managed -or $Context.Identity.Elevated -or
+        $Context.Identity.Session -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or
+        $Context.SubmitterSid -ne $Context.Identity.UserSid) { return $review }
+    $null=Assert-RdpLiveDesktop $Context.Request $Context.JobId $Context.Identity $Context.SubmitterSid
+    $start=[Diagnostics.ProcessStartInfo]::new()
+    $start.FileName=Join-Path $PSScriptRoot 'RdpCleanup.exe'
+    $start.WorkingDirectory=$PSScriptRoot
+    $start.Arguments='--finish'
+    $start.EnvironmentVariables['RDP_TEST_FINISH_JOB']=$Context.JobId
+    $start.UseShellExecute=$false
+    $start.CreateNoWindow=$true
+    $path=Join-Path ([IO.Path]::GetDirectoryName($Context.ActivityPath)) 'finish.claim'
+    $lease=[IO.File]::Open($path,'CreateNew','Write','None')
+    try {
+        $review.requestedAt=[DateTime]::UtcNow.ToString('o')
+        $child=[Diagnostics.Process]::Start($start)
+        try {
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            while (!$child.WaitForExit(250)) {
+                if ([IO.File]::Exists($Context.Cancel)) { $review.state='cancelled';return $review }
+                if ($timer.Elapsed.TotalSeconds -ge 65) { $review.state='expired';return $review }
+            }
+            $review.state=switch ($child.ExitCode) {
+                0 {'exited'}
+                1223 {'declined'}
+                3 {'expired'}
+                4 {'unconfirmed'}
+                5 {'manualReview'}
+                default {'unavailable'}
+            }
+            if ($review.state -eq 'exited' -and (Get-RdpAppState $live[0] $a.session) -notin 'exited','replaced') {
+                $review.state='unconfirmed'
+            }
+        } finally { $child.Dispose() }
+    } finally { $lease.Dispose() }
+    $review.finished=[DateTime]::UtcNow.ToString('o')
+    return $review
 }
 
 function Invoke-RdpWorker {
@@ -446,6 +508,16 @@ function Invoke-RdpWorker {
              $request.mode -cne 'run' -or !$result.interactive -or $request.managed -isnot [bool] -or
              $identity.UserSid -ne $submission.Sid -or $request.requireAutoApproval)) {
             throw 'Cleanup notices require a dedicated same-account interactive test.'
+        }
+        if ($request.PSObject.Properties['confirmCleanup']) {
+            $c=$request.confirmCleanup
+            if ($c -isnot [pscustomobject] -or $request.PSObject.Properties['promptForCleanup'] -or
+                $c.image -isnot [string] -or $c.registration -isnot [string] -or
+                $c.registration -cnotmatch '\A[a-f0-9]{32}\z' -or !(Test-RdpCleanupDescription $c.description) -or
+                $request.mode -cne 'run' -or !$result.interactive -or $request.managed -isnot [bool] -or
+                $identity.UserSid -ne $submission.Sid -or $request.requireAutoApproval -or $request.approvalId) {
+                throw 'Invalid interactive exit confirmation.'
+            }
         }
         foreach ($field in @('mode','originSessionId','project','suite','snapshot')) { $result[$field] = $request.$field }
         $requestedAt = ConvertTo-RdpTime $request.requestedAt
@@ -541,6 +613,10 @@ function Invoke-RdpWorker {
                     $result.stage = 'artifacts'; $result.reason = 'artifactCheckFailed'
                 }
             }
+        }
+        if ($result.confirmCleanup) {
+            try { $result.exitReview=Invoke-RdpExitConfirmation $context }
+            catch { $result.exitReview=@{state='unavailable';error=$_.Exception.GetBaseException().Message} }
         }
         $result.finished = [DateTime]::UtcNow.ToString('o')
         Write-RdpJson -Path "$jobDirectory\result.json" -Value $result

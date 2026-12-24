@@ -85,6 +85,9 @@ exit 0
         ($run + @('-RequireAutoApproval','-ExistingOnly')),
         @('-Action','probe','-RequireAutoApproval'),
         @('-Action','probe','-PromptForCleanup'),
+        @('-Action','probe','-ConfirmCleanup','Sample.exe','-CleanupDescription','My test window'),
+        ($run + @('-Mode','interactive','-SessionId',"$remote",'-ConfirmCleanup','Sample.exe')),
+        ($run + @('-Mode','interactive','-SessionId',"$remote",'-ConfirmCleanup','Sample.exe','-CleanupDescription','My test window','-PromptForCleanup')),
         ($run + @('-PromptForCleanup')),
         ($run + @('-Mode','interactive','-PromptForCleanup')),
         ($run + @('-Mode','auto','-PromptForCleanup')),
@@ -149,6 +152,8 @@ exit 0
     Require (($reply.tokens -join ' ') -ceq "run --project example --suite smoke --mode interactive --cleanup prompt --session $remote --wait 0") 'Missing opt-in notice.'
     $reply = Call-Entry @('-Action','resume','-JobId',$id,'-SessionId',"$remote",'-PromptForCleanup') 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "resume $id --cleanup prompt --session $remote --wait 0") 'Resume dropped the notice.'
+    $reply=Call-Entry ($run+@('-Mode','interactive','-SessionId',"$remote",'-ConfirmCleanup','Sample.exe','-CleanupDescription','My test window')) 0|ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "run --project example --suite smoke --mode interactive --cleanup confirm --cleanup-app Sample.exe --cleanup-description My test window --session $remote --wait 0") 'Confirmation fields dropped.'
     'PASS inspection, mode and resume select a closed action and forward no unrelated flags'
     $reply = Call-Entry @('-Action','probe','-SessionId',"$remote",'-WaitSeconds','4','-InstallRoot',$runner) 3 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "probe --session $remote --wait 4") 'Probe options changed.'

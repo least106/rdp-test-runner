@@ -1,5 +1,5 @@
-// Optional operator UI. Only an operator launch or click in the dedicated RDP can request UAC.
-// The dispatcher cannot supply a PID. Only the handles checked by the operator remain open.
+// Operator UI and single-use review of a registered test companion.
+// No caller-supplied PID, executable path, command or elevated shell.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -11,19 +11,40 @@ using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: AssemblyVersion("0.2.9.0")]
+[assembly: AssemblyVersion("0.2.10.0")]
 namespace RdpTest {
     [DataContract]
     sealed class Seen {
         [DataMember(IsRequired=true)] public int pid { get; set; }
         [DataMember(IsRequired=true)] public string created { get; set; }
         [DataMember(IsRequired=true)] public string state { get; set; }
+        [DataMember] public string observedAt { get; set; }
+        [DataMember] public string image { get; set; }
+    }
+    [DataContract]
+    sealed class Companion {
+        [DataMember] public string registration { get; set; }
+        [DataMember] public string image { get; set; }
+        [DataMember] public string description { get; set; }
+        [DataMember] public string suite { get; set; }
+        [DataMember] public string sha256 { get; set; }
+    }
+    [DataContract]
+    sealed class Registration {
+        [DataMember] public string project { get; set; }
+        [DataMember] public string sourceRoot { get; set; }
+        [DataMember] public string snapshot { get; set; }
+        [DataMember] public string snapshotRoot { get; set; }
+        [DataMember] public string[] submitterSids { get; set; }
+        [DataMember] public Companion cleanupTarget { get; set; }
     }
     [DataContract]
     sealed class Run {
@@ -42,6 +63,11 @@ namespace RdpTest {
         [DataMember] public string rootStartedAt { get; set; }
         [DataMember] public string observedAt { get; set; }
         [DataMember] public int rootPid { get; set; }
+        [DataMember] public string snapshot { get; set; }
+        [DataMember] public string rootExitedAt { get; set; }
+        [DataMember] public string observationError { get; set; }
+        [DataMember] public int? rootExitCode { get; set; }
+        [DataMember] public Companion confirmCleanup { get; set; }
         [DataMember] public Seen[] externalProcesses { get; set; }
 
         public static string Child(string parent, string name) {
@@ -50,10 +76,13 @@ namespace RdpTest {
             return path;
         }
         public static Run Read(string directory, string leaf) {
+            return ReadRecord<Run>(directory,leaf);
+        }
+        public static T ReadRecord<T>(string directory, string leaf) {
             string path = Child(directory,leaf);
             using (var stream = new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite | FileShare.Delete)) {
                 if (stream.Length > 131072) throw new InvalidDataException();
-                return (Run)new DataContractJsonSerializer(typeof(Run)).ReadObject(stream);
+                return (T)new DataContractJsonSerializer(typeof(T)).ReadObject(stream);
             }
         }
         public bool Matches(Run start, string key, string sid, int current) {
@@ -94,8 +123,11 @@ namespace RdpTest {
         }
         static bool Running(string path) {
             if (File.Exists(Path.Combine(path,"result.json"))) return false;
+            return Locked(path,"claimed");
+        }
+        internal static bool Locked(string path,string leaf) {
             try {
-                using (File.Open(Run.Child(path,"claimed"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (File.Open(Run.Child(path,leaf), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                     return false; // An abandoned worker no longer owns its claim.
             } catch (IOException e) {
                 if ((e.HResult & 65535) == 32) return true;
@@ -108,7 +140,7 @@ namespace RdpTest {
             catch (IOException) { return false; }
             catch (UnauthorizedAccessException) { return false; }
         }
-        static DateTime Utc(string text) {
+        internal static DateTime Utc(string text) {
             return DateTimeOffset.ParseExact(text,"o",CultureInfo.InvariantCulture,DateTimeStyles.None).UtcDateTime;
         }
         public static Catalog Scan(string root, string sid, int session, long logon) {
@@ -170,6 +202,7 @@ namespace RdpTest {
         [DllImport("kernel32.dll")] static extern bool TerminateProcess(SafeFileHandle process, uint exitCode);
         [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(SafeFileHandle process, uint milliseconds);
         [DllImport("advapi32.dll")] static extern bool OpenProcessToken(SafeFileHandle process, int access, out SafeFileHandle token);
+        [DllImport("advapi32.dll")] static extern bool GetTokenInformation(SafeFileHandle token,int type,out int value,int size,out int returned);
         [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]
         static extern uint GetFinalPathNameByHandle(SafeFileHandle file, StringBuilder path, int length, int flags);
 
@@ -245,10 +278,24 @@ namespace RdpTest {
             }
             return path;
         }
-        public void Arm() {
-            // Never open a terminate handle until the operator checked this exact instance.
+        public bool Elevated() {
+            SafeFileHandle token;
+            int elevated, length;
+            if (!OpenProcessToken(handle,8,out token)) return false;
+            using (token) return GetTokenInformation(token,20,out elevated,4,out length) && length==4 && elevated!=0;
+        }
+        void Pin() {
             handle = Activity.OpenProcess(0x1000 | 0x100000 | 1,false,pid);
             if (Verify(handle) != Image) throw new UnauthorizedAccessException();
+        }
+        public int FinishCompanion(Func<bool> current) {
+            Pin();
+            if (!Elevated() || !current() || Verify(handle)!=Image) return 5;
+            return TerminateProcess(handle,125) && WaitForSingleObject(handle,1500)==0 ? 0 : 4;
+        }
+        public void Arm() {
+            // Never open a terminate handle until the operator checked this exact instance.
+            Pin();
             bool created;
             // Explicitly let the filtered token of this account read the high-integrity indicator.
             var access = new EventWaitHandleSecurity();
@@ -320,9 +367,121 @@ namespace RdpTest {
         }
     }
 
+    // The description is a label, never authority. For the one-confirmation
+    // path, derive the target from the deployment record and original live job.
+    sealed class ExitConfirmation {
+        public Candidate Item;
+        public string Purpose, Image, Digest;
+        static readonly StringComparison IgnoreCase=StringComparison.OrdinalIgnoreCase;
+        static string Hash(Stream stream) {
+            using (var sha=SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","");
+        }
+        static string FileHash(string path) {
+            using (var file=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Read)) return Hash(file);
+        }
+        internal static bool SafeText(string text) {
+            return text!=null && text.Length>=4 && text.Length<=80 && text.Trim()==text &&
+                Regex.IsMatch(text,@"\A[\p{L}\p{N}][\p{L}\p{N} ,._()\uff0c\u3002\u3001\uff08\uff09-]+\z");
+        }
+        internal static ExitConfirmation Match(string root,string id,string sid,int session,long logon,Catalog catalog) {
+            if (!Catalog.ValidKey(id) || catalog.ActiveJobs!=1 || !catalog.CanNotify(id)) return null;
+            var jobs=Run.Child(Run.Child(root,"state"),"jobs");
+            var dir=Run.Child(jobs,id);
+            var item=catalog.Items.Where(x=>x.Job.id==id).SingleOrDefault();
+            if (item==null || !item.Running || !Catalog.StillRunning(root,id) || !Catalog.Locked(dir,"finish.claim")) return null;
+            var start=Run.Read(dir,"started.json");
+            var request=start.confirmCleanup;
+            var job=item.Job;
+            var app=item.App;
+            if (request==null || !Catalog.ValidKey(request.registration) || !SafeText(request.description) ||
+                !job.Matches(start,id,sid,session) || start.started==null || Catalog.Utc(start.started)!=item.Started ||
+                item.Started.ToFileTimeUtc()<logon || start.project+" / "+start.suite!=item.Title ||
+                job.rootExitCode!=0 || String.IsNullOrEmpty(job.rootExitedAt) || !String.IsNullOrEmpty(job.observationError) ||
+                job.externalProcesses.Any(x=>x==null || (x.state!="exited" && x.state!="replaced" && x!=app)) ||
+                job.externalProcesses.Count(x=>String.Equals(x.image,app.image,IgnoreCase))!=1 ||
+                !Regex.IsMatch(app.image??"", @"\A[A-Za-z0-9][A-Za-z0-9_-]{0,62}\.exe\z") || request.image!=app.image ||
+                Catalog.Utc(app.observedAt)>Catalog.Utc(job.rootExitedAt) ||
+                File.Exists(Path.Combine(root,"state","inbox",sid,id+".cancel"))) return null;
+            var claim=Run.Child(dir,"finish.claim");
+            var issued=File.GetCreationTimeUtc(claim);
+            var elapsed=DateTime.UtcNow-issued;
+            if (elapsed<TimeSpan.Zero || elapsed.TotalSeconds>=60 || issued<Catalog.Utc(job.rootExitedAt)) return null;
+            var reg=Run.ReadRecord<Registration>(Run.Child(root,"registry"),start.project+".json");
+            var target=reg.cleanupTarget;
+            if (reg.project!=start.project || target==null || target.suite!=start.suite || target.image!=app.image ||
+                reg.submitterSids==null || reg.submitterSids.Length!=1 || reg.submitterSids[0]!=sid ||
+                !Regex.IsMatch(reg.snapshot??"",@"\A[a-f0-9]{64}\z") || reg.snapshot!=start.snapshot ||
+                !Regex.IsMatch(target.sha256??"",@"\A[A-F0-9]{64}\z") ||
+                !String.Equals(reg.snapshotRoot,Path.Combine(root,"snapshots",request.registration),IgnoreCase)) return null;
+            string image;
+            using(var handle=Activity.OpenProcess(0x1000,false,app.pid)) {
+                if (handle.IsInvalid || Activity.Start(handle).ToString(CultureInfo.InvariantCulture)!=app.created ||
+                    !Activity.SameSession(app.pid,session)) return null;
+                image=Activity.Image(handle);
+            }
+            if (!ExitPermit.AllowedPath(image,null,null) ||
+                !String.Equals(image,Path.Combine(reg.sourceRoot,app.image),IgnoreCase) ||
+                new DriveInfo(image.Substring(0,1)).DriveType!=DriveType.Fixed) return null;
+            var info=FileVersionInfo.GetVersionInfo(image);
+            if (!ExitPermit.AllowedPath(image,info.OriginalFilename,info.CompanyName) ||
+                FileHash(Run.Child(reg.sourceRoot,app.image))!=target.sha256 ||
+                FileHash(Run.Child(Run.Child(Run.Child(root,"snapshots"),request.registration),app.image))!=target.sha256) return null;
+            // Bind both sides of the Windows consent dialog to exactly what was shown.
+            var bytes=Encoding.UTF8.GetBytes(String.Join("\n",new [] {id,item.Instance,item.Title,image,
+                start.started,start.snapshot,job.rootStartedAt,job.rootPid.ToString(),job.workerPid.ToString(),
+                request.registration,request.description,target.sha256,issued.Ticks.ToString(),logon.ToString()}));
+            using(var data=new MemoryStream(bytes))
+                return new ExitConfirmation {Item=item,Purpose=request.description,Image=image,Digest=Hash(data)};
+        }
+        static ExitConfirmation Current(string id) {
+            var catalog=ReviewSession.Discover();
+            var match=Match(ReviewSession.Root,id,ReviewSession.Sid,ReviewSession.Id,ReviewSession.Logon,catalog);
+            if (match==null || Activity.Approved(id,ReviewSession.Id,match.Item.App.pid,match.Item.App.created))
+                throw new InvalidOperationException();
+            var visible=Activity.Visible();
+            if (!visible.Contains(match.Item.App.pid) || visible.Any(pid=>pid!=match.Item.App.pid &&
+                String.Equals(Activity.Inspect(pid,ReviewSession.Id).ElementAtOrDefault(2),match.Item.App.image,IgnoreCase)))
+                throw new InvalidOperationException();
+            return match;
+        }
+        public static int Offer(string id) {
+            try {
+                var before=Current(id);
+                using (var notice=new Notice(before)) {
+                    Application.Run(notice);
+                    if (!notice.Proceed) return 1223;
+                }
+                if (Current(id).Digest!=before.Digest) return 5;
+                var start=new ProcessStartInfo {
+                    FileName=Assembly.GetExecutingAssembly().Location,WorkingDirectory=ReviewSession.Root,
+                    UseShellExecute=true,Verb="runas",Arguments="--confirm "+id+" "+before.Digest
+                };
+                using(var child=Process.Start(start)) {
+                    if (child==null || !child.WaitForExit(55000)) return 3;
+                    return child.ExitCode;
+                }
+            } catch (System.ComponentModel.Win32Exception e) {
+                return e.NativeErrorCode==1223 ? 1223 : 5;
+            } catch { return 5; }
+        }
+        public static int Confirm(string id,string digest) {
+            try {
+                var match=Current(id);
+                if (match.Digest!=digest) return 5;
+                using(var permit=new ExitPermit(match.Item.Job,match.Item.App,ReviewSession.Sid)) {
+                    if (permit.Image!=match.Image) return 5;
+                    return permit.FinishCompanion(delegate {
+                        return Current(id).Digest==digest && ReviewSession.Active();
+                    });
+                }
+            } catch { return 5; }
+        }
+    }
+
     // An opt-in notice is limited to a visible, interactive test. Merely showing
     // or ignoring it cannot bring up a UAC prompt or authorize a process.
     sealed class Notice : Form {
+        public bool Proceed {get; private set;}
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval=1000 };
         readonly Stopwatch age = Stopwatch.StartNew();
         protected override bool ShowWithoutActivation { get { return true; } }
@@ -332,6 +491,34 @@ namespace RdpTest {
                 p.ExStyle |= 0x08000000 | 0x80; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
                 return p;
             }
+        }
+        public Notice(ExitConfirmation plan) {
+            Text="RDP 测试 · 本次退出确认";
+            FormBorderStyle=FormBorderStyle.FixedToolWindow;
+            ShowInTaskbar=false;
+            StartPosition=FormStartPosition.Manual;
+            ClientSize=new System.Drawing.Size(540,228);
+            var text=new Label {Left=14, Top=12, Width=510, Height=108, UseMnemonic=false,AutoEllipsis=true,
+                Text=plan.Item.Title+"    "+plan.Item.App.image+"    PID "+plan.Item.App.pid+
+                  "\r\nAI 提供的用途："+plan.Purpose+"\r\n路径："+plan.Image};
+            var warning=new Label {Left=14,Top=123,Width=510,Height=53,
+                Text="确认 RdpCleanup.exe 的 UAC 将强制结束以上实例一次。"+
+                     "\r\n未保存内容可能丢失。拒绝可保留程序。"};
+            var countdown=new Label {Left=14,Top=187,Width=360,Height=26,Text="即将请求 Windows 确认…"};
+            var cancel=new Button {Text="保留程序",Left=398,Top=179,Width=125,Height=34};
+            Controls.AddRange(new Control[] {text,warning,countdown,cancel});
+            var area=Screen.PrimaryScreen.WorkingArea;
+            Location=new System.Drawing.Point(area.Right-Width-12,area.Bottom-Height-12);
+            TopMost=true;
+            cancel.Click+=delegate {Close();};
+            timer.Tick+=delegate {
+                if (!ReviewSession.Active() || !Catalog.StillRunning(ReviewSession.Root,plan.Item.Job.id)) { Close(); return; }
+                int left=8-(int)age.Elapsed.TotalSeconds;
+                if (left<=0) { Proceed=true; Close(); return; }
+                countdown.Text=left+" 秒后请求 Windows 确认";
+            };
+            Shown+=delegate {timer.Start();};
+            FormClosed+=delegate {timer.Dispose();};
         }
         public Notice(string job) {
             Text="RDP 测试";
@@ -493,12 +680,21 @@ namespace RdpTest {
         }
         [STAThread]
         static int Main(string[] args) {
-            if (args.Length>1 || (args.Length==1 && args[0]!="--notice" && args[0]!="--review")) return 1;
+            bool confirm=args.Length==3 && args[0]=="--confirm" && Catalog.ValidKey(args[1]) &&
+                Regex.IsMatch(args[2],@"\A[A-F0-9]{64}\z");
+            if ((!confirm && args.Length>1) ||
+                (args.Length==1 && args[0]!="--notice" && args[0]!="--review" && args[0]!="--finish")) return 1;
             try {
                 if (!ReviewSession.Active()) return 1;
                 bool elevated=new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
                 Application.EnableVisualStyles();
+                if (confirm) return elevated ? ExitConfirmation.Confirm(args[1],args[2]) : 1;
+                if (args.Length==1 && args[0]=="--finish") {
+                    string id=Environment.GetEnvironmentVariable("RDP_TEST_FINISH_JOB");
+                    Environment.SetEnvironmentVariable("RDP_TEST_FINISH_JOB",null);
+                    return elevated || !Catalog.ValidKey(id) ? 1 : ExitConfirmation.Offer(id);
+                }
                 if (args.Length==1 && args[0]=="--notice") {
                     // Only narrows the notice lifetime. No selection or authority
                     // is carried over into the separate elevated process.

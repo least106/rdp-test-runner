@@ -27,6 +27,10 @@ try {
     foreach ($file in 'Common.ps1','Session.ps1','JobProcess.cs','Register-Project.ps1','Queue.ps1','rdp-test.ps1') {
         [IO.File]::Copy("$runner\$file","$lab\$file")
     }
+    # The coordinator otherwise outlives the synthetic scheduler and can hold
+    # its temporary working directory during teardown. Queue tests run it live.
+    [IO.File]::AppendAllText("$lab\Queue.ps1",[Environment]::NewLine+
+        "function Start-RdpCoordinator { Get-RdpQueueOwner (Get-Process -Id $PID) }")
     [IO.File]::WriteAllText("$lab\AutoDesktop.ps1",@'
 function Get-RdpExecutionIdentity { [pscustomobject]@{Session=1;UserSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value} }
 function Get-RdpTask {
@@ -107,6 +111,20 @@ function Get-RdpLiveHost($Path) { if (Test-Path -LiteralPath $Path) { [pscustomo
     try { $null = ConvertTo-RdpSuite $bad "$lab\fixture" 'test' } catch { $caught = $_.Exception.Message -like '*Expected boolean*' }
     Require $caught 'Accepted a non-boolean declaration.'
     'PASS XML and requirement declarations fail closed'
+    $args1=@('run')+$select+@('manual','--session','3','--mode','interactive','--wait','0',
+        '--cleanup','confirm','--cleanup-app','RequiresAdmin.exe','--cleanup-description')
+    Invoke-TestCli ($args1+'One test window') 1 '*matching registered companion*'
+    $null=& "$lab\Register-Project.ps1" -Manifest $manifest -Submitter $sid -Replace -CleanupSuite manual -CleanupApp RequiresAdmin.exe
+    $info=Invoke-TestCli (@('inspect')+$select+'manual') 0
+    Require ($info.cleanupTarget.sha256 -ceq (Get-FileHash "$lab\fixture\RequiresAdmin.exe").Hash) 'Unexpected target hash.'
+    Invoke-TestCli ($args1+'invalid/path') 1 '*short single-line*'
+    $key=[guid]::NewGuid().ToString('N')
+    $q=Invoke-TestCli ($args1+@('One test window','--request-id',$key)) 0
+    $req=if (Test-Path "$inbox\$key.json"){Read-RdpJson "$inbox\$key.json"}else{(Read-RdpJson "$inbox\$key.turn.json").request}
+    Require ($req.confirmCleanup.image -ceq 'RequiresAdmin.exe' -and $req.confirmCleanup.description -ceq 'One test window' -and
+        $req.confirmCleanup.registration -ceq $info.cleanupTarget.registration -and !$req.promptForCleanup) 'Confirmation lost.'
+    Invoke-TestCli ($args1+@('Other window','--request-id',$key)) 1 '*different submission*'
+    'PASS exact companion registration, preflight, safe purpose and immutable request intent'
 } finally {
     $resolved = (Get-Item -LiteralPath $lab).FullName
     if ([IO.Path]::GetDirectoryName($resolved) -ieq $parent -and [IO.Path]::GetFileName($resolved) -ceq $leaf) {

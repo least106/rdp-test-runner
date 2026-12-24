@@ -2,11 +2,20 @@ param(
     [Parameter(Mandatory)][string]$Manifest,
     [Parameter(Mandatory)][string[]]$Submitter,
     [switch]$Replace,
-    [string]$RefreshSuite
+    [string]$RefreshSuite,
+    [string]$CleanupSuite,
+    [string]$CleanupApp
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Common.ps1"
 $config = Get-RdpConfiguration
+$enroll = $PSBoundParameters.ContainsKey('CleanupSuite') -or $PSBoundParameters.ContainsKey('CleanupApp')
+if ($enroll) {
+    Assert-RdpName $CleanupSuite
+    if ($RefreshSuite -or $CleanupApp -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,62}\.exe\z') {
+        throw 'Specify one dedicated companion EXE and suite at registration. Refresh cannot enroll a companion.'
+    }
+}
 $path = (Get-Item -LiteralPath $Manifest -ErrorAction Stop).FullName
 $source = [IO.Path]::GetDirectoryName($path)
 $name = [IO.Path]::GetFileName($path)
@@ -88,6 +97,22 @@ try {
     }
     $record = [ordered]@{project=$manifestCopy.project; snapshot=$snapshot; snapshotRoot=$stage; manifest=$name; submitterSids=$sids}
     if ($sourceRoot) { $record.sourceRoot=$sourceRoot }
+    # Enrollment is a deployment decision. A manifest, override or automatic
+    # rebuild cannot add a target or carry this choice over to a new snapshot.
+    if ($enroll) {
+        $match = $manifestCopy.suites.PSObject.Properties[$CleanupSuite]
+        if (!$sourceRoot -or !$match -or $match.Name -cne $CleanupSuite -or !$match.Value.requiresInteraction -or
+            $match.Value.requiresAdministrator -or $match.Value.executable -ieq $CleanupApp -or
+            $sids.Count -ne 1 -or $sids[0] -cne $config.targetSid -or
+            $sids[0] -cne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
+            throw 'Cleanup requires a separate, dedicated companion for a same-account interactive suite.'
+        }
+        $original = Get-RdpLocalPath (Join-Path $sourceRoot $CleanupApp)
+        $copy = Get-RdpLocalPath (Join-Path $stage $CleanupApp)
+        $hash = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash
+        if ((Get-FileHash -LiteralPath $original -Algorithm SHA256).Hash -cne $hash) { throw 'Companion changed during registration.' }
+        $record.cleanupTarget = [ordered]@{suite=$CleanupSuite;image=$CleanupApp;sha256=$hash}
+    }
     if ($RefreshSuite) {
         # Check the copied bytes before committing. Rejection leaves the prior
         # registration and its authorized submitters untouched.

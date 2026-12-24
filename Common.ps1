@@ -192,7 +192,23 @@ function Resolve-RdpSuite {
     $bound = ConvertTo-RdpSuite -Definition $entry.Value -Root $root -Snapshot $snapshot -Overrides $Overrides
     # A new registration has a fresh installation-local directory even for identical bytes.
     Set-RdpRegistrationBinding $bound $record
+    if ($record.cleanupTarget -and $record.cleanupTarget.suite -ceq $Suite) {
+        $target=$record.cleanupTarget
+        if (!$bound.RequiresInteraction -or $bound.RequiresAdministrator -or $target.image -isnot [string] -or
+            $target.image -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,62}\.exe\z' -or
+            $target.sha256 -cnotmatch '\A[A-F0-9]{64}\z' -or !$record.sourceRoot) { throw 'Invalid companion registration.' }
+        $bound | Add-Member NoteProperty CleanupTarget ([pscustomobject]@{
+            image=$target.image;sha256=$target.sha256;path=(Join-Path $record.sourceRoot $target.image)
+            registration=$bound.RegistrationId
+        })
+    }
     return $bound
+}
+
+function Test-RdpCleanupDescription($Text) {
+    # Display only. No control characters, bidi overrides, paths or extra lines.
+    return ($Text -is [string] -and $Text.Length -ge 4 -and $Text.Length -le 80 -and
+        $Text.Trim() -ceq $Text -and $Text -cmatch '\A[\p{L}\p{N}][\p{L}\p{N} ,._()\uff0c\u3002\u3001\uff08\uff09-]+\z')
 }
 
 # Only the deployment operator writes the registry. The inbox, test manifest
@@ -383,6 +399,15 @@ function Read-RdpCleanup($Status,$Request,$Identity,[string]$Inbox,[switch]$Stop
         $prior = $last.apps | Where-Object { $_.pid -eq $app.pid -and $_.created -ceq $app.created } | Select-Object -First 1
         $row = [ordered]@{pid=$app.pid;created=$app.created;image=$app.image;state=$app.state;approved=$false
             exitObservedAt=$app.exitObservedAt;lastRequestAt=$prior.lastRequestAt;response=$prior.response}
+        $review=$Status.exitReview
+        if ($review.state -ceq 'exited' -and $review.pid -eq $app.pid -and $review.created -ceq $app.created -and
+            $review.image -ceq $app.image -and $review.finished -and $review.requestedAt) {
+            $row.lastRequestAt=$review.requestedAt
+            $row.response='acknowledged'
+            $row.exitObservedAt=$review.finished
+            $row.state='exited'
+            if (!$prior.response) { $changed=$true }
+        }
         if ($prior.exitObservedAt) { $row.exitObservedAt=$prior.exitObservedAt; $row.state=$prior.state }
         if (!$row.exitObservedAt) {
             $row.state = Get-RdpAppState $app $a.session

@@ -52,7 +52,7 @@ function Write-RdpIntakeStatus($Record,$Inbox) {
 try {
     $command = $args[0]
     if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel','stop','drain') {
-        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--cleanup prompt] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--cleanup prompt] | status ID | cancel ID | stop ID'
+        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] | status ID | cancel ID | stop ID'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -147,7 +147,7 @@ try {
     $pending = $null
     $first = 1
     $allowed = @('--session','--wait','--desktop','--request-id')
-    if ($command -eq 'run') { $allowed += @('--project','--suite','--set','--mode','--approval','--cleanup') }
+    if ($command -eq 'run') { $allowed += @('--project','--suite','--set','--mode','--approval','--cleanup','--cleanup-app','--cleanup-description') }
     if ($command -eq 'refresh') { $allowed = @('--project','--suite') }
     if ($command -eq 'inspect') { $allowed = @('--project','--suite','--set') }
     if ($command -eq 'resume') {
@@ -160,7 +160,7 @@ try {
             throw 'Job is not waiting in this origin session.'
         }
         $first = 2
-        $allowed = @('--session','--wait','--cleanup')
+        $allowed = @('--session','--wait','--cleanup','--cleanup-app','--cleanup-description')
     }
     for ($i=$first; $i -lt $args.Count; $i+=2) {
         $key = $args[$i]
@@ -216,10 +216,19 @@ try {
         $mode = 'interactive'
         $command = 'run'
     }
-    $promptForCleanup=$options.ContainsKey('--cleanup')
-    if ($promptForCleanup -and ($options['--cleanup'] -cne 'prompt' -or $session -le 0 -or
+    $promptForCleanup=$options['--cleanup'] -ceq 'prompt'
+    $confirmCleanup=$options['--cleanup'] -ceq 'confirm'
+    if ($options.ContainsKey('--cleanup') -and ((!$promptForCleanup -and !$confirmCleanup) -or $session -le 0 -or
         $mode -cne 'interactive' -or $identity.UserSid -ne $config.targetSid)) {
-        throw '--cleanup prompt requires an explicit same-account interactive session.'
+        throw '--cleanup requires an explicit same-account interactive session and prompt or confirm.'
+    }
+    if ($confirmCleanup) {
+        if ($options['--cleanup-app'] -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,62}\.exe\z' -or
+            !(Test-RdpCleanupDescription $options['--cleanup-description'])) {
+            throw 'Expected --cleanup-app and a short single-line --cleanup-description (4-80 characters).'
+        }
+    } elseif ($options.ContainsKey('--cleanup-app') -or $options.ContainsKey('--cleanup-description')) {
+        throw 'Companion options require --cleanup confirm.'
     }
     $managedOnly = $options['--desktop'] -eq 'managed' -or (!$options.ContainsKey('--desktop') -and $session -eq -1)
     if ($managedOnly -and $session -ne -1) { throw 'Cannot combine --desktop managed with --session.' }
@@ -250,11 +259,15 @@ try {
         $snapshot = $bound.Snapshot
         if ($pending -and $snapshot -cne $pending.snapshot) { throw 'The waiting snapshot changed. Cancel and submit a new job.' }
         $requirements = Get-RdpRequirements $bound
+        if ($confirmCleanup -and (!$bound.CleanupTarget -or $bound.CleanupTarget.image -cne $options['--cleanup-app'] -or
+            !$requirements.requiresInteraction -or $requirements.requiresAdministrator)) {
+            throw 'No matching registered companion. Use manual exit review with --cleanup prompt.'
+        }
         $approval = Get-RdpAutoApproval $config $project $suite $identity.UserSid $bound $requirements ([pscustomobject]$overrides)
         if ($guarded -and $identity.Elevated) { throw 'Auto-approval requires a limited caller.' }
         if ($command -eq 'inspect') {
             Write-RdpReply ([pscustomobject]@{project=$project;suite=$suite;snapshot=$snapshot;requirements=$requirements
-                autoApproval=$approval
+                autoApproval=$approval;cleanupTarget=$bound.CleanupTarget
                 recommendedMode=$(if ($requirements.requiresAdministrator) {'unsupported'} elseif ($requirements.requiresInteraction) {'interactive'} else {'auto'})})
             exit 0
         }
@@ -293,6 +306,7 @@ try {
             $intent=Get-RdpIntent @($identity.Session,$command,$project,$suite,$snapshot,$mode,
                 $session,$options['--desktop'],$approvalId,$guarded,([pscustomobject]$overrides))
             if ($promptForCleanup) { $intent=Get-RdpIntent @($intent,'cleanup-prompt') }
+            if ($confirmCleanup) { $intent=Get-RdpIntent @($intent,'cleanup-confirm',$bound.CleanupTarget,$options['--cleanup-description']) }
             $known=if ([IO.File]::Exists("$inbox\$id.json")) { Read-RdpJson "$inbox\$id.json" }
                 elseif ([IO.File]::Exists("$inbox\$id.turn.json")) { (Read-RdpJson "$inbox\$id.turn.json").request }
                 elseif ([IO.File]::Exists("$inbox\$id.queue-end.json")) { Read-RdpJson "$inbox\$id.queue-end.json" }
@@ -330,6 +344,11 @@ try {
                 targetUserSid=$target.UserSid;targetAccount=$target.Account;allowCurrent=$false;project=$project;suite=$suite
                 snapshot=$snapshot;requireAutoApproval=$guarded;approvalId=$approvalId;interactive=$interactive;managed=$managed;ownerToken=$ownerToken;overrides=[pscustomobject]$overrides;intent=$intent;requestedAt=$null}
             if ($promptForCleanup) { $request | Add-Member NoteProperty promptForCleanup $true }
+            if ($confirmCleanup) {
+                $request | Add-Member NoteProperty confirmCleanup ([pscustomobject]@{
+                    image=$bound.CleanupTarget.image;registration=$bound.RegistrationId;description=$options['--cleanup-description']
+                })
+            }
             Add-RdpSubmission $config $identity $inbox $request $task
         }
     } finally { Exit-RdpLifecycle $gate }

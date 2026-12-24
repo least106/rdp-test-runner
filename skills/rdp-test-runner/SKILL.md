@@ -9,6 +9,10 @@ description: "在 Windows 本机按需创建或复用独立 RDP 子会话，为�
 
 ## 退出、残留与授权
 
+- v0.2.10 支持一次确认。用户明确需要本次测试结束后退出专用管理员样例时，先用 `inspect` 核对 `cleanupTarget`、项目、用例、快照和实际用途。用一句话告诉用户这是哪个程序、为何需要结束、强制退出会丢失未保存内容、拒绝会保留程序。不要提供猜测的用途或安全保证。
+- 只在已探测的同账号可见专用 RDP 使用 `run -Mode interactive -SessionId` 或 `resume -SessionId`，加 `-ConfirmCleanup $info.cleanupTarget.image -CleanupDescription '本次验证设置窗口的专用样例'`。把示例文字换成本次真实用途。不能与 `-PromptForCleanup` 组合。测试成功后执行器先显示说明，再请求一次 Windows UAC。只有用户能确认。此模式不需要发送 `stop`。不要自动启动管理员程序或修改登记来取得清理权限。
+- 同时核对 `exitReview.state`、`cleanup.apps` 和测试终态。`exited` 表示本次退出已确认。`declined`、`cancelled`、`expired`、`unconfirmed`、`unavailable` 时保留记录，不重试提权。`manualReview`、无登记、缺少可信说明或归属不清时，按下方手动流程操作。详见[一次确认](references/setup.md#一次确认)。
+
 - 从 v0.2.9 起，用户希望收到退出授权提醒时，在同账号可见专用会话的 `run -Mode interactive -SessionId` 或 `resume -SessionId` 命令中加 `-PromptForCleanup`。提示由普通权限执行器在测试 RDP 内显示一次，只有本人点击才会请求 UAC。不要自行启动授权程序、操作提示或确认 UAC。
 - 用户也能在测试 RDP 内双击 `RdpCleanup.exe`。窗口按当前登录自动列出运行中任务和历史残留，无需用户粘贴 ID。请说明要核对的项目、用例和程序，AI 自己保留每个原始任务 ID。勾选多个任务时，仍应按各自的 ID 分别核对和请求结束。
 - v0.2.8 起，按原 ID 查 `status`。`activity` 保留主进程 PID、起止时间、退出码和执行器终止请求。控制台退出码不能证明谁关了窗口。执行器丢失时保留最后观测，不猜测通过。

@@ -32,6 +32,11 @@ using System.Threading;
 namespace RdpTest {
     public static class GuardFixture {
         static void Check(bool value, string message) { if (!value) throw new Exception(message); }
+        public static string Match(string root,int session,long logon,string key) {
+            string sid=WindowsIdentity.GetCurrent().User.Value;
+            var row=ExitConfirmation.Match(root,key,sid,session,logon,Catalog.Scan(root,sid,session,logon));
+            return row==null ? "" : row.Digest;
+        }
         public static bool Notify(string root, int session, long logon, string key) {
             return Catalog.StillRunning(root,key) &&
                 Catalog.Scan(root,WindowsIdentity.GetCurrent().User.Value,session,logon).CanNotify(key);
@@ -45,6 +50,9 @@ namespace RdpTest {
             return list.ToArray();
         }
         public static void Verify(string exe) {
+            Check(ExitConfirmation.SafeText("Window test") && !ExitConfirmation.SafeText("fake\ntarget") &&
+                !ExitConfirmation.SafeText("case \u202e exe") && !ExitConfirmation.SafeText(new string('a',81)),
+                "Unsafe text allowed.");
             string key=Guid.NewGuid().ToString("N");
             Check(Catalog.ValidKey(key) && !Catalog.ValidKey("") && !Catalog.ValidKey(key+"1") &&
                 !Catalog.ValidKey(Guid.Empty.ToString("N")) && !Catalog.ValidKey("../"+key),
@@ -155,6 +163,63 @@ namespace RdpTest {
         Require ([RdpTest.GuardFixture]::Notify($lab,$session,$logon,$key)) 'Missing notice for live job.'
         Require (![RdpTest.GuardFixture]::Notify($lab,$session,$logon,$oldId)) 'Historical task could show a notice.'
         Require (![RdpTest.GuardFixture]::Notify($lab,$session,$logon,'..')) 'Invalid notice accepted.'
+        $registration=[guid]::NewGuid().ToString('N')
+        $folder="$lab\snapshots\$registration"
+        [void][IO.Directory]::CreateDirectory($folder)
+        [void][IO.Directory]::CreateDirectory("$lab\registry")
+        [IO.File]::Copy($exe,"$folder\SilentFixture.exe")
+        $desc='One selected sample'
+        $reg=@{project='test';snapshot=('a'*64);snapshotRoot=$folder;sourceRoot=$lab;submitterSids=@($identity.UserSid)
+            cleanupTarget=@{suite='observe';image='SilentFixture.exe';sha256=(Get-FileHash $exe).Hash}}
+        Write-RdpJson "$lab\registry\test.json" $reg
+        $start=Read-RdpJson "$active\started.json"
+        $start|Add-Member NoteProperty snapshot $reg.snapshot
+        $start|Add-Member NoteProperty confirmCleanup @{image='SilentFixture.exe';registration=$registration;description=$desc}
+        Write-RdpJson "$active\started.json" $start -Replace
+        $a=Read-RdpJson "$active\activity.json"
+        $a.externalProcesses[0]|Add-Member NoteProperty image 'SilentFixture.exe'
+        $a.externalProcesses[0]|Add-Member NoteProperty observedAt $a.observedAt
+        $a|Add-Member NoteProperty rootExitedAt $a.observedAt
+        $a|Add-Member NoteProperty rootExitCode 0
+        Write-RdpJson "$active\activity.json" $a -Replace
+        function Get-Match { [RdpTest.GuardFixture]::Match($lab,$session,$logon,$key) }
+        $lease=[IO.File]::Open("$active\finish.claim",'CreateNew','Write','None')
+        try {
+            $digest=Get-Match
+            Require ($digest -cmatch '^[A-F0-9]{64}$') 'Dedicated registered sample not recognized.'
+            $start.confirmCleanup.description='Changed after preview'
+            Write-RdpJson "$active\started.json" $start -Replace
+            Require ((Get-Match) -cne $digest) 'Unbound purpose.'
+            $start.confirmCleanup.description=$desc
+            Write-RdpJson "$active\started.json" $start -Replace
+            $a.externalProcesses+=@{pid=$second.Id;created='55';state='unknown';image='second.exe'}
+            Write-RdpJson "$active\activity.json" $a -Replace
+            Require (!(Get-Match)) 'Ambiguous instance accepted.'
+            $a.externalProcesses=@($a.externalProcesses[0])
+            Write-RdpJson "$active\activity.json" $a -Replace
+            $reg.sourceRoot=$folder
+            Write-RdpJson "$lab\registry\test.json" $reg -Replace
+            Require (!(Get-Match)) 'Matched by name and hash despite a different path.'
+            $reg.sourceRoot=$lab
+            Write-RdpJson "$lab\registry\test.json" $reg -Replace
+            Require ((Get-Match) -ceq $digest) 'Stable match lost.'
+            $inbox="$lab\state\inbox\$($identity.UserSid)"
+            [void][IO.Directory]::CreateDirectory($inbox)
+            [IO.File]::WriteAllText("$inbox\$key.cancel",'cancelled')
+            Require (!(Get-Match)) 'Cancelled test could use a late UAC confirmation.'
+            [IO.File]::Delete("$inbox\$key.cancel")
+            $start.confirmCleanup.registration=[guid]::NewGuid().ToString('N')
+            Write-RdpJson "$active\started.json" $start -Replace
+            Require (!(Get-Match)) 'Re-registration retained the previous confirmation.'
+            $start.confirmCleanup.registration=$registration
+            Write-RdpJson "$active\started.json" $start -Replace
+            Require ((Get-Match) -ceq $digest) 'Fixture restoration failed.'
+            [IO.File]::AppendAllText("$folder\SilentFixture.exe",'changed')
+            Require (!(Get-Match)) 'Tampered registered app accepted.'
+            [IO.File]::Copy($exe,"$folder\SilentFixture.exe",$true)
+        } finally { $lease.Dispose() }
+        Require (!(Get-Match)) 'Expired worker claim accepted.'
+        'PASS one-use review binds registration, image bytes, path, purpose, job and live worker claim'
         $copy=New-ObservedApp $first ([guid]::NewGuid().ToString('N')) -Finished
         $list=[RdpTest.GuardFixture]::Find($lab,$session,$logon)
         Require ($list.Length -eq 2 -and $list[1].StartsWith($oldId)) 'Ambiguous job ownership.'
