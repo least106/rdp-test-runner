@@ -442,6 +442,54 @@ function Read-RdpCleanup($Status,$Request,$Identity,[string]$Inbox,[switch]$Stop
     return [pscustomobject]$cleanup
 }
 
+# An offer is a short-lived reference to a completed test, never an exit permit.
+function Test-RdpExitOffer($Job,$Source,[string]$Sid,[int]$Origin,[string]$OfferId) {
+    $r=$Job.exitReview
+    if ($OfferId -cnotmatch '\A[a-f0-9]{32}\z' -or $OfferId -eq ('0'*32) -or $OfferId -ceq $Job.id -or
+        $r.state -cne 'awaitingChoice' -or $r.offerId -cne $OfferId -or $Job.state -cne 'passed' -or
+        $Job.exitCode -ne 0 -or $Job.mode -cne 'run' -or $Job.id -cne $Source.id -or
+        !$Job.interactive -or $Job.managed -or !$Source.interactive -or $Source.managed -or
+        $Job.userSid -cne $Sid -or $Job.submitterSid -cne $Sid -or $Job.originSessionId -ne $Origin -or
+        $Job.session -eq $Origin -or $r.image -cne $Source.confirmCleanup.image -or
+        $r.pid -le 4 -or $r.created -cnotmatch '\A[0-9]{16,19}\z' -or !$r.logon -or
+        $Job.confirmCleanup.registration -cne $Source.confirmCleanup.registration -or
+        $Job.confirmCleanup.description -cne $Source.confirmCleanup.description) { return $false }
+    $age=[DateTimeOffset]::UtcNow-[DateTimeOffset]::Parse($r.offeredAt)
+    return $age.TotalSeconds -ge 0 -and $age.TotalSeconds -lt 300
+}
+
+# Project the one-use choice and its optional second receipt onto status. Never
+# rewrite the original test result or launch anything from a receipt lookup.
+function Update-RdpReviewStatus($Config,$Identity,$Inbox,$Status,$Request) {
+    $r=$Status.exitReview
+    if ($r.state -cne 'awaitingChoice') { return }
+    $file="$Inbox\$($Status.id).choice.json"
+    $Status | Add-Member NoteProperty reviewPending $false -Force
+    if (![IO.File]::Exists($file)) {
+        if ($Status.originSessionId -ne $Identity.Session -or $Identity.Elevated) { return }
+        if (!(Test-RdpExitOffer $Status $Request $Identity.UserSid $Identity.Session $r.offerId)) {
+            $r.state='expired'
+        } else { $Status.reviewPending=$true }
+        return
+    }
+    $decision=Read-RdpJson $file
+    if ($decision.id -cne $Status.id -or $decision.offerId -cne $r.offerId -or
+        $r.offerId -cnotmatch '\A[a-f0-9]{32}\z') { throw 'Mismatched exit decision.' }
+    if ($decision.choice -ceq 'keep') { $r.state='kept'; return }
+    if ($decision.choice -ceq 'busy') { $r.state='busy'; return }
+    $r.state='unavailable'
+    $path="$Inbox\$($r.offerId).json"
+    if ($decision.choice -cne 'showUac' -or ![IO.File]::Exists($path)) { return }
+    $follow=Read-RdpJson $path
+    if ($follow.mode -cne 'review' -or $follow.id -cne $r.offerId -or $follow.reviewOf -cne $Status.id) {
+        throw 'Mismatched exit review job.'
+    }
+    $next=Get-RdpStatus $Config $follow $Inbox $Identity.UserSid
+    $r | Add-Member NoteProperty reviewJobId $follow.id
+    if ($null -eq $next.exitCode) { $r.state='requested'; return }
+    if ($next.exitReview -and $next.reviewOf -ceq $Status.id) { $Status.exitReview=$next.exitReview }
+}
+
 function Get-RdpJobArtifacts {
     param([string]$Output, [string[]]$Names)
     if ([IO.File]::GetAttributes($Output) -band [IO.FileAttributes]::ReparsePoint) { throw 'Artifact output directory is a reparse point.' }

@@ -32,36 +32,6 @@ using System.Threading;
 namespace RdpTest {
     public static class GuardFixture {
         static void Check(bool value, string message) { if (!value) throw new Exception(message); }
-        public static void VerifyPreview() {
-            var start=DateTime.UtcNow;
-            var preview=new ExitPreview(start);
-            var almost=TimeSpan.FromMilliseconds(19999);
-            var limit=TimeSpan.FromSeconds(20);
-            Check(preview.Remaining(start,TimeSpan.Zero)==20 && preview.Remaining(start+almost,almost)==1,
-                "Incorrect preview countdown.");
-            preview.Update(ExitPreview.Choice.Waiting,start+almost,almost);
-            Check(preview.Result==ExitPreview.Choice.Waiting,"Timer requested consent.");
-            preview.Update(ExitPreview.Choice.Waiting,start+limit,limit);
-            preview.Update(ExitPreview.Choice.OpenUac,start+limit,limit);
-            Check(preview.Result==ExitPreview.Choice.Expired && ExitPreview.NoResponse==1460,
-                "Timeout did not keep the app or a late click re-opened consent.");
-            foreach (var elapsed in new [] {TimeSpan.Zero,limit}) {
-                preview=new ExitPreview(start);
-                preview.Update(ExitPreview.Choice.OpenUac,elapsed==limit ? start : start+limit,elapsed);
-                Check(preview.Result==ExitPreview.Choice.Expired,"Delayed timer or clock change admitted late click.");
-            }
-            preview=new ExitPreview(start);
-            preview.Update(ExitPreview.Choice.OpenUac,start.AddSeconds(-1),TimeSpan.Zero);
-            Check(preview.Result==ExitPreview.Choice.Expired,"Clock rollback admitted click.");
-            preview=new ExitPreview(start);
-            preview.Update(ExitPreview.Choice.Keep,start,TimeSpan.Zero);
-            preview.Update(ExitPreview.Choice.OpenUac,start,TimeSpan.Zero);
-            Check(preview.Result==ExitPreview.Choice.Keep,"Keep was not final.");
-            preview=new ExitPreview(start);
-            preview.Update(ExitPreview.Choice.OpenUac,start+almost,almost);
-            Check(preview.Result==ExitPreview.Choice.OpenUac && preview.Remaining(start+limit,limit)==0,
-                "Consent must require a timely click and second deadline check.");
-        }
         public static string Match(string root,int session,long logon,string key) {
             string sid=WindowsIdentity.GetCurrent().User.Value;
             var row=ExitConfirmation.Match(root,key,sid,session,logon,Catalog.Scan(root,sid,session,logon));
@@ -156,8 +126,6 @@ namespace RdpTest {
         [IO.File]::ReadAllText("$src\ExitReview.cs"),$fixture)
     $compiled=$provider.CompileAssemblyFromSource($options,$sources)
     if ($compiled.NativeCompilerReturnValue) { throw ($compiled.Output -join ' ') }
-    [RdpTest.GuardFixture]::VerifyPreview()
-    'PASS no consent on timeout, late clicks, keep or clock changes, with an explicit on-time request'
     [RdpTest.GuardFixture]::Verify($exe)
     'PASS critical, protected, unknown, system, shell, fan, runner and mismatched jobs refused; expiry checked'
     $session=$identity.Session
@@ -214,9 +182,45 @@ namespace RdpTest {
         $a|Add-Member NoteProperty rootExitedAt $a.observedAt
         $a|Add-Member NoteProperty rootExitCode 0
         Write-RdpJson "$active\activity.json" $a -Replace
-        function Get-Match { [RdpTest.GuardFixture]::Match($lab,$session,$logon,$key) }
-        $lease=[IO.File]::Open("$active\finish.claim",'CreateNew','Write','None')
+        # The test has completed and released the queue. Only a second, matching
+        # live review job may request Windows consent. The fixture opens no UI.
+        $offer=[guid]::NewGuid().ToString('N')
+        $review="$lab\state\jobs\$offer"
+        $inbox="$lab\state\inbox\$($identity.UserSid)"
+        [void][IO.Directory]::CreateDirectory($review)
+        [void][IO.Directory]::CreateDirectory($inbox)
+        $issued=[datetime]::UtcNow
+        $outcome=@{id=$key;state='passed';exitCode=0;session=$session;workerPid=$PID;interactive=$true;originSessionId=($session+1)
+            project='test';suite='observe';snapshot=$reg.snapshot;userSid=$identity.UserSid;submitterSid=$identity.UserSid
+            exitReview=@{state='awaitingChoice';offerId=$offer;offeredAt=$issued.ToString('o');image='SilentFixture.exe'
+                logon=[string]$logon;pid=$first.Id;created=$stamp}}
+        Write-RdpJson "$active\result.json" $outcome
+        $reviewStart=@{id=$offer;reviewOf=$key;mode='review';interactive=$true;managed=$false;state='running';workerPid=$PID
+            originSessionId=($session+1);session=$session;userSid=$identity.UserSid;submitterSid=$identity.UserSid
+            project='test';suite='observe';snapshot=$reg.snapshot}
+        Write-RdpJson "$review\started.json" $reviewStart
+        $choice=@{id=$key;offerId=$offer;choice='keep';chosenAt=$issued.ToString('o')}
+        Write-RdpJson "$inbox\$key.choice.json" $choice
+        function Get-Match { [RdpTest.GuardFixture]::Match($lab,$session,$logon,$offer) }
+        $activeClaim=[IO.File]::Open("$review\claimed",'CreateNew','Write','None')
+        $lease=[IO.File]::Open("$review\finish.claim",'CreateNew','Write','None')
         try {
+            Require (!(Get-Match)) 'Keep opened consent.'
+            $choice.choice='showUac'
+            Write-RdpJson "$inbox\$key.choice.json" $choice -Replace
+            $outcome.exitReview.offeredAt=$issued.AddMinutes(-5).ToString('o')
+            Write-RdpJson "$active\result.json" $outcome -Replace
+            Require (!(Get-Match)) 'Expired choice accepted.'
+            $outcome.exitReview.offeredAt=$issued.ToString('o')
+            $outcome.exitReview.logon=[string]($logon+1)
+            Write-RdpJson "$active\result.json" $outcome -Replace
+            Require (!(Get-Match)) 'A different logon reused a choice.'
+            $outcome.exitReview.logon=[string]$logon
+            $outcome.exitReview.created=[string]([long]$stamp+1)
+            Write-RdpJson "$active\result.json" $outcome -Replace
+            Require (!(Get-Match)) 'Wrong process instance accepted.'
+            $outcome.exitReview.created=$stamp
+            Write-RdpJson "$active\result.json" $outcome -Replace
             $digest=Get-Match
             Require ($digest -cmatch '^[A-F0-9]{64}$') 'Dedicated registered sample not recognized.'
             $start.confirmCleanup.description='Changed after preview'
@@ -250,7 +254,7 @@ namespace RdpTest {
             Require (!(Get-Match)) 'Tampered registered app accepted.'
             [IO.File]::Copy($exe,"$folder\SilentFixture.exe",$true)
         } finally { $lease.Dispose() }
-        Require (!(Get-Match)) 'Expired worker claim accepted.'
+        try { Require (!(Get-Match)) 'Expired worker claim accepted.' } finally { $activeClaim.Dispose() }
         'PASS one-use review binds registration, image bytes, path, purpose, job and live worker claim'
         $copy=New-ObservedApp $first ([guid]::NewGuid().ToString('N')) -Finished
         $list=[RdpTest.GuardFixture]::Find($lab,$session,$logon)

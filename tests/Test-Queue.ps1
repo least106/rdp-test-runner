@@ -83,6 +83,12 @@ function Get-RdpTask {
         if ([IO.File]::Exists("$root\$Job.defer")) { return [pscustomobject]@{InstanceGuid=[guid]::NewGuid()} }
         [void][IO.Directory]::CreateDirectory($dir)
         [IO.File]::AppendAllText("$root\order.txt",$Job+[Environment]::NewLine)
+        if ($r.mode -eq 'review') {
+            Write-RdpJson "$dir\result.json" @{id=$Job;session=3;userSid=$User;account=$r.targetAccount;submitterSid=$User
+                state='passed';exitCode=0;mode='review';project=$r.project;suite=$r.suite;snapshot=$r.snapshot;originSessionId=1
+                reviewOf=$r.reviewOf;exitReview=@{state='declined';reviewJobId=$Job}}
+            return [pscustomobject]@{InstanceGuid=[guid]::NewGuid()}
+        }
         Write-RdpJson "$dir\result.json" @{id=$Job;session=3;userSid=$User;account=$r.targetAccount;submitterSid=$User
             state='passed';exitCode=0;mode=$r.mode;project=$r.project;suite=$r.suite;snapshot=$r.snapshot;originSessionId=1;approvalId=$r.approvalId}
         [pscustomobject]@{InstanceGuid=[guid]::NewGuid()}
@@ -214,6 +220,51 @@ function Get-RdpTask {
     $failure=Invoke-TestCli @('status',$expired) 124
     Require ($failure.reason -eq 'queueTimeout' -and !(Test-Path "$inbox\$expired.json")) 'Queue timeout was not terminal.'
     'PASS abandoned or expired reservations fail without dispatch or replay'
+
+    foreach ($case in 'expired','keep','busy','showUac') {
+        $id=[guid]::NewGuid().ToString('N')
+        $offer=[guid]::NewGuid().ToString('N')
+        $dir="$lab\state\jobs\$id"
+        [void][IO.Directory]::CreateDirectory($dir)
+        $time=[DateTime]::UtcNow
+        if ($case -eq 'expired') { $time=$time.AddMinutes(-6) }
+        $target=@{image='Sample.exe';registration=[guid]::NewGuid().ToString('N');description='Blank test app'}
+        Write-RdpJson "$inbox\$id.json" @{id=$id;targetSessionId=3;targetAccount='lab\test';targetUserSid=$sid
+            mode='run';project='demo';suite='check';snapshot='original';originSessionId=1;interactive=$true;managed=$false;confirmCleanup=$target}
+        Write-RdpJson "$dir\result.json" @{id=$id;session=3;account='lab\test';submitterSid=$sid;userSid=$sid;exitCode=0
+            mode='run';project='demo';suite='check';snapshot='original';originSessionId=1;interactive=$true;managed=$false
+            confirmCleanup=$target;state='passed';activity=@{id=$id;interactive=$true;session=3;externalProcesses=@()}
+            exitReview=@{state='awaitingChoice';offerId=$offer;logon='1234567';offeredAt=$time.ToString('o')
+                pid=123;created='134426074999756776';image='Sample.exe';uacRequested=$false}}
+        $hash=(Get-FileHash "$dir\result.json").Hash
+        $choice=@('review',$id,'--offer',$offer,'--choice')
+        $pending=Invoke-TestCli @('status',$id)
+        Require ($pending.reviewPending -eq ($case -ne 'expired') -and !(Test-Path "$inbox\$offer.json") -and
+            !(Test-Path "$inbox\$id.choice.json")) 'A read selected a choice, or returned stale state.'
+        if($case -eq 'expired'){
+            Invoke-TestCli ($choice+'showUac') 1 '*expired*'
+            Require ($pending.exitReview.state -eq 'expired') 'No-answer expiry not recorded.'
+            continue
+        }
+        if ($case -eq 'busy') {
+            $held=[IO.File]::Open("$lab\external.lock",'Open','ReadWrite','None')
+            try { $reply=Invoke-TestCli ($choice+'showUac') 4 }
+            finally { $held.Dispose() }
+            Require ($reply.exitReview.state -eq 'busy' -and !(Test-Path "$inbox\$offer.turn.json")) 'Busy review was queued.'
+        } elseif ($case -eq 'keep') {
+            $reply=Invoke-TestCli ($choice+'keep')
+            Require ($reply.exitReview.state -eq 'kept') 'Keep was lost.'
+        } else {
+            Invoke-TestCli @('review',$id,'--offer',$id,'--choice','showUac') 1 '*mismatched*'
+            $reply=Invoke-TestCli ($choice+'showUac')
+            Require ($reply.exitReview.state -eq 'declined' -and $reply.exitReview.reviewJobId -eq $offer) 'Wrong follow-up receipt.'
+        }
+        Invoke-TestCli ($choice+'showUac') 1 '*already consumed*'
+        Require (!$reply.reviewPending -and $reply.state -eq 'passed' -and
+            ([IO.File]::Exists("$inbox\$offer.json") -eq ($case -eq 'showUac')) -and
+            $hash -ceq (Get-FileHash "$dir\result.json").Hash) 'Review changed the test result or dispatched unexpectedly.'
+    }
+    'PASS ignored, expired, kept, busy, explicit, wrong and replayed exit choices with immutable test results'
 } finally {
     if ($lock) { $lock.Dispose() }
     foreach ($child in $observers) {

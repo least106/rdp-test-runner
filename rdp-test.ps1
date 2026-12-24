@@ -10,9 +10,16 @@ function Write-RdpReply($Value) { ConvertTo-Json -InputObject $Value -Depth 10 }
 
 function Add-RdpCleanupStatus($Status,$Request,[switch]$Stop) {
     if (!$Stop -and !$Status.activity.interactive) { return }
+    Update-RdpReviewStatus $config $identity $inbox $Status $Request
     try {
         $cleanup = Get-RdpCleanup $Status $Request $identity $inbox -Stop:$Stop
         $Status | Add-Member -MemberType NoteProperty -Name cleanup -Value $cleanup
+        if ($Status.reviewPending -and @($cleanup.apps | Where-Object {
+            $_.pid -eq $Status.exitReview.pid -and $_.created -ceq $Status.exitReview.created -and
+            ($_.exitObservedAt -or $_.approved) }).Count) {
+            $Status.reviewPending=$false
+            $Status.exitReview.state='unavailable'
+        }
     } catch {
         if ($Stop) { throw }
         $Status | Add-Member -MemberType NoteProperty -Name cleanupError -Value $_.Exception.Message
@@ -51,8 +58,8 @@ function Write-RdpIntakeStatus($Record,$Inbox) {
 
 try {
     $command = $args[0]
-    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel','stop','drain') {
-        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] | status ID | cancel ID | stop ID'
+    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel','stop','review','drain') {
+        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] | status ID | cancel ID | stop ID | review ID --offer ID --choice keep|showUac'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -104,6 +111,19 @@ try {
     if ($command -eq 'drain') {
         if ($args.Count -ne 1) { throw 'Unexpected coordinator arguments.' }
         Invoke-RdpCoordinator $config $identity $inbox
+        exit 0
+    }
+    if ($command -eq 'review') {
+        if ($args.Count -ne 6 -or $args[2] -cne '--offer' -or $args[4] -cne '--choice') {
+            throw 'Expected review ID --offer ID --choice keep|showUac'
+        }
+        $id=$args[1]
+        Submit-RdpReviewChoice $config $identity $inbox $id $args[3] $args[5]
+        $request=Read-RdpJson "$inbox\$id.json"
+        $status=Get-RdpStatus $config $request $inbox $identity.UserSid
+        Add-RdpCleanupStatus $status $request
+        Write-RdpReply $status
+        if ($status.exitReview.state -in 'busy','unavailable') { exit 4 }
         exit 0
     }
     if ($command -in 'status','cancel','stop') {

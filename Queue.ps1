@@ -30,7 +30,7 @@ function Get-RdpTurns($Config,$Identity,$Inbox) {
         if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked queue record.' }
         $turn = Read-RdpJson $file
         if ($turn.id -cne $id -or $turn.submitterSid -cne $Identity.UserSid -or
-            $turn.kind -cnotin 'probe','run','legacy','refresh') { throw 'Queue identity mismatch.' }
+            $turn.kind -cnotin 'probe','run','review','legacy','refresh') { throw 'Queue identity mismatch.' }
         if ($turn.kind -in 'legacy','refresh') {
             $alive = Test-RdpQueueOwner $turn.owner
             if (!$alive -and $turn.taskName) {
@@ -213,7 +213,7 @@ function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task) {
     $request=$Turn.request
     $id=$Turn.id
     if ($id -cnotmatch '\A[a-f0-9]{32}\z' -or $request.id -cne $id -or $request.mode -cne $Turn.kind -or
-        $request.mode -cnotin 'probe','run' -or $request.originSessionId -ne $Identity.Session -or
+        $request.mode -cnotin 'probe','run','review' -or $request.originSessionId -ne $Identity.Session -or
         $request.targetUserSid -cne $Config.targetSid -or $Turn.submitterSid -cne $Identity.UserSid -or
         $request.targetSessionId -le 0 -or $request.allowCurrent -ne $false -or $request.managed -isnot [bool] -or
         $request.requireAutoApproval -isnot [bool]) { throw 'Unexpected queued identity.' }
@@ -264,6 +264,8 @@ function Add-RdpSubmission($Config,$Identity,$Inbox,$Request,$Task) {
     $Request | Add-Member NoteProperty queuedAt $turn.queuedAt
     $Request | Add-Member NoteProperty sequence $turn.sequence
     $ready=!$turns.Count -and (Test-RdpDispatchAvailable $Config $Task)
+    # Never put a user's request to see UAC behind somebody else's work.
+    if ($Request.mode -eq 'review' -and !$ready) { throw 'Desktop busy. Exit review was not queued.' }
     if (!$ready) {
         $turn.owner=Start-RdpCoordinator $turns $Identity $Inbox
         $turn | Add-Member NoteProperty background $true
@@ -277,6 +279,41 @@ function Add-RdpSubmission($Config,$Identity,$Inbox,$Request,$Task) {
         }
     }
     [Console]::Error.WriteLine("Job $($turn.id) -> session $($Request.targetSessionId), FIFO $($turns.Count+1)")
+}
+
+function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice) {
+    if ($Identity.Elevated -or $Identity.UserSid -cne $Config.targetSid -or $Choice -cnotin 'keep','showUac' -or
+        $Id -cnotmatch '\A[a-f0-9]{32}\z' -or $OfferId -cnotmatch '\A[a-f0-9]{32}\z') {
+        throw 'Use a limited same-account dispatcher and an explicit exit choice.'
+    }
+    $gate=Enter-RdpLifecycle
+    try {
+        $source=Read-RdpJson "$Inbox\$Id.json"
+        if ($source.id -cne $Id) { throw 'Request identity mismatch.' }
+        $job=Get-RdpStatus $Config $source $Inbox $Identity.UserSid
+        $file="$Inbox\$Id.choice.json"
+        if ([IO.File]::Exists($file) -or [IO.File]::Exists("$Inbox\$Id.cancel") -or
+            !(Test-RdpExitOffer $job $source $Identity.UserSid $Identity.Session $OfferId)) {
+            throw 'Exit choice expired, mismatched or already consumed. Check the original status.'
+        }
+        if ($Choice -ceq 'showUac') {
+            $task=Get-RdpTask $Config
+            if (@(Get-RdpTurns $Config $Identity $Inbox).Count -or !(Test-RdpDispatchAvailable $Config $task)) {
+                $Choice='busy'
+            }
+        }
+        # Consume before dispatch, even if the desktop changes or dispatch fails.
+        Write-RdpJson $file @{id=$Id;offerId=$OfferId;choice=$Choice;chosenAt=[DateTime]::UtcNow.ToString('o')}
+        if ($Choice -cne 'showUac') { return }
+        foreach ($suffix in 'json','turn.json','queue-end.json','intake.json','cancel') {
+            if ([IO.File]::Exists("$Inbox\$OfferId.$suffix")) { throw 'Reserved review ID.' }
+        }
+        $request=[pscustomobject]@{version=1;id=$OfferId;mode='review';reviewOf=$Id;originSessionId=$Identity.Session
+            targetSessionId=$job.session;targetUserSid=$Identity.UserSid;targetAccount=$job.account;allowCurrent=$false
+            project=$job.project;suite=$job.suite;snapshot=$job.snapshot;requireAutoApproval=$false;approvalId=$null
+            interactive=$true;managed=$false;requestedAt=$null}
+        Add-RdpSubmission $Config $Identity $Inbox $request $task
+    } finally { Exit-RdpLifecycle $gate }
 }
 
 function Invoke-RdpCoordinator($Config,$Identity,$Inbox) {

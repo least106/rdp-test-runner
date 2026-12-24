@@ -248,13 +248,19 @@ function Assert-RdpBinding {
         throw 'The job ID supplied by Task Scheduler differs from the request ID.'
     }
     if (!(Test-IsolatedInteger $Request.version) -or $Request.version -ne 1 -or
-        $Request.mode -isnot [string] -or $Request.mode -cnotin @('probe','run') -or
+        $Request.mode -isnot [string] -or $Request.mode -cnotin @('probe','run','review') -or
         !(Test-IsolatedInteger $Request.originSessionId) -or $Request.originSessionId -le 0 -or
         !(Test-IsolatedInteger $Request.targetSessionId) -or $Request.targetSessionId -le 0 -or
         $Request.targetUserSid -isnot [string] -or !(Test-IsolatedSessionSid $Request.targetUserSid) -or
         $Request.targetAccount -isnot [string] -or [string]::IsNullOrWhiteSpace($Request.targetAccount) -or
         $Request.allowCurrent -isnot [bool]) { throw 'Invalid request version, mode or desktop binding.' }
-    if ($Request.mode -eq 'run' -and (
+    if ($Request.mode -eq 'review' -and (
+        $Request.reviewOf -isnot [string] -or $Request.reviewOf -cnotmatch '\A[a-f0-9]{32}\z' -or
+        $Request.reviewOf -eq $JobId -or $Request.targetUserSid -cne $SubmitterSid -or
+        $Request.interactive -isnot [bool] -or !$Request.interactive -or $Request.managed -isnot [bool] -or
+        $Request.managed -or $Request.allowCurrent -or $Request.confirmCleanup -or $Request.promptForCleanup -or
+        $Request.requireAutoApproval -or $Request.approvalId)) { throw 'Invalid review-only desktop binding.' }
+    if ($Request.mode -in 'run','review' -and (
         $Request.project -isnot [string] -or $Request.suite -isnot [string] -or
         $Request.snapshot -isnot [string] -or [string]::IsNullOrWhiteSpace($Request.snapshot))) {
         throw 'Missing project, suite or snapshot binding.'

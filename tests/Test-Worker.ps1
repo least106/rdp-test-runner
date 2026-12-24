@@ -168,6 +168,21 @@ exit 0
         Require ($script:warmup -eq 1 -and $null -eq $r.processExitCode) 'Ignored cancellation.'
         $script:warmup = 0
     }
+    Check 'review requests cannot execute a suite or change identity' {
+        $script:reviews=0
+        function Invoke-RdpExitConfirmation($Context) { $script:reviews++; return @{state='declined'} }
+        foreach ($mut in @(@{managed=$true},@{interactive=$false},@{reviewOf='invalid'},@{requireAutoApproval=$true},@{promptForCleanup=$true})) {
+            $argsMap=@{mode='review';managed=$false;interactive=$true;reviewOf=[guid]::NewGuid().ToString('N')}
+            foreach($field in $mut.Keys){ $argsMap[$field]=$mut[$field] }
+            New-Submission $argsMap
+            $r=Run-Submitted 'environmentFailed'
+            Require ($null -eq $r.processExitCode -and !$r.exitReview -and !$script:reviews) 'Invalid review reached the worker.'
+        }
+        New-Submission @{mode='review';managed=$false;interactive=$true;reviewOf=[guid]::NewGuid().ToString('N')}
+        $r=Run-Submitted 'passed'
+        Require ($script:reviews -eq 1 -and $null -eq $r.processExitCode -and !$r.activity -and
+            $r.exitReview.state -eq 'declined' -and $r.exitReview.handoff -eq 'ready') 'Review reran the test or lost a decline.'
+    }
     Check 'Default is insufficient while this review helper still waits for consent' {
         $script:helperReads=0
         $script:helperDisposed=$false
@@ -178,10 +193,7 @@ exit 0
             $Context.ReviewHelper=$helper
             return [ordered]@{state='expired';image='Owned.exe'}
         }
-        $interactiveFixture=$true
-        $reg=[guid]::NewGuid().ToString('N')
-        $companionFixture=@{image='Owned.exe';registration=$reg}
-        New-Submission @{managed=$false;interactive=$true;confirmCleanup=@{image='Owned.exe';registration=$reg;description='Visible consent'}}
+        New-Submission @{mode='review';managed=$false;interactive=$true;reviewOf=[guid]::NewGuid().ToString('N')}
         $first=Run-Submitted 'passed'
         Require ($first.exitReview.handoff -eq 'ready' -and $first.exitReview.state -eq 'expired' -and
             $script:helperReads -eq 3 -and $script:helperDisposed) 'Handed off before the original helper returned.'
@@ -197,10 +209,7 @@ exit 0
             $script:warmup=2
             return [ordered]@{state='expired';image='Owned.exe'}
         }
-        $interactiveFixture=$true
-        $reg=[guid]::NewGuid().ToString('N')
-        $companionFixture=@{image='Owned.exe';registration=$reg}
-        New-Submission @{managed=$false;interactive=$true;confirmCleanup=@{image='Owned.exe';registration=$reg;description='Queue handoff check'}}
+        New-Submission @{mode='review';managed=$false;interactive=$true;reviewOf=[guid]::NewGuid().ToString('N')}
         $first=Run-Submitted 'passed'
         Require ($first.exitReview.state -eq 'expired') 'Missing expiry record.'
         New-Submission @{managed=$false;interactive=$true}
@@ -361,7 +370,7 @@ exit 0
         Require ($script:notices -eq 0) 'Notices must be opt-in.'
         New-Submission @{managed=$false;interactive=$true;promptForCleanup=$true}
         $noticed = Run-Submitted 'passed'
-        Require ($script:notices -eq 1 -and $noticed.cleanupNotice -eq 'launched') 'Expected one notice for the interactive job.'
+        Require ($script:notices -eq 0 -and $noticed.cleanupNotice -eq 'manualReview') 'Manual review must only be reported in the receipt.'
         $interactiveFixture=$true
         $reg=[guid]::NewGuid().ToString('N')
         $pick=@{image='TestWindow.exe';registration=$reg;description='Small test window'}
@@ -386,7 +395,7 @@ exit 0
             $bad.promptForCleanup=$true
             New-Submission $bad
             $refused=Run-Submitted 'environmentFailed'
-            Require (!$refused.processExitCode -and $script:notices -eq 1) 'Unexpected cleanup prompt.'
+            Require (!$refused.processExitCode -and $script:notices -eq 0) 'Unexpected cleanup prompt.'
         }
         New-Submission; $next = Run-Submitted 'passed'
         Require ($next.id -ne $r.id -and !$next.activity.externalProcesses.Count) 'Observation crossed job boundaries.'

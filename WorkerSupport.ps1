@@ -210,22 +210,6 @@ function Get-RdpVisibleApps($Process, [int]$Session, [long]$Since) {
     }
 }
 
-function Show-RdpCleanupNotice($Context) {
-    if ($Context.Identity.Session -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or
-        $Context.Identity.Elevated -or $Context.Request.managed -or !$Context.Result.interactive -or
-        $Context.SubmitterSid -ne $Context.Identity.UserSid) { throw 'Invalid notice target.' }
-    $null = Assert-RdpLiveDesktop $Context.Request $Context.JobId $Context.Identity $Context.SubmitterSid
-    $start = [Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = Join-Path $PSScriptRoot 'RdpCleanup.exe'
-    $start.Arguments = '--notice'
-    $start.EnvironmentVariables['RDP_TEST_NOTICE_JOB'] = $Context.JobId
-    $start.WorkingDirectory = $PSScriptRoot
-    $start.UseShellExecute = $false
-    $start.CreateNoWindow = $true
-    $child = [Diagnostics.Process]::Start($start)
-    $child.Dispose()
-}
-
 function Update-RdpActivity($Context,$Process,[switch]$Publish,[switch]$Scan) {
     $a = $Context.Result.activity
     if (!$a) { return }
@@ -261,13 +245,7 @@ function Update-RdpActivity($Context,$Process,[switch]$Publish,[switch]$Scan) {
             Write-RdpJson $Context.ActivityPath $a -Replace:([IO.File]::Exists($Context.ActivityPath))
             if ($Context.Request.promptForCleanup -and !$Context.Result.cleanupNotice -and
                 @($a.externalProcesses | Where-Object state -eq 'present').Count) {
-                try {
-                    Show-RdpCleanupNotice $Context
-                    $Context.Result.cleanupNotice = 'launched'
-                } catch {
-                    $Context.Result.cleanupNotice = 'unavailable'
-                    $Context.Result.cleanupNoticeError = $_.Exception.GetBaseException().Message
-                }
+                $Context.Result.cleanupNotice='manualReview'
             }
         }
     } catch {
@@ -405,14 +383,14 @@ function Resolve-RdpBoundSuite {
             $companion.registration -cne $request.confirmCleanup.registration) {
             throw 'Companion registration has changed. Use manual review.'
         }
+        $Context.Bound=$suite
         $Context.Result.confirmCleanup=$request.confirmCleanup
     }
     return $suite
 }
 
-function Invoke-RdpExitConfirmation($Context) {
-    # Only the ordinary worker can initiate the handoff, after the root and all
-    # tests have finished. Closing this exclusive claim invalidates late UAC.
+function New-RdpExitOffer($Context) {
+    # No prompt, child process, queue reservation or wait for the user's answer.
     $result=$Context.Result
     $a=$result.activity
     $review=[ordered]@{state='manualReview';image=$result.confirmCleanup.image}
@@ -428,11 +406,46 @@ function Invoke-RdpExitConfirmation($Context) {
         $Context.Identity.Session -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or
         $Context.SubmitterSid -ne $Context.Identity.UserSid) { return $review }
     $null=Assert-RdpLiveDesktop $Context.Request $Context.JobId $Context.Identity $Context.SubmitterSid
+    $target=$Context.Bound.CleanupTarget
+    if (!$target.path -or ![RdpTest.Activity]::MatchesImage($review.pid,$a.session,$review.created,$target.path) -or
+        [RdpTest.Activity]::Visible() -notcontains $review.pid -or (Get-FileHash -LiteralPath $target.path).Hash -cne $target.sha256) {
+        return $review
+    }
+    $review.state='awaitingChoice'
+    $review.offerId=[guid]::NewGuid().ToString('N')
+    $review.logon=[string][RdpTest.TestSessionApi]::LogonTime($a.session)
+    $review.offeredAt=[DateTime]::UtcNow.ToString('o')
+    $review.uacRequested=$false
+    return $review
+}
+
+function Invoke-RdpExitConfirmation($Context) {
+    $request=$Context.Request
+    $inbox=Join-Path $Context.Config.stateRoot "inbox\$($Context.SubmitterSid)"
+    $original=$request.reviewOf
+    $source=Read-RdpJson "$inbox\$original.json"
+    if ($source.id -cne $original) { throw 'Mismatched original request.' }
+    $job=Get-RdpStatus $Context.Config $source $inbox $Context.SubmitterSid
+    $decision=Read-RdpJson "$inbox\$original.choice.json"
+    $age=[DateTimeOffset]::UtcNow-[DateTimeOffset]::Parse($decision.chosenAt)
+    if (!(Test-RdpExitOffer $job $source $Context.SubmitterSid $request.originSessionId $Context.JobId) -or
+        $decision.id -cne $original -or $decision.offerId -cne $Context.JobId -or $decision.choice -cne 'showUac' -or
+        $age.TotalSeconds -lt 0 -or $age.TotalSeconds -ge 15 -or [IO.File]::Exists("$inbox\$original.cancel") -or
+        $job.project -cne $request.project -or $job.suite -cne $request.suite -or $job.snapshot -cne $request.snapshot -or
+        $job.session -ne $Context.Identity.Session -or $job.exitReview.logon -cne [string][RdpTest.TestSessionApi]::LogonTime($job.session)) {
+        throw 'Expired or mismatched review. No Windows confirmation requested.'
+    }
+    $suite=Resolve-RdpSuite $Context.Config $job.project $job.suite $Context.SubmitterSid $source.overrides
+    if ($suite.Snapshot -cne $job.snapshot -or $suite.CleanupTarget.registration -cne $job.confirmCleanup.registration -or
+        $suite.CleanupTarget.image -cne $job.exitReview.image) { throw 'The registered companion changed.' }
+    $review=[ordered]@{state='manualReview';reviewJobId=$Context.JobId;image=$job.exitReview.image
+        pid=$job.exitReview.pid;created=$job.exitReview.created}
+    Initialize-RdpActivity
+    $null=Assert-RdpRunReady $Context
     $start=[Diagnostics.ProcessStartInfo]::new()
     $start.FileName=Join-Path $PSScriptRoot 'RdpCleanup.exe'
-    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.11.0') {
-        $review.reason='cleanupUpgradeRequired'
-        return $review
+    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.12.0') {
+        throw 'Update the exit helper before requesting review.'
     }
     $start.WorkingDirectory=$PSScriptRoot
     $start.Arguments='--finish'
@@ -445,10 +458,6 @@ function Invoke-RdpExitConfirmation($Context) {
         $review.requestedAt=[DateTime]::UtcNow.ToString('o')
         $child=[Diagnostics.Process]::Start($start)
         $Context.ReviewHelper=$child
-        # This is a wake-up hint only. The helper independently checks the
-        # registration and live instance before showing a Windows prompt.
-        $a.reviewRequestedAt=$review.requestedAt
-        Write-RdpJson $Context.ActivityPath $a -Replace
         $timer=[Diagnostics.Stopwatch]::StartNew()
         while (!$child.WaitForExit(250)) {
             if ([IO.File]::Exists($Context.Cancel)) { $review.state='cancelled';break }
@@ -458,19 +467,13 @@ function Invoke-RdpExitConfirmation($Context) {
             $review.state=switch ($child.ExitCode) {
                 0 {'exited'}
                 1223 {'declined'}
-                1460 {
-                    # No click during the initial notice. Windows consent was never requested.
-                    $review.autoDeclined=$true
-                    $review.uacRequested=$false
-                    'expired'
-                }
                 3 {'expired'}
                 4 {'unconfirmed'}
                 5 {'manualReview'}
                 default {'unavailable'}
             }
         }
-        if ($review.state -eq 'exited' -and (Get-RdpAppState $live[0] $a.session) -notin 'exited','replaced') {
+        if ($review.state -eq 'exited' -and (Get-RdpAppState $job.exitReview $job.session) -notin 'exited','replaced') {
             $review.state='unconfirmed'
         }
     } finally { $lease.Dispose() }
@@ -532,6 +535,7 @@ function Invoke-RdpWorker {
     try {
         $request = Read-RdpSubmission $submission.Path
         Assert-RdpBinding $request $JobId $identity $submission.Sid
+        if ($request.mode -ceq 'review') { $result.reviewOf=$request.reviewOf }
         $result.approvalId = $request.approvalId
         $result.queuedAt = $request.queuedAt
         $result.sequence = $request.sequence
@@ -657,6 +661,10 @@ function Invoke-RdpWorker {
             }
         }
         if ($result.confirmCleanup) {
+            try { $result.exitReview=New-RdpExitOffer $context }
+            catch { $result.exitReview=@{state='unavailable';error=$_.Exception.GetBaseException().Message} }
+        }
+        if ($result.mode -eq 'review' -and $result.state -eq 'passed') {
             try {
                 try { $result.exitReview=Invoke-RdpExitConfirmation $context }
                 catch { $result.exitReview=@{state='unavailable';error=$_.Exception.GetBaseException().Message} }

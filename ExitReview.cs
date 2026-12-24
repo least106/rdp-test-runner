@@ -19,7 +19,7 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: AssemblyVersion("0.2.11.0")]
+[assembly: AssemblyVersion("0.2.12.0")]
 namespace RdpTest {
     [DataContract]
     sealed class Seen {
@@ -47,7 +47,28 @@ namespace RdpTest {
         [DataMember] public Companion cleanupTarget { get; set; }
     }
     [DataContract]
+    sealed class ExitChoice {
+        [DataMember] public string id { get; set; }
+        [DataMember] public string offerId { get; set; }
+        [DataMember] public string choice { get; set; }
+        [DataMember] public string chosenAt { get; set; }
+    }
+    [DataContract]
+    sealed class ExitOffer {
+        [DataMember] public string state { get; set; }
+        [DataMember] public string offerId { get; set; }
+        [DataMember] public string offeredAt { get; set; }
+        [DataMember] public string logon { get; set; }
+        [DataMember] public string created { get; set; }
+        [DataMember] public string image { get; set; }
+        [DataMember] public int pid { get; set; }
+    }
+    [DataContract]
     sealed class Run {
+        [DataMember] public string state { get; set; }
+        [DataMember] public string reviewOf { get; set; }
+        [DataMember] public int? exitCode { get; set; }
+        [DataMember] public ExitOffer exitReview { get; set; }
         [DataMember(IsRequired=true)] public string id { get; set; }
         [DataMember(IsRequired=true)] public int session { get; set; }
         [DataMember(IsRequired=true)] public int workerPid { get; set; }
@@ -351,9 +372,9 @@ namespace RdpTest {
         }
         // No job, path or program is supplied by a caller. The elevated window
         // discovers its own candidates again and requires explicit selection.
-        public static int RequestReview(string noticeJob=null) {
+        public static int RequestReview() {
             var catalog=Discover();
-            if (catalog.Items.Length == 0 || (noticeJob != null && !catalog.CanNotify(noticeJob))) return 2;
+            if (catalog.Items.Length == 0) return 2;
             try {
                 var start=new ProcessStartInfo {
                     FileName=Assembly.GetExecutingAssembly().Location, WorkingDirectory=Root,
@@ -367,32 +388,11 @@ namespace RdpTest {
         }
     }
 
-    // Never open Windows consent on a timer. Check both clocks on a click
-    // as well, since a queued click may be delivered before the timer tick.
-    sealed class ExitPreview {
-        public enum Choice { Waiting, Keep, OpenUac, Expired }
-        public const int NoResponse = 1460; // ERROR_TIMEOUT, before ShellExecute
-        const int Seconds = 20;
-        readonly DateTime issued;
-        public Choice Result { get; private set; }
-        public ExitPreview(DateTime issued) { this.issued=issued; }
-        public int Remaining(DateTime now,TimeSpan elapsed) {
-            if (now<issued || elapsed<TimeSpan.Zero) return 0;
-            double age=Math.Max((now-issued).TotalSeconds,elapsed.TotalSeconds);
-            return age>=Seconds ? 0 : Seconds-(int)age;
-        }
-        public void Update(Choice action,DateTime now,TimeSpan elapsed) {
-            if (Result!=Choice.Waiting) return;
-            Result=Remaining(now,elapsed)==0 ? Choice.Expired : action;
-        }
-    }
-
     // The description is a label, never authority. For the one-confirmation
     // path, derive the target from the deployment record and original live job.
     sealed class ExitConfirmation {
         public Candidate Item;
         public string Purpose, Image, Digest;
-        public DateTime Issued;
         static readonly StringComparison IgnoreCase=StringComparison.OrdinalIgnoreCase;
         static string Hash(Stream stream) {
             using (var sha=SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","");
@@ -404,16 +404,45 @@ namespace RdpTest {
             return text!=null && text.Length>=4 && text.Length<=80 && text.Trim()==text &&
                 Regex.IsMatch(text,@"\A[\p{L}\p{N}][\p{L}\p{N} ,._()\uff0c\u3002\u3001\uff08\uff09-]+\z");
         }
-        internal static ExitConfirmation Match(string root,string id,string sid,int session,long logon,Catalog catalog) {
-            if (!Catalog.ValidKey(id) || catalog.ActiveJobs!=1 || !catalog.CanNotify(id)) return null;
-            var jobs=Run.Child(Run.Child(root,"state"),"jobs");
+        internal static ExitConfirmation Match(string root,string reviewId,string sid,int session,long logon,Catalog catalog) {
+            // A completed test never has authority to raise UAC. Only a separate
+            // live, one-use review worker can present the exact original instance.
+            if (!Catalog.ValidKey(reviewId) || catalog.ActiveJobs!=0 || !Catalog.StillRunning(root,reviewId)) return null;
+            var state=Run.Child(root,"state");
+            var jobs=Run.Child(state,"jobs");
+            var reviewDir=Run.Child(jobs,reviewId);
+            if (!Catalog.Locked(reviewDir,"finish.claim")) return null;
+            var review=Run.Read(reviewDir,"started.json");
+            string id=review.reviewOf;
+            if (!Catalog.ValidKey(id) || id==reviewId || review.id!=reviewId || review.mode!="review" ||
+                review.session!=session || review.userSid!=sid || review.submitterSid!=sid ||
+                !review.interactive || review.managed!=false || review.state!="running" || review.workerPid<=0) return null;
             var dir=Run.Child(jobs,id);
             var item=catalog.Items.Where(x=>x.Job.id==id).SingleOrDefault();
-            if (item==null || !item.Running || !Catalog.StillRunning(root,id) || !Catalog.Locked(dir,"finish.claim")) return null;
+            if (item==null || item.Running || Catalog.StillRunning(root,id)) return null;
             var start=Run.Read(dir,"started.json");
+            var source=Run.Read(dir,"result.json");
+            var offer=source.exitReview;
+            var inbox=Run.Child(Run.Child(state,"inbox"),sid);
+            var choice=Run.ReadRecord<ExitChoice>(inbox,id+".choice.json");
             var request=start.confirmCleanup;
             var job=item.Job;
             var app=item.App;
+            if (source.state!="passed" || source.exitCode!=0 || source.id!=id || source.workerPid!=start.workerPid ||
+                source.session!=session || source.userSid!=sid || source.submitterSid!=sid ||
+                source.originSessionId!=start.originSessionId || review.originSessionId!=start.originSessionId ||
+                review.snapshot!=start.snapshot || review.project!=start.project || review.suite!=start.suite ||
+                source.snapshot!=start.snapshot || source.project!=start.project || source.suite!=start.suite ||
+                offer==null || offer.offerId!=reviewId || offer.state!="awaitingChoice" ||
+                offer.logon!=logon.ToString(CultureInfo.InvariantCulture) || offer.pid!=app.pid ||
+                offer.created!=app.created || offer.image!=app.image ||
+                choice.id!=id || choice.offerId!=reviewId || choice.choice!="showUac" ||
+                File.Exists(Path.Combine(inbox,reviewId+".cancel"))) return null;
+            var offered=Catalog.Utc(offer.offeredAt);
+            var chosen=Catalog.Utc(choice.chosenAt);
+            var issued=File.GetCreationTimeUtc(Run.Child(reviewDir,"finish.claim"));
+            if (chosen<offered || (chosen-offered).TotalSeconds>=300 || issued<chosen ||
+                (issued-chosen).TotalSeconds>=15 || offered<Catalog.Utc(job.rootExitedAt)) return null;
             if (request==null || !Catalog.ValidKey(request.registration) || !SafeText(request.description) ||
                 !job.Matches(start,id,sid,session) || start.started==null || Catalog.Utc(start.started)!=item.Started ||
                 item.Started.ToFileTimeUtc()<logon || start.project+" / "+start.suite!=item.Title ||
@@ -423,10 +452,8 @@ namespace RdpTest {
                 !Regex.IsMatch(app.image??"", @"\A[A-Za-z0-9][A-Za-z0-9_-]{0,62}\.exe\z") || request.image!=app.image ||
                 Catalog.Utc(app.observedAt)>Catalog.Utc(job.rootExitedAt) ||
                 File.Exists(Path.Combine(root,"state","inbox",sid,id+".cancel"))) return null;
-            var claim=Run.Child(dir,"finish.claim");
-            var issued=File.GetCreationTimeUtc(claim);
             var elapsed=DateTime.UtcNow-issued;
-            if (elapsed<TimeSpan.Zero || elapsed.TotalSeconds>=60 || issued<Catalog.Utc(job.rootExitedAt)) return null;
+            if (elapsed<TimeSpan.Zero || elapsed.TotalSeconds>=60) return null;
             var reg=Run.ReadRecord<Registration>(Run.Child(root,"registry"),start.project+".json");
             var target=reg.cleanupTarget;
             if (reg.project!=start.project || target==null || target.suite!=start.suite || target.image!=app.image ||
@@ -448,16 +475,16 @@ namespace RdpTest {
                 FileHash(Run.Child(reg.sourceRoot,app.image))!=target.sha256 ||
                 FileHash(Run.Child(Run.Child(Run.Child(root,"snapshots"),request.registration),app.image))!=target.sha256) return null;
             // Bind both sides of the Windows consent dialog to exactly what was shown.
-            var bytes=Encoding.UTF8.GetBytes(String.Join("\n",new [] {id,item.Instance,item.Title,image,
+            var bytes=Encoding.UTF8.GetBytes(String.Join("\n",new [] {id,reviewId,choice.chosenAt,item.Instance,item.Title,image,
                 start.started,start.snapshot,job.rootStartedAt,job.rootPid.ToString(),job.workerPid.ToString(),
                 request.registration,request.description,target.sha256,issued.Ticks.ToString(),logon.ToString()}));
             using(var data=new MemoryStream(bytes))
-                return new ExitConfirmation {Item=item,Purpose=request.description,Image=image,Digest=Hash(data),Issued=issued};
+                return new ExitConfirmation {Item=item,Purpose=request.description,Image=image,Digest=Hash(data)};
         }
         static ExitConfirmation Current(string id) {
             var catalog=ReviewSession.Discover();
             var match=Match(ReviewSession.Root,id,ReviewSession.Sid,ReviewSession.Id,ReviewSession.Logon,catalog);
-            if (match==null || Activity.Approved(id,ReviewSession.Id,match.Item.App.pid,match.Item.App.created))
+            if (match==null || Activity.Approved(match.Item.Job.id,ReviewSession.Id,match.Item.App.pid,match.Item.App.created))
                 throw new InvalidOperationException();
             var visible=Activity.Visible();
             if (!visible.Contains(match.Item.App.pid) || visible.Any(pid=>pid!=match.Item.App.pid &&
@@ -467,16 +494,7 @@ namespace RdpTest {
         }
         public static int Offer(string id) {
             try {
-                var clock=Stopwatch.StartNew();
                 var before=Current(id);
-                var preview=new ExitPreview(before.Issued);
-                using (var notice=new Notice(before,preview,clock)) {
-                    Application.Run(notice);
-                }
-                if (preview.Result==ExitPreview.Choice.Expired) return ExitPreview.NoResponse;
-                if (preview.Result!=ExitPreview.Choice.OpenUac) return 1223;
-                if (Current(id).Digest!=before.Digest) return 5;
-                if (preview.Remaining(DateTime.UtcNow,clock.Elapsed)==0) return ExitPreview.NoResponse;
                 var start=new ProcessStartInfo {
                     FileName=Assembly.GetExecutingAssembly().Location,WorkingDirectory=ReviewSession.Root,
                     UseShellExecute=true,Verb="runas",Arguments="--confirm "+id+" "+before.Digest
@@ -500,86 +518,6 @@ namespace RdpTest {
                     });
                 }
             } catch { return 5; }
-        }
-    }
-
-    // An opt-in notice is limited to a visible, interactive test. Merely showing
-    // or ignoring it cannot bring up a UAC prompt or authorize a process.
-    sealed class Notice : Form {
-        readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval=1000 };
-        readonly Stopwatch age = Stopwatch.StartNew();
-        protected override bool ShowWithoutActivation { get { return true; } }
-        protected override CreateParams CreateParams {
-            get {
-                var p=base.CreateParams;
-                p.ExStyle |= 0x08000000 | 0x80; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
-                return p;
-            }
-        }
-        public Notice(ExitConfirmation plan,ExitPreview preview,Stopwatch clock) {
-            Text="RDP 测试 · 本次退出确认";
-            FormBorderStyle=FormBorderStyle.FixedToolWindow;
-            ShowInTaskbar=false;
-            StartPosition=FormStartPosition.Manual;
-            ClientSize=new System.Drawing.Size(540,228);
-            var text=new Label {Left=14, Top=12, Width=510, Height=108, UseMnemonic=false,AutoEllipsis=true,
-                Text=plan.Item.Title+"    "+plan.Item.App.image+"    PID "+plan.Item.App.pid+
-                  "\r\nAI 提供的用途："+plan.Purpose+"\r\n路径："+plan.Image};
-            var warning=new Label {Left=14,Top=123,Width=510,Height=53,
-                Text="确认 RdpCleanup.exe 的 UAC 将强制结束以上实例一次。"+
-                     "\r\n未保存内容可能丢失。拒绝可保留程序。"};
-            var countdown=new Label {Left=14,Top=187,Width=267,Height=26};
-            var cancel=new Button {Text="保留程序",Left=286,Top=179,Width=110,Height=34};
-            var open=new Button {Text="打开 UAC",Left=404,Top=179,Width=119,Height=34};
-            Controls.AddRange(new Control[] {text,warning,countdown,cancel,open});
-            var area=Screen.PrimaryScreen.WorkingArea;
-            Location=new System.Drawing.Point(area.Right-Width-12,area.Bottom-Height-12);
-            TopMost=true;
-            CancelButton=cancel;
-            Action<ExitPreview.Choice> update=delegate(ExitPreview.Choice action) {
-                try {
-                    if (!ReviewSession.Active() || !Catalog.StillRunning(ReviewSession.Root,plan.Item.Job.id))
-                        action=ExitPreview.Choice.Keep;
-                } catch { action=ExitPreview.Choice.Keep; }
-                DateTime now=DateTime.UtcNow;
-                TimeSpan elapsed=clock.Elapsed;
-                preview.Update(action,now,elapsed);
-                if (preview.Result!=ExitPreview.Choice.Waiting) { timer.Stop(); Close(); return; }
-                countdown.Text=preview.Remaining(now,elapsed)+" 秒后自动拒绝，保留程序";
-            };
-            cancel.Click+=delegate {update(ExitPreview.Choice.Keep);};
-            open.Click+=delegate {update(ExitPreview.Choice.OpenUac);};
-            timer.Interval=250;
-            timer.Tick+=delegate {update(ExitPreview.Choice.Waiting);};
-            Shown+=delegate {timer.Start(); update(ExitPreview.Choice.Waiting);};
-            FormClosed+=delegate {timer.Dispose();};
-        }
-        public Notice(string job) {
-            Text="RDP 测试";
-            FormBorderStyle=FormBorderStyle.FixedToolWindow;
-            ShowInTaskbar=false;
-            StartPosition=FormStartPosition.Manual;
-            ClientSize=new System.Drawing.Size(380,114);
-            var title=new Label {Text="测试桌面检测到新打开的应用", AutoSize=true, Left=14, Top=12};
-            var hint=new Label {Text="如需允许测试结束这些程序，请核对后逐项勾选。", AutoSize=true, Left=14, Top=37};
-            var open=new Button {Text="查看并授权…", Width=134, Height=30, Left=226, Top=70};
-            var dismiss=new Button {Text="忽略", Width=78, Height=30, Left=138, Top=70};
-            Controls.AddRange(new Control[] {title,hint,open,dismiss});
-            var area=Screen.PrimaryScreen.WorkingArea;
-            Location=new System.Drawing.Point(area.Right-Width-12,area.Bottom-Height-12);
-            TopMost=true;
-            open.Click += delegate {
-                timer.Stop();
-                Close();
-                ReviewSession.RequestReview(job);
-            };
-            dismiss.Click += delegate { Close(); };
-            timer.Tick += delegate {
-                if (age.Elapsed.TotalSeconds >= 25 || !Catalog.StillRunning(ReviewSession.Root,job) ||
-                    !ReviewSession.Active()) Close();
-            };
-            Shown += delegate { timer.Start(); };
-            FormClosed += delegate { timer.Dispose(); };
         }
     }
 
@@ -717,7 +655,7 @@ namespace RdpTest {
             bool confirm=args.Length==3 && args[0]=="--confirm" && Catalog.ValidKey(args[1]) &&
                 Regex.IsMatch(args[2],@"\A[A-F0-9]{64}\z");
             if ((!confirm && args.Length>1) ||
-                (args.Length==1 && args[0]!="--notice" && args[0]!="--review" && args[0]!="--finish")) return 1;
+                (args.Length==1 && args[0]!="--review" && args[0]!="--finish")) return 1;
             try {
                 if (!ReviewSession.Active()) return 1;
                 bool elevated=new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
@@ -728,15 +666,6 @@ namespace RdpTest {
                     string id=Environment.GetEnvironmentVariable("RDP_TEST_FINISH_JOB");
                     Environment.SetEnvironmentVariable("RDP_TEST_FINISH_JOB",null);
                     return elevated || !Catalog.ValidKey(id) ? 1 : ExitConfirmation.Offer(id);
-                }
-                if (args.Length==1 && args[0]=="--notice") {
-                    // Only narrows the notice lifetime. No selection or authority
-                    // is carried over into the separate elevated process.
-                    string job=Environment.GetEnvironmentVariable("RDP_TEST_NOTICE_JOB");
-                    Environment.SetEnvironmentVariable("RDP_TEST_NOTICE_JOB",null);
-                    if (elevated || !ReviewSession.Discover().CanNotify(job)) return 1;
-                    using (var prompt=new Notice(job)) Application.Run(prompt);
-                    return 0;
                 }
                 if (!elevated) {
                     if (args.Length != 0) return 1;

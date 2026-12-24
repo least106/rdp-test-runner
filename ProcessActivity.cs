@@ -54,6 +54,13 @@ namespace RdpTest {
             int found;
             return session > 0 && ProcessIdToSessionId(pid, out found) && found == session;
         }
+        public static bool MatchesImage(int pid, int session, string created, string path) {
+            using (var handle=OpenProcess(0x1000,false,pid)) {
+                return !handle.IsInvalid && SameSession(pid,session) &&
+                    Start(handle).ToString(CultureInfo.InvariantCulture)==created &&
+                    String.Equals(Image(handle),path,StringComparison.OrdinalIgnoreCase);
+            }
+        }
         public static string[] Inspect(int pid, int session) {
             using (var handle = OpenProcess(0x1000, false, pid)) {
                 if (handle.IsInvalid) return new [] { Marshal.GetLastWin32Error() == 87 ? "exited" : "unknown" };

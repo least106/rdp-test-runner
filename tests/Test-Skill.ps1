@@ -148,22 +148,33 @@ exit 0
     }
     $reply = Call-Entry @('-Action','resume','-JobId',$id,'-SessionId',"$remote",'-WaitSeconds','12') 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "resume $id --session $remote --wait 12") 'Resume selection changed.'
+    $confirmArgs=$run+@('-Mode','interactive','-SessionId',"$remote",'-ConfirmCleanup','Sample.exe','-CleanupDescription','My test window')
+    $detail=Call-Entry $confirmArgs 1
+    Require ($detail -like '*Update the runner to v0.2.12*') 'Missing helper accepted.'
+    $helper="$runner\RdpCleanup.exe"
+    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.11.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
+    $detail=Call-Entry $confirmArgs 1
+    Require ($detail -like '*Update the runner to v0.2.12*') 'A helper with automatic consent prompts was accepted.'
+    [IO.File]::Delete($helper)
+    . "$kit\scripts\runner\AutoDesktop.ps1"
+    New-RdpDesktopBinary $helper -ExitReview
     $reply = Call-Entry ($run + @('-Mode','interactive','-SessionId',"$remote",'-PromptForCleanup')) 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "run --project example --suite smoke --mode interactive --cleanup prompt --session $remote --wait 0") 'Missing opt-in notice.'
     $reply = Call-Entry @('-Action','resume','-JobId',$id,'-SessionId',"$remote",'-PromptForCleanup') 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "resume $id --cleanup prompt --session $remote --wait 0") 'Resume dropped the notice.'
-    $confirmArgs=$run+@('-Mode','interactive','-SessionId',"$remote",'-ConfirmCleanup','Sample.exe','-CleanupDescription','My test window')
-    $detail=Call-Entry $confirmArgs 1
-    Require ($detail -like '*Update the runner to v0.2.11*') 'Missing helper accepted.'
-    $helper="$runner\RdpCleanup.exe"
-    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.10.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
-    $detail=Call-Entry $confirmArgs 1
-    Require ($detail -like '*Update the runner to v0.2.11*') 'A helper with automatic consent prompts was accepted.'
-    [IO.File]::Delete($helper)
-    . "$kit\scripts\runner\AutoDesktop.ps1"
-    New-RdpDesktopBinary $helper -ExitReview
     $reply=Call-Entry $confirmArgs 0|ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "run --project example --suite smoke --mode interactive --cleanup confirm --cleanup-app Sample.exe --cleanup-description My test window --session $remote --wait 0") 'Confirmation fields dropped.'
+    $offer=[guid]::NewGuid().ToString('N')
+    $review=@('-Action','review','-JobId',$id,'-OfferId',$offer)
+    $null=Call-Entry $review 1
+    $null=Call-Entry ($review+@('-Choice','yes')) 1
+    $null=Call-Entry ($review+@('-Choice','showUac','-SessionId',"$remote")) 1
+    $null=Call-Entry ($run+@('-Choice','showUac','-OfferId',$offer)) 1
+    foreach ($choice in 'keep','showUac') {
+        $reply=Call-Entry ($review+@('-Choice',$choice)) 0|ConvertFrom-Json
+        Require (($reply.tokens -join ' ') -ceq "review $id --offer $offer --choice $choice") 'Choice not scoped to original offer.'
+    }
+    'PASS review requires an explicit decision and passes no caller-supplied process, session or command'
     'PASS inspection, mode and resume select a closed action and forward no unrelated flags'
     $reply = Call-Entry @('-Action','probe','-SessionId',"$remote",'-WaitSeconds','4','-InstallRoot',$runner) 3 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "probe --session $remote --wait 4") 'Probe options changed.'
@@ -177,31 +188,15 @@ exit 4
     $reply = Call-Entry @('-Action','wait','-JobId',$id,'-Until','started','-WaitSeconds','1') 4 | ConvertFrom-Json
     Require ($reply.id -ceq $id -and $reply.state -ceq 'waitingForUser' -and !$reply.waitExpired) 'Unexpected wait for operator.'
     'PASS waiting for a receipt stops at a human decision without resuming the job'
-    $reviewRoot="$runner\review"
-    [void][IO.Directory]::CreateDirectory($reviewRoot)
     [IO.File]::WriteAllText("$runner\rdp-test.ps1",@'
 if ($args.Count -ne 2 -or $args[0] -cne 'status') { throw 'Unexpected dispatch.' }
-$requested=[DateTime]::UtcNow
-if ([IO.File]::Exists("$PSScriptRoot\review\expired")) { $requested=$requested.AddSeconds(-21) }
-ConvertTo-Json -Depth 6 -InputObject @{id=$args[1];state='running';jobDirectory="$PSScriptRoot\review";exitCode=$null
-    activity=@{id=$args[1];interactive=$true;rootExitCode=0;rootExitedAt=$requested.AddSeconds(-1).ToString('o');reviewRequestedAt=$requested.ToString('o')}}
+ConvertTo-Json -Depth 6 -InputObject @{id=$args[1];state='passed';exitCode=0;reviewPending=$true
+    exitReview=@{state='awaitingChoice';offerId='12345678123456781234567812345678'}}
 exit 0
 '@)
-    $marker=[IO.File]::Open("$reviewRoot\finish.claim",'CreateNew','Write','None')
-    $reviewArgs=@('-Action','wait','-Until','review','-JobId',$id,'-WaitSeconds','0')
-    try {
-        $reply=Call-Entry $reviewArgs 0|ConvertFrom-Json
-        Require ($reply.reviewPending -and $reply.state -eq 'running' -and $reply.id -ceq $id) 'Live prompt notification lost.'
-        $normal=Call-Entry @('-Action','wait','-JobId',$id,'-WaitSeconds','0') 0|ConvertFrom-Json
-        Require (!$normal.reviewPending -and $normal.state -eq 'running') 'Ordinary wait changed behavior.'
-        [IO.File]::WriteAllText("$reviewRoot\expired",'')
-        $stale=Call-Entry $reviewArgs 0|ConvertFrom-Json
-        Require (!$stale.reviewPending -and $stale.state -eq 'running') 'Expired review still signalled despite its deadline.'
-        [IO.File]::Delete("$reviewRoot\expired")
-    } finally { $marker.Dispose() }
-    $reply=Call-Entry $reviewArgs 0|ConvertFrom-Json
-    Require (!$reply.reviewPending -and $reply.state -eq 'running') 'Closed review produced a stale notification.'
-    'PASS review wait observes the live lease without acting on UAC or replaying a closed prompt'
+    $reply=Call-Entry @('-Action','wait','-Until','review','-JobId',$id,'-WaitSeconds','1') 0|ConvertFrom-Json
+    Require ($reply.reviewPending -and $reply.state -eq 'passed' -and $reply.id -ceq $id) 'Review must return the completed receipt.'
+    'PASS review wait reads an offer without opening Windows consent'
 } finally {
     $env:RDP_TEST_RUNNER_HOME = $previous
     $resolved = (Get-Item -LiteralPath $root).FullName
