@@ -26,7 +26,7 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
 - `-Action desktop` 只读查询。`enabled` 表示系统功能已开启，`canCreate` 表示来源、空闲条件和启动检查通过，登录与绘制仍须实测。`childSessionId=-1` 表示没有编号。`reserved=true` 表示 Windows 保留了未登录的编号，未发现对应会话。不要自行按编号注销。
 - 若 `enabled=false`，请由电脑管理员按本机策略决定是否使用 [WTSEnableChildSessions](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsenablechildsessions) 启用。启用后可能需重新登录父会话。运行器不会改远程桌面、注册表、防火墙或凭据保护设置。也可继续连接独立测试 RDP，传 `-ExistingOnly`。
-- v0.2.4 的 `probe` 与 `run` 默认只复用本工具创建的桌面，空闲时可自动创建。Windows 同时只支持一个活动子会话。已有外部连接时，仅在确认专用于测试且不会转发鼠标移动后，在两个命令上都指定 `-SessionId`。只有普通单次运行或探测且唯一候选已确认专供测试时才用 `-ExistingOnly`。它不能和 `-Mode interactive` 或 `-RequireAutoApproval` 组合。需要用户在场时只用 `-Mode interactive -SessionId $session`，未就绪时省略会话号。
+- v0.2.5 的 `probe` 与 `run` 默认只复用本工具创建的桌面，空闲时可自动创建。Windows 同时只支持一个活动子会话。已有外部连接时，仅在确认专用于测试且不会转发鼠标移动后，在两个命令上都指定 `-SessionId`。只有普通单次运行或探测且唯一候选已确认专供测试时才用 `-ExistingOnly`。它不能和 `-Mode interactive` 或 `-RequireAutoApproval` 组合。需要用户在场时只用 `-Mode interactive -SessionId $session`，未就绪时省略会话号。
 - 新登录前检查两类风险。检查器会比对工作会话的进程名与当前账号可见的、在 Microsoft 目录以外的交互式登录任务，也会检查当前用户的 `Run\WallpaperEngine` 与已运行的壁纸引擎。仅当任务策略是 `IgnoreNew`、状态为运行中且任务计划程序仍持有实例时，才跳过此任务的重名警告。只有同名进程不能证明该任务仍在运行。其余发现重名时，`logonConflicts` 给出程序名，`canCreate=false` 阻止新登录。该检查可能误报，无法覆盖脚本间接启动、服务、组任务或检查后发生的变更。不要为绕过检查而关闭用户程序或改启动配置。
 - 安装时使用 .NET Framework 的本地编译器生成 `RdpDesktop.exe`，仅在维持连接时运行。工具申请用最小启动程序代替常规桌面。用 `-Action desktop` 查看 `viewerPid` 和 `shell`。值为 `minimal` 表示已收到该程序的启动信号，`system` 表示未确认，Windows 仍可能启动资源管理器与登录项。两种情况下系统登录任务都可能运行，不承诺账号隔离。
 - `managed=true` 表示当前安装持有连接。任务运行时保持连接，任务结束后空闲约 60 秒自动注销。要提前释放，确认所有任务结束后执行 `& $entry -Action release`。只对工具本次创建且身份仍匹配的空闲连接有效。不要在自动桌面进行日常工作或保留未保存文件。
@@ -65,7 +65,7 @@ Set-Location (Join-Path $env:LOCALAPPDATA 'RdpTestRunner')
 
 ### 升级执行器
 
-等所有任务结束、自动桌面释放，备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，保留原安装目录、计划任务、项目和历史结果。更新 Skill 时也要更新执行器。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.3 升级。`-RequireAutoApproval` 要求两者都升级到 v0.2.4。
+等所有任务结束、自动桌面释放，备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，保留原安装目录、计划任务、项目和历史结果。更新 Skill 时也要更新执行器。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.4 升级。项目授权和 `refresh` 要求两者都升级到 v0.2.5。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -77,7 +77,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 
 ## 自动审批
 
-授权保存在这台电脑执行器的登记目录，随工具包复制的只有代码。使用前确认测试程序和依赖可信、静音、只在独立会话操作，核对参数、环境变量和产物。普通权限程序依然能访问当前账号的文件。审批范围限于同一提交及执行账号、一份登记、一个套件、固定参数及完整快照。仅支持嵌入 `asInvoker` 清单且未申请 UIAccess 的直接 EXE。脚本、交互、管理员、权限不明的入口和参数覆盖均不支持自动审批。
+授权保存在这台电脑执行器的登记目录，随工具包复制的只有代码。使用前确认测试程序和依赖可信、静音、只在独立会话操作，核对参数、环境变量和产物。普通权限程序依然能访问当前账号的文件。两种授权都绑定同一个提交和执行账号、项目、套件与固定参数。默认快照授权还绑定一次登记和完整快照。仅支持嵌入 `asInvoker` 清单且未申请 UIAccess 的直接 EXE。脚本、交互、管理员、权限不明的入口和参数覆盖均不支持自动审批。
 
 部署者在 Windows PowerShell 5.1 中用下面的命令管理授权。先检查 `$report`，从实际审查的版本填写 `$reviewed`，不要自动把当前快照当作已授权版本。将套件名和项目名替换为本机已登记的值。
 
@@ -88,7 +88,7 @@ $report = & $entry -Action inspect -Project $project -Suite $suite | ConvertFrom
 $report | Select-Object project,suite,snapshot,requirements,autoApproval
 ~~~
 
-明确同意后，部署者单独运行以下命令。只有安装目录的登记写入者能管理授权。授权不会改变 Windows 权限，也不代替 Codex 的命令审批。
+明确同意后，部署者选择一种范围授权。默认的快照授权命令如下。只有安装目录的登记写入者能管理授权。授权不会改变 Windows 权限，也不代替 Codex 的命令审批。
 
 ~~~powershell
 $reviewed = '<reviewed 64-character snapshot SHA-256>'
@@ -101,10 +101,50 @@ $reviewed = '<reviewed 64-character snapshot SHA-256>'
 & $entry -Action run -Project $project -Suite $suite -RequireAutoApproval -WaitSeconds 120
 ~~~
 
-撤销时使用授予时的原始快照标识。重新登记相同文件也会使原授权失效。撤销会阻止后续启动，已在运行的进程需另行按任务 ID 取消。用户明确要求的单次普通运行保留原有入口，它不会创建或续期授权。
+撤销时使用授予时的原始快照标识。即使内容相同，重新登记也会使快照授权失效。撤销会阻止后续启动，已在运行的进程需另行按任务 ID 取消。用户明确要求的单次普通运行保留原有入口，它不会创建或续期授权。
 
 ~~~powershell
 & "$runner\Set-AutoApproval.ps1" -Action Revoke -Project $project -Suite $suite -Snapshot $reviewed
+~~~
+
+### 项目和测试用例授权
+
+仅在信任本机整个开发流程及其未来代码时选用。项目授权允许一个固定测试 EXE 的内容更新。程序依然可以用当前账号读写文件。构建输出的路径和内容匹配只表示它和本机文件一致，不能证明是谁编译了它。其他同账号程序也可能修改本机文件。外部代码和需要固定版本的验收请用快照授权。
+
+部署者先核对登记版本并单独执行授权。每个账号、项目、套件只有一个授权位置。切换范围前先撤销原授权。以下 `$root` 指真实项目目录，`-BuildEntry` 为审核过的构建定义文件，`-BuildOutput` 为本机实际生成的 EXE，两者使用相对路径。执行器不运行构建脚本。授予时 EXE 必须与已登记版本一致。
+
+~~~powershell
+$root = (Get-Item -LiteralPath '.').FullName
+$policy = Join-Path $runner 'Set-AutoApproval.ps1'
+& $policy -Action Grant -Scope Project -Project $project -Suite $suite -Snapshot $reviewed -ProjectRoot $root -BuildEntry 'CMakeLists.txt' -BuildOutput 'build\gui-test.exe'
+~~~
+
+后续按项目约定编译，在该项目目录下的独立子目录中准备完整快照。构建定义、测试清单、路径、参数、环境、依赖及其余文件内容须保持不变。每次都重新检查权限和完整快照哈希。只允许更新固定 EXE，禁止链接路径和临时参数。不要用同名项目或不同目录的输出替代已授权来源。
+
+~~~powershell
+$manifest = (Get-Item -LiteralPath '.\snapshot\desktop-tests.json').FullName
+$prior = & $policy -Action Status -Project $project -Suite $suite | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $prior.scope -ne 'project' -or !$prior.grantId -or $prior.paused) { throw 'Review the project grant.' }
+$refresh = & $entry -Action refresh -Manifest $manifest -Suite $suite | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $refresh.project -cne $project -or $refresh.suite -cne $suite) { throw 'Refresh failed. Review the build before proceeding.' }
+$report = & $entry -Action inspect -Manifest $manifest -Suite $suite | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $report.project -cne $project -or $report.suite -cne $suite -or
+    $report.snapshot -cne $refresh.snapshot -or !$report.autoApproval.approved -or
+    $report.autoApproval.scope -ne 'project' -or $report.autoApproval.grantId -cne $prior.grantId) { throw 'Review authorization.' }
+# After desktop checks and a successful probe
+& $entry -Action run -Manifest $manifest -Suite $suite -RequireAutoApproval -WaitSeconds 120
+~~~
+
+刷新只适用于单账号登记。候选快照通过检查后才更新项目登记。它影响共享程序的套件和旧快照授权，不为其他套件授予权限。相同构建返回 `refreshed=false`，不重复登记。旧快照保留，按需由部署者核对后清理。
+
+管理授权时，`Status` 的 `snapshot` 是授权时的原始标识，即使已刷新也不变。`granted` 表示本机有记录，`approved` 表示当前可用。暂停和恢复都会更换授权 ID，旧请求不能复活。只有部署者按用户指令管理授权。
+
+~~~powershell
+$status = & $policy -Action Status -Project $project -Suite $suite | ConvertFrom-Json
+# Select one action. Keep the original snapshot ID.
+& $policy -Action Pause -Project $project -Suite $suite -Snapshot $status.snapshot
+# & $policy -Action Resume -Project $project -Suite $suite -Snapshot $status.snapshot
+# & $policy -Action Revoke -Project $project -Suite $suite -Snapshot $status.snapshot
 ~~~
 
 ## 新项目
@@ -130,7 +170,7 @@ $reviewed = '<reviewed 64-character snapshot SHA-256>'
 
 套件可指定布尔值 `requiresAdministrator` 和 `requiresInteraction`，默认均为 false。前者用于标记需要提升权限的入口或其子程序，后者要求人工可见的独立会话。直接启动的 EXE 还会检查嵌入式应用程序清单。显式 false 不能覆盖 `requireAdministrator`。脚本、外部清单、运行中启动的其他程序和兼容性设置无法完全预判，`highestAvailable` 的实际行为取决于账号。执行器始终使用最低权限，避免登记会自行请求提权或必须交互登录的无人值守用例。
 
-在项目工作目录把 `$manifest` 设为该快照清单的绝对路径。需更新现有登记时先确认旧任务已结束，核对项目名和授权的提交账号，再显式加 `-Replace`。只更换程序或 DLL 也要重新登记。
+在项目工作目录把 `$manifest` 设为该快照清单的绝对路径。需更新现有登记时先确认旧任务已结束，核对项目名和授权的提交账号，再显式加 `-Replace`。仅更新项目授权允许的 EXE 时，按[项目和测试用例授权](#项目和测试用例授权)执行 `refresh`。更换 DLL、参数等内容须由部署者重新审核，不能把 `-Replace` 当作刷新失败后的重试。
 
 ~~~powershell
 & "$runner\Register-Project.ps1" -Manifest $manifest -Submitter $user

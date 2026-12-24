@@ -25,7 +25,7 @@ try {
     $null = [IO.Directory]::CreateDirectory("$lab\state\desktops")
     Write-RdpJson "$lab\runner.json" @{version=1;stateRoot="$lab\state";taskName='test-only'}
     $configHash = (Get-FileHash -LiteralPath "$lab\runner.json").Hash
-    foreach ($name in 'WorkerSupport.ps1','Session.ps1','rdp-test.ps1','Common.ps1','JobProcess.cs') { [IO.File]::Copy("$source\$name","$lab\$name") }
+    foreach ($name in 'WorkerSupport.ps1','Session.ps1','rdp-test.ps1','Common.ps1','JobProcess.cs','Register-Project.ps1') { [IO.File]::Copy("$source\$name","$lab\$name") }
     $fixture.State = 4
     Reject-Update '*wait for active jobs*'
     $fixture.State = 3
@@ -42,7 +42,7 @@ try {
     } finally { $signal.Dispose() }
     'PASS upgrade blocks busy tasks, custom files and live viewers'
     $null = & "$source\Update-Runner.ps1" -InstallRoot $lab
-    if ([Reflection.AssemblyName]::GetAssemblyName("$lab\RdpDesktop.exe").Version -ne [version]'0.2.4.0') { throw 'Incorrect version.' }
+    if ([Reflection.AssemblyName]::GetAssemblyName("$lab\RdpDesktop.exe").Version -ne [version]'0.2.5.0') { throw 'Incorrect version.' }
     $binary = (Get-FileHash -LiteralPath "$lab\RdpDesktop.exe").Hash
     $null = & "$source\Update-Runner.ps1" -InstallRoot $lab
     if ($configHash -ne (Get-FileHash -LiteralPath "$lab\runner.json").Hash -or

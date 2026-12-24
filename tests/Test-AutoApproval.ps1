@@ -29,7 +29,10 @@ try {
     }
     [IO.File]::WriteAllText("$lab\AutoDesktop.ps1",@'
 function Get-RdpExecutionIdentity { [pscustomobject]@{Session=1;UserSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value} }
-function Get-RdpTask { throw 'Reached scheduling.' }
+function Get-RdpTask { if ($command -ne 'refresh') { throw 'Reached scheduling.' }; return 'synthetic' }
+function Test-RdpTaskBusy { return $false }
+function Enter-RdpLifecycle {}
+function Exit-RdpLifecycle {}
 '@)
     Write-RdpJson "$lab\runner.json" @{version=1;stateRoot="$lab\state";registryRoot="$lab\registry";snapshotRoot="$lab\snapshots"
         targetSid=$sid;submitterSids=@($sid);taskName='unused'}
@@ -118,6 +121,95 @@ function Get-RdpTask { throw 'Reached scheduling.' }
     try { $null = & $tool -Action Grant @scope } catch { $failed = $_.Exception.Message -like 'Snapshot differs*' }
     Require $failed 'Stale snapshot approved.'
     'PASS even identical re-registration invalidates consent and a changed snapshot needs review'
+
+    $projectRoot = "$lab\workspace"
+    $null = [IO.Directory]::CreateDirectory("$projectRoot\build")
+    $candidate = "$projectRoot\candidate"
+    Copy-Item -LiteralPath $dir -Destination $candidate -Recurse
+    $nextManifest = "$candidate\desktop-tests.json"
+    $entry = "$projectRoot\build\recipe.txt"
+    $output = "$projectRoot\build\TestApp.exe"
+    [IO.File]::WriteAllText($entry,'recipe')
+    [IO.File]::Copy("$dir\TestApp.exe",$output)
+    $original = Read-RdpJson "$lab\registry\approval-test.json"
+    $scope.Snapshot = $original.snapshot
+    $build = @{Scope='Project';ProjectRoot=$projectRoot;BuildEntry='build\recipe.txt';BuildOutput='build\TestApp.exe'}
+    $projectGrant = & $tool -Action Grant @scope @build | ConvertFrom-Json
+    Require ($projectGrant.approved -and $projectGrant.scope -eq 'project') 'Missing project grant.'
+    $refresh = @('refresh','--project',$nextManifest,'--suite','normal')
+    $null = Assert-Denied @('run','--project','approval-test','--suite','other','--approval','auto') 'approvalRequired'
+    $null = Assert-Denied ($run + @('--set','label=alternative')) 'argumentsChanged'
+    $mismatch = $false
+    try { $null = & $tool -Action Grant @scope } catch { $mismatch = $_.Exception.Message -like '*scope*' }
+    Require $mismatch 'Overwrote a project grant with a snapshot grant.'
+    'PASS project authorization stays scoped to one case, command template and explicit policy'
+    [IO.File]::WriteAllText("$projectRoot\Sample.cs",'class Rebuilt { static int Main() { return 87; } }')
+    & $compiler /nologo /target:winexe "/win32manifest:$dir\TestApp.manifest" "/out:$output" "$projectRoot\Sample.cs"
+    if ($LASTEXITCODE) { throw 'Rebuild failed.' }
+    $null = Assert-Denied $run 'buildOutputChanged'
+    Invoke-TestCli $refresh 1 '*buildOutputChanged*'
+    [IO.File]::Copy($output,"$candidate\TestApp.exe",$true)
+    $refreshed = Invoke-TestCli $refresh 0
+    $new = Invoke-TestCli (@('inspect') + $select) 0
+    Require ($refreshed.refreshed -and !$refreshed.dispatched -and $new.snapshot -ne $original.snapshot -and
+        $new.snapshot -eq $refreshed.snapshot -and $new.autoApproval.approved -and $new.autoApproval.scope -eq 'project' -and
+        $new.autoApproval.grantId -ceq $projectGrant.grantId) 'New build did not inherit the exact grant.'
+    $request.approvalId = $projectGrant.grantId
+    $request.snapshot = $new.snapshot
+    $null = Resolve-RdpBoundSuite $context $cfg
+    Require ($context.Result.autoApproved -and $context.Result.approvalScope -eq 'project') 'Worker rejected approved refresh.'
+    'PASS a recompiled EXE produces a different immutable snapshot under the same project grant'
+
+    $before = Get-FileHash "$lab\registry\approval-test.json"
+    $unchanged = Invoke-TestCli $refresh 0
+    Require (!$unchanged.refreshed -and $unchanged.snapshot -eq $refreshed.snapshot -and
+        (Get-FileHash $before.Path).Hash -eq $before.Hash) 'Identical refresh replaced the registration.'
+    'PASS unchanged builds preserve the current registration and do not duplicate the snapshot'
+    $dirs = @([IO.Directory]::EnumerateDirectories($cfg.snapshotRoot)).Count
+    [IO.File]::WriteAllText($entry,'changed')
+    Invoke-TestCli $refresh 1 '*buildEntryChanged*'
+    Reject-Worker
+    [IO.File]::WriteAllText($entry,'recipe')
+    Invoke-TestCli @('refresh','--project',$manifest,'--suite','normal') 1 '*approved project root*'
+    foreach ($field in 'arguments','executable','environment','timeoutSeconds','requiresInteraction','requiresAdministrator') {
+        $copy = Read-RdpJson $manifest
+        $def = $copy.suites.normal
+        $message = '*snapshotLayoutChanged*'
+        switch ($field) {
+            arguments { $def.arguments=@('alternative') }
+            executable { $def.executable='RequiresAdmin.exe'; $message='*elevationRequired*' }
+            environment { $def | Add-Member NoteProperty environment @{FLAG='1'} }
+            timeoutSeconds { $def.timeoutSeconds=22 }
+            requiresInteraction { $def | Add-Member NoteProperty requiresInteraction $true; $message='*interactiveRequired*' }
+            requiresAdministrator { $def | Add-Member NoteProperty requiresAdministrator $true; $message='*elevationRequired*' }
+        }
+        Write-RdpJson $nextManifest $copy -Replace
+        Invoke-TestCli $refresh 1 $message
+    }
+    [IO.File]::Copy($manifest,$nextManifest,$true)
+    [IO.File]::WriteAllText("$candidate\unexpected.dll",'foreign')
+    Invoke-TestCli $refresh 1 '*snapshotLayoutChanged*'
+    [IO.File]::Delete("$candidate\unexpected.dll")
+    [IO.File]::Copy("$dir\RequiresAdmin.exe","$candidate\TestApp.exe",$true)
+    Invoke-TestCli $refresh 1 '*elevationRequired*'
+    [IO.File]::Copy($output,"$candidate\TestApp.exe",$true)
+    Require ((Get-FileHash $before.Path).Hash -eq $before.Hash -and @([IO.Directory]::EnumerateDirectories($cfg.snapshotRoot)).Count -eq $dirs) 'Rejected refresh changed the registration or leaked staging files.'
+    'PASS origin, recipe, elevation, interaction, manifest and dependency drift fail before publication'
+
+    $paused = & $tool -Action Pause @scope | ConvertFrom-Json
+    Require ($paused.paused -and !$paused.approved) 'Pause failed.'
+    $null = Assert-Denied $run 'approvalPaused'
+    Reject-Worker
+    Invoke-TestCli $refresh 1 '*active project approval*'
+    $resume = & $tool -Action Resume @scope | ConvertFrom-Json
+    Require ($resume.approved -and $resume.grantId -cne $request.approvalId) 'Resume failed to rotate identity.'
+    Reject-Worker
+    $request.approvalId = $resume.grantId
+    Assert-RdpAutoApproval $context
+    $null = & $tool -Action Revoke @scope
+    Reject-Worker
+    $null = Assert-Denied $run 'approvalRequired'
+    'PASS pause, resume and revoke stop stale workers and block refresh while paused'
 } finally {
     $resolved = (Get-Item -LiteralPath $lab).FullName
     if ([IO.Path]::GetDirectoryName($resolved) -ieq $parent -and [IO.Path]::GetFileName($resolved) -ceq $leaf) {

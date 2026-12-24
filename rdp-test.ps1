@@ -39,8 +39,8 @@ function Write-RdpIntakeStatus($Record,$Inbox) {
 
 try {
     $command = $args[0]
-    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','run','resume','status','cancel') {
-        throw 'Usage: rdp-test sessions | projects | desktop | release | probe [--session N] [--desktop managed|existing|auto] | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N | status ID | cancel ID'
+    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','run','resume','status','cancel') {
+        throw 'Usage: rdp-test sessions | projects | desktop | release | probe [--session N] [--desktop managed|existing|auto] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N | status ID | cancel ID'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -110,6 +110,7 @@ try {
     $first = 1
     $allowed = @('--session','--wait','--desktop')
     if ($command -eq 'run') { $allowed += @('--project','--suite','--set','--mode','--approval') }
+    if ($command -eq 'refresh') { $allowed = @('--project','--suite') }
     if ($command -eq 'inspect') { $allowed = @('--project','--suite','--set') }
     if ($command -eq 'resume') {
         if ($args.Count -lt 2 -or $args[1] -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Resume requires a canonical waiting job ID.' }
@@ -135,6 +136,20 @@ try {
             if ($options.ContainsKey($key)) { throw "Duplicate option: $key" }
             $options[$key] = $value
         }
+    }
+    if ($command -eq 'refresh') {
+        if ($identity.Elevated -or !$options['--project'] -or !$options['--suite']) { throw 'Refresh requires a limited caller, a snapshot manifest and a suite.' }
+        $file = Get-Item -LiteralPath $options['--project']
+        if ($file -isnot [IO.FileInfo] -or $file.Extension -ine '.json') { throw 'Refresh requires a snapshot JSON manifest.' }
+        $suite = $options['--suite']
+        Assert-RdpName $suite
+        $gate = Enter-RdpLifecycle
+        try {
+            if (Test-RdpTaskBusy (Get-RdpTask $config)) { throw 'Wait for active jobs before refreshing.' }
+            $record = & "$PSScriptRoot\Register-Project.ps1" -Manifest $file.FullName -Submitter $identity.UserSid -Replace -RefreshSuite $suite | ConvertFrom-Json
+        } finally { Exit-RdpLifecycle $gate }
+        Write-RdpReply ([pscustomobject]@{project=$record.project;suite=$suite;snapshot=$record.snapshot;refreshed=(!$record.unchanged);dispatched=$false})
+        exit 0
     }
     if ($options.ContainsKey('--desktop') -and $options['--desktop'] -cnotin 'managed','auto','existing') { throw 'Expected --desktop managed, auto or existing.' }
     $waitSeconds = 1800

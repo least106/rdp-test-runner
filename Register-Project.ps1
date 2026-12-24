@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$Manifest,
     [Parameter(Mandatory)][string[]]$Submitter,
-    [switch]$Replace
+    [switch]$Replace,
+    [string]$RefreshSuite
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Common.ps1"
@@ -11,6 +12,9 @@ $source = [IO.Path]::GetDirectoryName($path)
 $name = [IO.Path]::GetFileName($path)
 $inputManifest = Read-RdpJson $path
 Assert-RdpName $inputManifest.project
+$sourceRoot = $null
+try { $sourceRoot = Get-RdpLocalPath $source -Directory }
+catch { if ($RefreshSuite) { throw } } # Other registrations cannot inherit project approval from a linked source.
 $recordPath = Join-Path $config.registryRoot ($inputManifest.project + '.json')
 if ([IO.File]::Exists($recordPath) -ne $Replace.IsPresent) { throw 'Use -Replace only to replace an existing project registration.' }
 $sids = @(foreach ($user in $Submitter) {
@@ -19,6 +23,32 @@ $sids = @(foreach ($user in $Submitter) {
     $sid
 })
 if (-not $sids.Count) { throw 'Select at least one authorized submitter.' }
+if ($RefreshSuite) {
+    Assert-RdpName $RefreshSuite
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $previous = Read-RdpJson $recordPath
+    if (!$Replace -or $sids.Count -ne 1 -or $sids[0] -cne $sid -or $sid -cne $config.targetSid -or
+        $previous.project -cne $inputManifest.project -or @($previous.submitterSids).Count -ne 1 -or $previous.submitterSids[0] -cne $sid) {
+        throw 'Refresh requires an existing single-account registration.'
+    }
+    $approvalPath = Get-RdpApprovalPath $config $previous.project $RefreshSuite $sid
+    $activeGrant = Read-RdpJson $approvalPath
+    if ($activeGrant.scope -cne 'project' -or $activeGrant.paused -or !$activeGrant.projectRoot -or
+        !$sourceRoot.StartsWith($activeGrant.projectRoot + '\',[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Refresh requires an active project approval and a snapshot under the approved project root.'
+    }
+    # An unchanged rebuild must not consume another full snapshot or
+    # invalidate snapshot-specific approvals for other suites.
+    if ($name -ceq $previous.manifest -and (Get-RdpSnapshotId $source) -ceq $previous.snapshot) {
+        $current = Resolve-RdpSuite $config $previous.project $RefreshSuite $sid ([pscustomobject]@{})
+        $check = Get-RdpAutoApproval $config $previous.project $RefreshSuite $sid $current (Get-RdpRequirements $current) $null
+        if ($check.approved -and $check.scope -ceq 'project' -and $check.grantId -ceq $activeGrant.grantId) {
+            $previous | Add-Member NoteProperty unchanged $true
+            $previous | ConvertTo-Json
+            return
+        }
+    }
+}
 # Copy into a fresh directory. Preserve a list of the entries created by this registration
 # so a failed validation can be rolled back without traversing or deleting foreign entries.
 $snapshotParent = [IO.Path]::GetFullPath($config.snapshotRoot).TrimEnd('\')
@@ -57,6 +87,20 @@ try {
         $null = ConvertTo-RdpSuite -Definition $suite.Value -Root $stage -Snapshot $snapshot
     }
     $record = [ordered]@{project=$manifestCopy.project; snapshot=$snapshot; snapshotRoot=$stage; manifest=$name; submitterSids=$sids}
+    if ($sourceRoot) { $record.sourceRoot=$sourceRoot }
+    if ($RefreshSuite) {
+        # Check the copied bytes before committing. Rejection leaves the prior
+        # registration and its authorized submitters untouched.
+        $selected = $manifestCopy.suites.PSObject.Properties[$RefreshSuite]
+        if (!$selected -or $selected.Name -cne $RefreshSuite) { throw 'Missing approved suite.' }
+        $bound = ConvertTo-RdpSuite $selected.Value $stage $snapshot ([pscustomobject]@{})
+        Set-RdpRegistrationBinding $bound $record
+        $decision = Get-RdpAutoApproval $config $record.project $RefreshSuite $sid $bound (Get-RdpRequirements $bound) $null
+        if (!$decision.approved -or $decision.scope -cne 'project' -or $decision.grantId -cne $activeGrant.grantId) {
+            throw "Project refresh declined: $($decision.reason)."
+        }
+        if ((Read-RdpJson $recordPath).snapshotRoot -cne $previous.snapshotRoot) { throw 'Registration changed during refresh.' }
+    }
     Write-RdpJson -Path $recordPath -Value $record -Replace:$Replace
 } catch {
     $failure = $_

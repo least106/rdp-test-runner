@@ -248,6 +248,7 @@ function Invoke-RdpJobProcess {
 function Assert-RdpAutoApproval($Context) {
     $request = $Context.Request
     $Context.Result.autoApproved = $false
+    $Context.Result.approvalScope = $null
     $Context.Result.reason = 'approvalRequired'
     if ($request.requireAutoApproval -isnot [bool] -or !$request.requireAutoApproval -or
         $request.approvalId -isnot [string] -or $request.approvalId -cnotmatch '\A[0-9a-f]{32}\z' -or
@@ -257,6 +258,7 @@ function Assert-RdpAutoApproval($Context) {
     if (!$check.approved -or $check.grantId -cne $request.approvalId) { throw 'Auto-approval unavailable, revoked or changed.' }
     $Context.Result.reason = $null
     $Context.Result.autoApproved = $true
+    $Context.Result.approvalScope = $check.scope
 }
 
 function Resolve-RdpBoundSuite {
@@ -295,7 +297,7 @@ function Invoke-RdpWorker {
     $claim = [IO.File]::Open((Join-Path $jobDirectory 'claimed'), 'CreateNew', 'Write', 'None')
     $result = [ordered]@{
         id=$JobId; state='environmentFailed'; exitCode=1; reason=$null; error=$null
-        autoApproved=$false; approvalId=$null
+        autoApproved=$false; approvalId=$null; approvalScope=$null
         stage='binding'; nativeErrorCode=$null; nextAction=$null; dispatched=$true
         session=$identity.Session; userSid=$identity.UserSid; account=$identity.Account; submitterSid=$submission.Sid
         project=$null; suite=$null; snapshot=$null; mode=$null; originSessionId=$null; managed=$false

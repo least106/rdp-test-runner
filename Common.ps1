@@ -53,12 +53,14 @@ function Get-RdpSnapshotFiles([string]$Root, [switch]$IncludeDirectories) {
     }
 }
 
-function Get-RdpSnapshotId([string]$Root) {
+function Get-RdpSnapshotId([string]$Root, [string]$RebuiltExe) {
     [string[]]$files = @(Get-RdpSnapshotFiles $Root -IncludeDirectories)
     [Array]::Sort($files, [StringComparer]::Ordinal)
     $index = [Text.StringBuilder]::new()
     foreach ($file in $files) {
-        $hash = if ($file.EndsWith('\')) { 'directory' } else {
+        $hash = if ($file.EndsWith('\')) { 'directory' }
+            elseif ($RebuiltExe -and [string]::Equals($file,$RebuiltExe,[StringComparison]::Ordinal)) { 'rebuilt-exe' }
+            else {
             (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Root $file) -ErrorAction Stop).Hash
         }
         $null = $index.Append($hash).Append(' ').Append($file).Append([char]10)
@@ -189,7 +191,7 @@ function Resolve-RdpSuite {
     if ($manifest.version -ne 1 -or $manifest.project -cne $Project -or -not $entry -or $entry.Name -cne $Suite) { throw "Unknown project version or suite: $Project/$Suite" }
     $bound = ConvertTo-RdpSuite -Definition $entry.Value -Root $root -Snapshot $snapshot -Overrides $Overrides
     # A new registration has a fresh installation-local directory even for identical bytes.
-    $bound | Add-Member NoteProperty RegistrationId ([IO.Path]::GetFileName($root))
+    Set-RdpRegistrationBinding $bound $record
     return $bound
 }
 
@@ -208,8 +210,56 @@ function Get-RdpApprovalPath($Config,[string]$Project,[string]$Suite,[string]$Si
     return $path
 }
 
+function Set-RdpRegistrationBinding($Bound,$Record) {
+    $Bound | Add-Member NoteProperty RegistrationId ([IO.Path]::GetFileName($Record.snapshotRoot))
+    $Bound | Add-Member NoteProperty SnapshotRoot $Record.snapshotRoot
+    $Bound | Add-Member NoteProperty ManifestName $Record.manifest
+    $Bound | Add-Member NoteProperty SourceRoot $Record.sourceRoot
+}
+
+# A build is trusted only at the reviewed local paths. Never follow a junction
+# or infer provenance from the project name in a supplied manifest.
+function Get-RdpLocalPath([string]$Path,[switch]$Directory) {
+    if ($Path -notmatch '^[A-Za-z]:[\\/]') { throw 'Expected an absolute local project path.' }
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if ($full.Length -le 3 -or [IO.DriveInfo]::new($full.Substring(0,3)).DriveType -ne 'Fixed') { throw 'Expected a fixed local drive and a subdirectory.' }
+    if ($Directory) {
+        if (![IO.Directory]::Exists($full)) { throw 'Project directory missing.' }
+    } elseif (![IO.File]::Exists($full)) { throw 'Project input missing.' }
+    for ($cursor=$full; $cursor.Length -gt 3; $cursor=[IO.Path]::GetDirectoryName($cursor)) {
+        if ([IO.File]::GetAttributes($cursor) -band [IO.FileAttributes]::ReparsePoint) { throw 'Project paths cannot contain links.' }
+    }
+    $full
+}
+
+function Get-RdpBuildIdentity([string]$Root,[string]$Entry,[string]$Output) {
+    $root = Get-RdpLocalPath $Root -Directory
+    Assert-RdpRelativePath $Entry
+    Assert-RdpRelativePath $Output
+    $recipe = Get-RdpLocalPath ([IO.Path]::Combine($root,$Entry))
+    $exe = Get-RdpLocalPath ([IO.Path]::Combine($root,$Output))
+    if ($recipe -ieq $exe -or [IO.Path]::GetExtension($exe) -ine '.exe') { throw 'Expected separate build definition and EXE output.' }
+    [pscustomobject]@{root=$root;entryHash=(Get-FileHash -LiteralPath $recipe -Algorithm SHA256).Hash
+        exeHash=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash}
+}
+
+function Get-RdpProjectMismatch($Grant,$Bound) {
+    try {
+        $build = Get-RdpBuildIdentity $Grant.projectRoot $Grant.buildEntry $Grant.buildOutput
+        if ($Grant.entryHash -isnot [string] -or $build.entryHash -cne $Grant.entryHash) { return 'buildEntryChanged' }
+        if ($Bound.RegistrationId -cne $Grant.registrationId) {
+            if (!$Bound.SourceRoot -or !$Bound.SourceRoot.StartsWith($build.root + '\',[StringComparison]::OrdinalIgnoreCase)) { return 'untrustedSource' }
+        } elseif ($Bound.Snapshot -cne $Grant.snapshot) { return 'approvalMismatch' }
+        $relative = $Bound.Executable.Substring($Bound.SnapshotRoot.Length+1)
+        if ($Grant.executable -isnot [string] -or $relative -cne $Grant.executable -or
+            $Grant.manifest -isnot [string] -or $Bound.ManifestName -cne $Grant.manifest) { return 'entryPointChanged' }
+        if ($Grant.templateHash -isnot [string] -or (Get-RdpSnapshotId $Bound.SnapshotRoot $relative) -cne $Grant.templateHash) { return 'snapshotLayoutChanged' }
+        if ((Get-FileHash -LiteralPath $Bound.Executable -Algorithm SHA256).Hash -cne $build.exeHash) { return 'buildOutputChanged' }
+    } catch { return 'buildUnavailable' }
+}
+
 function Get-RdpAutoApproval($Config,$Project,$Suite,$Sid,$Bound,$Requirements,$Overrides) {
-    $decision = [ordered]@{eligible=$false;approved=$false;reason=$null;grantId=$null}
+    $decision = [ordered]@{eligible=$false;approved=$false;reason=$null;grantId=$null;scope=$null}
     $decision.reason = if ($Requirements.requiresAdministrator) { 'elevationRequired' }
         elseif ($Requirements.requiresInteraction) { 'interactiveRequired' }
         elseif ($Requirements.script -or $Requirements.executionLevel -cne 'asInvoker' -or $Requirements.uiAccess) { 'unverifiedPermissions' }
@@ -224,14 +274,20 @@ function Get-RdpAutoApproval($Config,$Project,$Suite,$Sid,$Bound,$Requirements,$
         $grant = Read-RdpJson $path
         if ($grant -isnot [pscustomobject] -or $grant.version -isnot [int] -and $grant.version -isnot [long] -or
             $grant.version -ne 1 -or $grant.grantId -isnot [string] -or $grant.grantId -cnotmatch '\A[0-9a-f]{32}\z' -or
-            $grant.scope -isnot [string] -or $grant.scope -cne 'managed-default-args' -or
+            $grant.scope -isnot [string] -or $grant.scope -cnotin 'managed-default-args','project' -or
             $grant.project -isnot [string] -or $grant.project -cne $Project -or $grant.suite -isnot [string] -or $grant.suite -cne $Suite -or
             $grant.submitterSid -isnot [string] -or $grant.submitterSid -cne $Sid -or
             $grant.targetSid -isnot [string] -or $grant.targetSid -cne $Config.targetSid -or
-            $grant.snapshot -isnot [string] -or $grant.snapshot -cne $Bound.Snapshot -or
-            $grant.registrationId -isnot [string] -or $grant.registrationId -cne $Bound.RegistrationId) {
+            $grant.snapshot -isnot [string] -or $grant.snapshot -cnotmatch '\A[0-9a-f]{64}\z' -or
+            $grant.registrationId -isnot [string] -or $grant.registrationId -cnotmatch '\A[0-9a-f]{32}\z') {
             $decision.reason = 'approvalMismatch'
-        } else {
+            return [pscustomobject]$decision
+        }
+        $decision.scope = if ($grant.scope -ceq 'project') { 'project' } else { 'snapshot' }
+        $decision.reason = if ($grant.PSObject.Properties['paused'] -and ($grant.paused -isnot [bool] -or $grant.paused)) { 'approvalPaused' }
+            elseif ($decision.scope -eq 'project') { Get-RdpProjectMismatch $grant $Bound }
+            elseif ($grant.snapshot -cne $Bound.Snapshot -or $grant.registrationId -cne $Bound.RegistrationId) { 'approvalMismatch' }
+        if (!$decision.reason) {
             $decision.approved = $true
             $decision.grantId = $grant.grantId
             $decision.reason = 'approved'

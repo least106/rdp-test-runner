@@ -73,6 +73,9 @@ exit 0
         ($run + @('-RequireAutoApproval','-SessionId',"$($here+1)")),
         ($run + @('-RequireAutoApproval','-ExistingOnly')),
         @('-Action','probe','-RequireAutoApproval'),
+        @('-Action','refresh','-Project','test','-Suite','normal'),
+        @('-Action','refresh','-Manifest',"$runner\runner.json",'-Suite','normal','-Mode','interactive'),
+        @('-Action','refresh','-Manifest',"$runner\runner.json",'-Suite','normal','-SessionId','7'),
         @('-Action','inspect','-Project','sample','-Suite','smoke','-SessionId','7'),
         @('-Action','resume','-JobId',('a'*32)),
         @('-Action','resume','-JobId',('a'*32),'-SessionId',"$here"),
@@ -100,6 +103,8 @@ exit 0
     $reply = Call-Entry ($run + @('-ExistingOnly')) 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq 'run --project example --suite smoke --desktop existing --wait 0') 'Lost existing-only selection.'
     $manifest = "$runner\runner.json"
+    $reply = Call-Entry @('-Action','refresh','-Manifest',$manifest,'-Suite','smoke') 0 | ConvertFrom-Json
+    Require ($reply.tokens.Count -eq 5 -and ($reply.tokens -join ' ') -ceq "refresh --project $manifest --suite smoke") 'Refresh changed the selected manifest or added dispatch options.'
     $reply = Call-Entry @('-Action','run','-Manifest',$manifest,'-Suite','smoke','-WaitSeconds','12') 0 | ConvertFrom-Json
     Require ($reply.tokens.Count -eq 9 -and $reply.tokens[2] -ceq $manifest -and $reply.tokens[-1] -eq '12') 'Manifest path was split or lost.'
     $id = [guid]::NewGuid().ToString('N')

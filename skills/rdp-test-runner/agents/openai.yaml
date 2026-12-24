@@ -1,4 +1,4 @@
 interface:
   display_name: "RDP 桌面测试"
-  short_description: "按授权在独立 Windows 桌面测试，隔离鼠标和焦点，支持人工协作"
+  short_description: "按项目和用例授权在独立 Windows 桌面测试，隔离鼠标和焦点"
   default_prompt: "用 $rdp-test-runner 在独立 RDP 会话运行当前项目的桌面测试，给我任务 ID 和验证结果。"
