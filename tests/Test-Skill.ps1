@@ -28,7 +28,7 @@ try {
     $kit = "$root\portable\rdp-test-runner"
     $entry = "$kit\scripts\Invoke-RdpTest.ps1"
     $all = @(Get-ChildItem -LiteralPath "$root\portable" -Recurse -File -Force)
-    Require ($all.Count -eq 22 -and (Test-Path -LiteralPath "$kit\scripts\runner\Set-AutoApproval.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Install-Runner.ps1")) 'Unexpected kit contents.'
+    Require ($all.Count -eq 23 -and (Test-Path -LiteralPath "$kit\scripts\runner\Queue.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Set-AutoApproval.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Install-Runner.ps1")) 'Unexpected kit contents.'
     foreach ($file in $all) {
         $relative = $file.FullName.Substring($kit.Length + 1)
         Require (($relative -ceq 'LICENSE' -or $relative -ceq 'scripts\runner\Restore-ConsoleStartup.cmd' -or $file.Extension -in '.md','.yaml','.ps1','.cs') -and
@@ -96,7 +96,12 @@ exit 0
     Require (($reply.tokens -join ' ') -ceq 'run --project example --suite smoke --approval auto --desktop managed --wait 0') 'Lost the approval guard.'
     $reply = Call-Entry ($run + @('-Mode','interactive','-SessionId',"$($here+1)")) 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "run --project example --suite smoke --mode interactive --session $($here+1) --wait 0") 'Bad interactive guidance.'
-    foreach ($action in 'desktop','release') {
+    $key=[guid]::NewGuid().ToString('N')
+    $reply=Call-Entry ($run + @('-RequestId',$key,'-WaitSeconds','2')) 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "run --project example --suite smoke --request-id $key --desktop managed --wait 2") 'Idempotency key lost.'
+    $null=Call-Entry @('-Action','queue','-RequestId',$key) 1
+    $null=Call-Entry ($run + @('-RequestId',('0'*32))) 1
+    foreach ($action in 'desktop','release','queue') {
         $reply = Call-Entry @('-Action',$action) 0 | ConvertFrom-Json
         Require (($reply.tokens -join ' ') -ceq $action) 'Unexpected lifecycle parameters.'
     }

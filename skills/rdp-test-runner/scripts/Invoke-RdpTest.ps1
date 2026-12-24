@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','run','resume','status','cancel')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel')][string]$Action,
     [string]$InstallRoot = $env:RDP_TEST_RUNNER_HOME,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Project,
     [ValidateNotNullOrEmpty()][string]$Manifest,
@@ -10,6 +10,7 @@ param(
     [switch]$ExistingOnly,
     [switch]$RequireAutoApproval,
     [ValidateRange(1,2147483647)][int]$SessionId,
+    [ValidatePattern('\A[0-9a-f]{32}\z')][string]$RequestId,
     [ValidateRange(0,86400)][int]$WaitSeconds = 0,
     [ValidatePattern('\A[0-9a-f]{32}\z')][string]$JobId
 )
@@ -33,6 +34,12 @@ try {
         if ($JobId -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Specify a canonical -JobId.' }
         $options += $JobId
     } elseif ($JobId) { throw 'Job ID requires status, cancel or resume.' }
+    if ($PSBoundParameters.ContainsKey('RequestId')) {
+        if ($Action -notin 'probe','run' -or $RequestId -cnotmatch '\A[0-9a-f]{32}\z' -or $RequestId -ceq [guid]::Empty.ToString('N')) {
+            throw '-RequestId requires a canonical non-empty GUID without dashes for probe or run.'
+        }
+        $options += @('--request-id',$RequestId)
+    }
     if ($Mode) {
         if ($Action -ne 'run') { throw '-Mode is only valid with -Action run.' }
         if ($ExistingOnly -and $Mode -eq 'interactive') {

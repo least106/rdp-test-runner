@@ -8,7 +8,7 @@
 
 ## 使用前
 
-- **v0.2.5 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
+- **v0.2.6 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
 - 每台电脑只需配置一次最低权限的按需计划任务。无需常驻服务。使用外部 RDP 时需指定专用测试连接。系统无法自动登录时，可选择[一次性本地配置或手动连接](skills/rdp-test-runner/references/setup.md#windows-要求额外登录时)。
 - 只登记可信的静音测试程序。桌面分离不会隔离同一账号的文件权限或音频设备。不同信任级别的项目应使用独立账号和安装目录。
 
@@ -51,7 +51,7 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 探测返回 `state=passed` 且 `exitCode=0` 表示身份、会话、输入桌面和结果通道可用。新安装的项目列表为空。若有多个符合条件的会话，根据当前列表用 `-SessionId` 指定一个。
 
 - 自选路径时，在可信 NTFS 父目录下选择全新目录。用 `-InstallRoot` 或环境变量 `RDP_TEST_RUNNER_HOME` 告诉 Skill 安装位置。目标账号必须能访问该目录。
-- 多个新版执行器对同一测试会话互斥。若旧调度器使用独占文件锁，安装时加 `-SharedLockFile` 并传入其已有的本机 `.lock` 文件。整个任务期间只读独占，冲突返回 `busy`，文件丢失则停下。
+- 多个新版执行器对同一测试会话互斥。若旧调度器使用独占文件锁，安装时加 `-SharedLockFile` 并传入其已有的本机 `.lock` 文件。发现占用先等待，执行期间只读独占。双方接入同一队列后按序交接，文件丢失则停下。
 - 只想用 PowerShell 时，在源码根目录直接运行 `.\Install-Runner.ps1`，参数相同。可跳过 Skill 安装，使用下文的原生命令。
 
 ### 桌面如何创建和释放
@@ -88,9 +88,23 @@ $manifest = (Get-Item -LiteralPath '.\snapshot\desktop-tests.json').FullName
 
 以后按登记名调用即可。若要验证修改后的程序，先构建并准备全新快照，确认旧任务结束后重新登记并显式加 `-Replace`。用 `-Manifest` 提交会核对完整快照，能发现只有 EXE 或 DLL 变化的情况。按 `-Project` 提交使用已登记版本。
 
+### 多个项目同时提交
+
+v0.2.6 默认按进入队列的顺序自动交接测试桌面。同一安装、同一提交账号共用一个队列。不同项目可以并行开发和打包。已接入的旧入口和 `refresh` 保持同步等待，探测和测试可以异步提交。没有常驻服务。
+
+~~~powershell
+& $entry -Action queue
+$key = [guid]::NewGuid().ToString('N')
+# For a reviewed, approved suite after a successful probe
+$job = & $entry -Action run -Project $project -Suite $suite -RequireAutoApproval -RequestId $key -WaitSeconds 0 | ConvertFrom-Json
+& $entry -Action status -JobId $key
+~~~
+
+`queue` 显示项目、用例、位置和入队时长。遇到 `queued` 或 `waitExpired` 继续查询原 ID。重发同一请求时复用 `-RequestId`，另一次测试生成新 ID。排队时间上限两小时，独立于调用方等待和用例运行时间。排到队首时再次核对会话、快照和授权。失效或已取消的任务不会启动测试。详见[多项目排队及旧入口接入](skills/rdp-test-runner/references/setup.md#多项目排队)。
+
 ### 快照授权和项目授权
 
-v0.2.5 保留原来的快照授权。对可信的本地项目，可以另选项目和测试用例授权，让日常重编译后继续自动测试。操作者须先审核程序、构建入口和依赖，按[授权与撤销说明](skills/rdp-test-runner/references/setup.md#自动审批)单独授权。登记项目不会自动授权。
+默认保留原来的快照授权。对可信的本地项目，可以另选项目和测试用例授权，让日常重编译后继续自动测试。操作者须先审核程序、构建入口和依赖，按[授权与撤销说明](skills/rdp-test-runner/references/setup.md#自动审批)单独授权。登记项目不会自动授权。
 
 | 范围 | 选项 | 重新编译后 |
 | --- | --- | --- |
@@ -188,6 +202,7 @@ CLI 可用 `inspect --project NAME --suite NAME`、`run --mode auto|interactive|
 
 ~~~powershell
 .\tests\Test-JobProcess.ps1
+.\tests\Test-Queue.ps1
 .\tests\Test-Worker.ps1
 .\tests\Test-AutoDesktop.ps1
 .\tests\Test-Upgrade.ps1

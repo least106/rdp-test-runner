@@ -1,6 +1,6 @@
 ---
 name: rdp-test-runner
-description: "在 Windows 本机按需创建或复用独立 RDP 子会话，运行已登记的 GUI 测试并核对截图，空闲后释放。用于 GUI 回归、鼠标与焦点隔离、预检权限、在项目与用例授权下更新重建快照、自动运行和恢复人工协作测试。Use for isolated Windows desktop tests, permission checks and assisted runs."
+description: "在 Windows 本机按需创建或复用独立 RDP 子会话，为多个项目排队运行已登记的 GUI 测试并核对截图，空闲后释放。用于 GUI 回归、鼠标与焦点隔离、预检权限、在项目与用例授权下更新重建快照、自动运行和恢复人工协作测试。Use for isolated Windows GUI tests, FIFO dispatch, queue status, permission checks and assisted runs."
 ---
 
 # 独立 RDP 桌面测试
@@ -31,10 +31,17 @@ powershell.exe -NoProfile -NonInteractive -File $entry -Action desktop
 - 只选当前项目已登记的套件。目录中的 `snapshot` 标识已登记版本。验证新代码时按下节处理，运行时用 `-Manifest $manifest` 核对整份快照。不能把旧快照的结果归给新代码。
 - 执行器默认在 `%LOCALAPPDATA%\RdpTestRunner`，也可用 `RDP_TEST_RUNNER_HOME` 或 `-InstallRoot` 指定可信的本机安装目录。缺少执行器、项目或需更换快照时读 [部署与接入](references/setup.md)。注册系统任务、登记或替换可执行内容要有相应授权，不自动改机器设置。
 
+## 多项目共用桌面
+
+- 同一安装和提交账号的项目自动排队。用 `-Action queue` 查看当前任务、位置和等待秒数。排队按进入队列的顺序，包含已接入的旧调度器。项目可并行构建，避开其他任务的快照和输出目录。
+- 每次新探测或运行各生成一个 `$key = [guid]::NewGuid().ToString('N')`，保存并传 `-RequestId $key`。调用中断先用这个 ID 查状态。确实需要重发同一请求时复用原值。新测试使用新值。只有 v0.2.6 或更高版本支持队列和请求 ID。
+- `stage=queue` 且 `dispatched=false` 仍可能自动执行。排队或等待超时后跟踪原 ID，只取消自己获准取消的任务。不抢占、不提前释放、不操作其他项目。可以继续不依赖桌面的工作。等待上限、失败与旧入口接入见[队列说明](references/setup.md#多项目排队)。
+- `coordinatorStopped`、`queueTimeout`、`dispatchRejected` 或 `busy` 时检查原回执、队列、会话和授权。终态失败后停止自动重试，不切换到外部桌面。等待人工操作不会阻塞队列。
+
 ## 已授权项目的重新构建
 
 - 先用 `inspect -Project $project -Suite $suite` 确认授权范围。只有 `autoApproval.scope=project` 且 `approved=true` 或项目授权仅因 `buildOutputChanged` 暂不匹配时，才可在当前任务内按已审核的构建流程打包，并在项目目录下生成新快照。仅有 `snapshot` 授权时不能跨版本使用。
-- 项目授权允许更新固定构建输出中的一个 EXE。等旧任务结束后，用下面的命令核对和刷新已有登记。刷新会更新项目的当前快照，影响引用同一程序的套件。失败时停止，不能改用无条件 `-Replace`、重授权限或测试旧版本。
+- 项目授权允许更新固定构建输出中的一个 EXE。用下面的命令核对和刷新已有登记。刷新会同步排队。刷新会更新项目的当前快照，影响引用同一程序的套件。失败时停止，不能改用无条件 `-Replace`、重授权限或测试旧版本。
 - 重新预检，要求项目名、套件、快照一致，范围仍为 `project` 且已获批。刷新前用部署目录的 `Set-AutoApproval.ps1 -Action Status -Project $project -Suite $suite` 只读取得授权 ID，刷新后核对一致。再检查桌面、探测并用新清单和 `-RequireAutoApproval` 运行。详见[跨构建授权](references/setup.md#项目和测试用例授权)。
 
 ~~~powershell
@@ -47,7 +54,8 @@ powershell.exe -NoProfile -NonInteractive -File $entry -Action inspect -Manifest
 仅在用户确认准备完成并指定专用连接后重新枚举，确认当前会话号和用途。在原提交会话中先探测，再恢复同一 ID。首次直接使用可见连接时也要先探测，再用 `-Action run -Mode interactive -SessionId $session`。不要操作其他客户端维护的工作会话。
 
 ~~~powershell
-powershell.exe -NoProfile -NonInteractive -File $entry -Action probe -SessionId $session -WaitSeconds 30
+$probeKey = [guid]::NewGuid().ToString('N')
+powershell.exe -NoProfile -NonInteractive -File $entry -Action probe -SessionId $session -RequestId $probeKey -WaitSeconds 30
 powershell.exe -NoProfile -NonInteractive -File $entry -Action resume -JobId $id -SessionId $session -WaitSeconds 120
 ~~~
 
@@ -56,13 +64,16 @@ powershell.exe -NoProfile -NonInteractive -File $entry -Action resume -JobId $id
 下面示例按登记名运行既有版本。刚重建的套件必须把运行命令中的 `-Project $project` 换成 `-Manifest $manifest`。只使用自动模式，不加会话选择参数。自动审批不改变 Codex 的命令权限和 Windows UAC。
 
 ~~~powershell
-powershell.exe -NoProfile -NonInteractive -File $entry -Action probe -WaitSeconds 30
-powershell.exe -NoProfile -NonInteractive -File $entry -Action run -Project $project -Suite $suite -RequireAutoApproval -WaitSeconds 120
+$probeKey = [guid]::NewGuid().ToString('N')
+powershell.exe -NoProfile -NonInteractive -File $entry -Action probe -RequestId $probeKey -WaitSeconds 30
+# Only after a successful probe
+$key = [guid]::NewGuid().ToString('N')
+powershell.exe -NoProfile -NonInteractive -File $entry -Action run -Project $project -Suite $suite -RequestId $key -RequireAutoApproval -WaitSeconds 120
 powershell.exe -NoProfile -NonInteractive -File $entry -Action status -JobId $id
 ~~~
 
 1. 首次使用或会话变化后先探测。探测也可能新建会话，先检查桌面状态。探测只确认会话、身份、输入桌面和回传通道。通过后再提交套件。
-2. 从标准输出的 JSON 保留 `id`。预检返回 `dispatched=false` 时没有远端目录。`waitingForUser` 的命令退出码为 4，任务退出码为空。省略等待参数会在完成连接并提交后返回。`queued`、`running` 或 `waitExpired` 时查询同一 ID，避免重复提交。用户要求取消时只对指定任务使用 `-Action cancel -JobId $id`，确认终态。
+2. 从标准输出的 JSON 保留 `id`。预检返回 `dispatched=false` 时没有远端目录。`waitingForUser` 的命令退出码为 4，任务退出码为空。省略等待参数可能在入队后即返回，此时任务尚未派发。`queued`、`running` 或 `waitExpired` 时查询同一 ID，避免重复提交。用户要求取消时只对指定任务使用 `-Action cancel -JobId $id`，确认终态。
 3. 自动审批的终态回执必须有 `autoApproved=true`，`approvalScope` 和 `approvalId` 应分别匹配预检的 `autoApproval.scope` 和 `autoApproval.grantId`。缺失或不一致时停止并报告，不判为通过。只有终态 `passed` 且退出码为 0 才通过。核对 `jobDirectory\result.json` 的任务 ID、来源与目标会话、账号、项目、套件、快照和进程退出码。按项目规则检查 `output\` 内的报告和截图。失败时结合 `reason`、`error`、`stdout.txt` 和 `stderr.txt` 定位。
 4. `inputDesktopUnavailable` 表示无法访问 Default，可能锁屏或已切换桌面。不要猜测为 UAC 或发送按键。`accessDenied` 需核实权限，`processExit` 需看程序日志。结合 `stage`、`nativeErrorCode` 和 `processExitCode` 判断，避免盲目重试。
 5. 向用户报告任务 ID、实际会话、验证范围、结果和证据路径。区分已验证项目、失败和受阻项。不要公开账号标识、日志或桌面截图。

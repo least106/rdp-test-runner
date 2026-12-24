@@ -24,7 +24,7 @@ function Invoke-TestCli([string[]]$Tokens,[int]$Expected,[string]$ErrorPattern) 
 $null = New-Item -ItemType Directory -Path $lab
 try {
     foreach ($dir in $inbox,"$lab\registry","$lab\snapshots") { [void][IO.Directory]::CreateDirectory($dir) }
-    foreach ($file in 'Common.ps1','Session.ps1','JobProcess.cs','Register-Project.ps1','rdp-test.ps1') {
+    foreach ($file in 'Common.ps1','Session.ps1','JobProcess.cs','Register-Project.ps1','Queue.ps1','rdp-test.ps1') {
         [IO.File]::Copy("$runner\$file","$lab\$file")
     }
     [IO.File]::WriteAllText("$lab\AutoDesktop.ps1",@'
@@ -34,6 +34,7 @@ function Get-RdpTask {
     $task | Add-Member ScriptMethod RunEx { [pscustomobject]@{InstanceGuid=[guid]::NewGuid()} }
     $task
 }
+function Test-RdpTaskBusy { return $false }
 function Enter-RdpLifecycle {}
 function Exit-RdpLifecycle {}
 function Get-IsolatedConsoleSessionId { 1 }
@@ -62,7 +63,11 @@ function Get-RdpLiveHost($Path) { if (Test-Path -LiteralPath $Path) { [pscustomo
         Invoke-TestCli @('resume',$r.id,'--session','3') 1 '*not waiting*'
     }
     'PASS embedded and declared administrator requirements win over assisted mode and cannot resume'
-    $r = Invoke-TestCli (@('run') + $select + @('native','--mode','assisted')) 4
+    $retry=[guid]::NewGuid().ToString('N')
+    $intake=@('run') + $select + @('native','--mode','assisted','--request-id',$retry)
+    $r = Invoke-TestCli $intake 4
+    $repeated=Invoke-TestCli $intake 4
+    Require ($r.id -ceq $retry -and $repeated.id -ceq $retry) 'Waiting state retry created a new ID.'
     $status = Invoke-TestCli @('status',$r.id) 4
     Require ($status.state -eq 'waitingForUser' -and $status.reason -eq 'manualPreparation' -and $null -eq $status.exitCode) 'Waiting state lost.'
     $cancel = Invoke-TestCli @('cancel',$r.id) 125

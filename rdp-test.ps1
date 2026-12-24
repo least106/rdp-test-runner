@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Session.ps1"
 
 . "$PSScriptRoot\AutoDesktop.ps1"
+. "$PSScriptRoot\Queue.ps1"
 
 function Write-RdpReply($Value) { ConvertTo-Json -InputObject $Value -Depth 10 }
 
@@ -39,8 +40,8 @@ function Write-RdpIntakeStatus($Record,$Inbox) {
 
 try {
     $command = $args[0]
-    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','run','resume','status','cancel') {
-        throw 'Usage: rdp-test sessions | projects | desktop | release | probe [--session N] [--desktop managed|existing|auto] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N | status ID | cancel ID'
+    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel','drain') {
+        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N | status ID | cancel ID'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -80,9 +81,25 @@ try {
         exit 0
     }
     $inbox = Join-Path $config.stateRoot ('inbox\' + $identity.UserSid)
+    if ($command -eq 'queue') {
+        if ($args.Count -ne 1) { throw 'queue takes no arguments.' }
+        $gate=Enter-RdpLifecycle
+        try {
+            $turns=@(Get-RdpTurns $config $identity $inbox)
+            Write-RdpReply ([pscustomobject]@{count=$turns.Count;items=@(Get-RdpQueueView $inbox $turns)})
+        } finally { Exit-RdpLifecycle $gate }
+        exit 0
+    }
+    if ($command -eq 'drain') {
+        if ($args.Count -ne 1) { throw 'Unexpected coordinator arguments.' }
+        Invoke-RdpCoordinator $config $identity $inbox
+        exit 0
+    }
     if ($command -in 'status','cancel') {
         if ($args.Count -ne 2 -or $args[1] -cnotmatch '\A[0-9a-f]{32}\z') { throw "$command requires a canonical job ID." }
         $id = $args[1]
+        $queued=Get-RdpQueueStatus $config $identity $inbox $id -Cancel:($command -eq 'cancel')
+        if ($queued) { Write-RdpReply $queued; exit ([int]$queued.exitCode) }
         if (![IO.File]::Exists((Join-Path $inbox "$id.json")) -and [IO.File]::Exists((Join-Path $inbox "$id.intake.json"))) {
             $record = Read-RdpIntake $inbox $id $identity
             if ($command -eq 'cancel' -and $record.reason -in 'interactiveRequired','manualPreparation') {
@@ -108,7 +125,7 @@ try {
     $overrides = @{}
     $pending = $null
     $first = 1
-    $allowed = @('--session','--wait','--desktop')
+    $allowed = @('--session','--wait','--desktop','--request-id')
     if ($command -eq 'run') { $allowed += @('--project','--suite','--set','--mode','--approval') }
     if ($command -eq 'refresh') { $allowed = @('--project','--suite') }
     if ($command -eq 'inspect') { $allowed = @('--project','--suite','--set') }
@@ -117,7 +134,8 @@ try {
         $id = $args[1]
         $pending = Read-RdpIntake $inbox $id $identity
         if ($pending.reason -notin 'interactiveRequired','manualPreparation' -or $pending.originSessionId -ne $identity.Session -or
-            [IO.File]::Exists("$inbox\$id.json") -or [IO.File]::Exists("$inbox\$id.cancel")) {
+            [IO.File]::Exists("$inbox\$id.json") -or [IO.File]::Exists("$inbox\$id.cancel") -or
+            [IO.File]::Exists("$inbox\$id.turn.json") -or [IO.File]::Exists("$inbox\$id.queue-end.json")) {
             throw 'Job is not waiting in this origin session.'
         }
         $first = 2
@@ -143,15 +161,18 @@ try {
         if ($file -isnot [IO.FileInfo] -or $file.Extension -ine '.json') { throw 'Refresh requires a snapshot JSON manifest.' }
         $suite = $options['--suite']
         Assert-RdpName $suite
-        $gate = Enter-RdpLifecycle
+        $refreshTurn=Enter-RdpLocalTurn $config $identity ([guid]::NewGuid().ToString('N')) 'refresh' (Read-RdpJson $file.FullName).project $suite
         try {
-            if (Test-RdpTaskBusy (Get-RdpTask $config)) { throw 'Wait for active jobs before refreshing.' }
             $record = & "$PSScriptRoot\Register-Project.ps1" -Manifest $file.FullName -Submitter $identity.UserSid -Replace -RefreshSuite $suite | ConvertFrom-Json
-        } finally { Exit-RdpLifecycle $gate }
+        } finally { Exit-RdpLocalTurn $refreshTurn }
         Write-RdpReply ([pscustomobject]@{project=$record.project;suite=$suite;snapshot=$record.snapshot;refreshed=(!$record.unchanged);dispatched=$false})
         exit 0
     }
     if ($options.ContainsKey('--desktop') -and $options['--desktop'] -cnotin 'managed','auto','existing') { throw 'Expected --desktop managed, auto or existing.' }
+    $keyId=$options['--request-id']
+    if ($options.ContainsKey('--request-id') -and ($keyId -cnotmatch '\A[a-f0-9]{32}\z' -or $keyId -ceq [guid]::Empty.ToString('N'))) {
+        throw 'Expected a canonical non-empty request ID.'
+    }
     $waitSeconds = 1800
     if ($options.ContainsKey('--wait') -and (-not [int]::TryParse($options['--wait'],[ref]$waitSeconds) -or $waitSeconds -lt 0)) { throw 'Invalid wait duration.' }
     $session = -1
@@ -181,6 +202,7 @@ try {
     $snapshot = $null
     $manifest = $null
     if ($session -eq $identity.Session) { throw 'The calling session cannot run a test.' }
+    $intent=$null
     $interactive = $mode -eq 'interactive'
     if ($command -in 'run','inspect') {
         if ($pending) {
@@ -217,53 +239,78 @@ try {
                  elseif ($interactive -and $session -lt 1) { 'interactiveRequired' }
         if ($block) {
             if ($pending) { throw 'Requirements changed while waiting. Cancel and resubmit.' }
-            $id = [guid]::NewGuid().ToString('N')
-            $record = [ordered]@{id=$id;reason=$block;autoApproval=$approval;project=$project;suite=$suite;snapshot=$snapshot;requirements=$requirements
+            $id=if ($keyId) { $keyId } else { [guid]::NewGuid().ToString('N') }
+            if ($keyId) { $intent=Get-RdpIntent @($identity.Session,$command,$project,$suite,$snapshot,$mode,$session,$options['--desktop'],$guarded,$block,([pscustomobject]$overrides)) }
+            $record = [ordered]@{id=$id;intent=$intent;reason=$block;autoApproval=$approval;project=$project;suite=$suite;snapshot=$snapshot;requirements=$requirements
                 submitterSid=$identity.UserSid;originSessionId=$identity.Session;overrides=[pscustomobject]$overrides;created=[DateTime]::UtcNow.ToString('o')}
-            Write-RdpJson (Join-Path $inbox "$id.intake.json") $record
+            $gate=Enter-RdpLifecycle
+            try {
+                if ([IO.File]::Exists("$inbox\$id.json") -or [IO.File]::Exists("$inbox\$id.turn.json") -or
+                    [IO.File]::Exists("$inbox\$id.queue-end.json")) { throw 'Request already submitted. Check status with the original ID.' }
+                if ([IO.File]::Exists("$inbox\$id.intake.json")) {
+                    $record=Read-RdpIntake $inbox $id $identity
+                    if (!$intent -or $record.intent -cne $intent) { throw 'Request ID already used for a different submission.' }
+                } else { Write-RdpJson (Join-Path $inbox "$id.intake.json") $record }
+            } finally { Exit-RdpLifecycle $gate }
             Write-RdpIntakeStatus $record $inbox
         }
         if ($guarded) { $approvalId = $approval.grantId }
     }
+    if ($identity.Elevated) { throw 'Submit from a limited session.' }
     $task = Get-RdpTask $config
     $gate = Enter-RdpLifecycle
     try {
-        $select = @{OriginSessionId=$identity.Session;ConsoleSessionId=(Get-IsolatedConsoleSessionId);SessionId=$session}
-        $target = Get-RdpSubmissionTarget $config $identity $select ($options['--desktop'] -eq 'existing') $managedOnly
-        if ($target.UserSid -ne $config.targetSid) { throw "Session $($target.Id) has no registered worker in this installation." }
-        $select.SessionId = $target.Id
-        $select.ConsoleSessionId = Get-IsolatedConsoleSessionId
-        $target = Select-IsolatedTestSession -Sessions @(Get-IsolatedTestSessions) -User $config.targetSid @select
-        $live = Get-RdpLiveHost (Get-RdpHostPath $config $identity)
-        $managed = $null -ne $live -and $live.session -eq $target.Id
-        if ($interactive -and $managed) { throw 'Interactive work needs a visible dedicated RDP, not a managed viewer.' }
-        if ($managedOnly -and !$managed) { throw 'The managed viewer is no longer available.' }
-        $ownerToken = $null
-        if ($managed) {
-            $ownerToken = $live.token
-            $stop = [Threading.EventWaitHandle]::OpenExisting("Local\RdpTestRunner.Stop.$($live.token)")
-            try { if ($stop.WaitOne(0)) { throw 'The desktop is being released.' } } finally { $stop.Dispose() }
-            $refresh = [Threading.EventWaitHandle]::OpenExisting("Local\RdpTestRunner.Refresh.$($live.token)")
-            try { $null = $refresh.Set() } finally { $refresh.Dispose() }
+        $duplicate=$false
+        if (!$pending) { $id=if ($keyId) { $keyId } else { [guid]::NewGuid().ToString('N') } }
+        if ($keyId) {
+            $intent=Get-RdpIntent @($identity.Session,$command,$project,$suite,$snapshot,$mode,
+                $session,$options['--desktop'],$approvalId,$guarded,([pscustomobject]$overrides))
+            $known=if ([IO.File]::Exists("$inbox\$id.json")) { Read-RdpJson "$inbox\$id.json" }
+                elseif ([IO.File]::Exists("$inbox\$id.turn.json")) { (Read-RdpJson "$inbox\$id.turn.json").request }
+                elseif ([IO.File]::Exists("$inbox\$id.queue-end.json")) { Read-RdpJson "$inbox\$id.queue-end.json" }
+            if ($known) {
+                if ($known.intent -cne $intent) { throw 'Request ID already used for a different submission.' }
+                $duplicate=$true
+            } elseif ([IO.File]::Exists("$inbox\$id.intake.json") -or [IO.File]::Exists("$inbox\$id.turn.json")) {
+                throw 'Reserved request ID.'
+            }
         }
-        if ($pending) {
-            if ([IO.File]::Exists("$inbox\$id.json") -or [IO.File]::Exists("$inbox\$id.cancel")) { throw 'Waiting request was consumed or cancelled.' }
-        } else { $id = [guid]::NewGuid().ToString('N') }
-        $request = [pscustomobject]@{version=1;id=$id;mode=$command;originSessionId=$identity.Session;targetSessionId=$target.Id
-            targetUserSid=$target.UserSid;targetAccount=$target.Account;allowCurrent=$false;project=$project;suite=$suite
-            snapshot=$snapshot;requireAutoApproval=$guarded;approvalId=$approvalId;interactive=$interactive;managed=$managed;ownerToken=$ownerToken;overrides=[pscustomobject]$overrides;requestedAt=[DateTimeOffset]::UtcNow.ToString('o')}
-        Write-RdpJson (Join-Path $inbox "$id.json") $request
-        [Console]::Error.WriteLine("Job $id -> session $($target.Id)")
-        $receipt = @{time=[DateTimeOffset]::UtcNow.ToString('o');instance=$null;error=$null}
-        try {
-            $instance = $task.RunEx([string]$id,12,[int]$target.Id,[string]$target.UserSid)
-            $receipt.instance = $instance.InstanceGuid
-        } catch { $receipt.error = $_.Exception.Message }
-        Write-RdpJson (Join-Path $inbox "$id.dispatch.json") $receipt
+        if (!$duplicate) {
+            $select = @{OriginSessionId=$identity.Session;ConsoleSessionId=(Get-IsolatedConsoleSessionId);SessionId=$session}
+            $target = Get-RdpSubmissionTarget $config $identity $select ($options['--desktop'] -eq 'existing') $managedOnly
+            if ($target.UserSid -ne $config.targetSid) { throw "Session $($target.Id) has no registered worker in this installation." }
+            $select.SessionId = $target.Id
+            $select.ConsoleSessionId = Get-IsolatedConsoleSessionId
+            $target = Select-IsolatedTestSession -Sessions @(Get-IsolatedTestSessions) -User $config.targetSid @select
+            $live = Get-RdpLiveHost (Get-RdpHostPath $config $identity)
+            $managed = $null -ne $live -and $live.session -eq $target.Id
+            if ($interactive -and $managed) { throw 'Interactive work needs a visible dedicated RDP, not a managed viewer.' }
+            if ($managedOnly -and !$managed) { throw 'The managed viewer is no longer available.' }
+            $ownerToken = $null
+            if ($managed) {
+                $ownerToken = $live.token
+                $stop = [Threading.EventWaitHandle]::OpenExisting("Local\RdpTestRunner.Stop.$($live.token)")
+                try { if ($stop.WaitOne(0)) { throw 'The desktop is being released.' } } finally { $stop.Dispose() }
+                $refresh = [Threading.EventWaitHandle]::OpenExisting("Local\RdpTestRunner.Refresh.$($live.token)")
+                try { $null = $refresh.Set() } finally { $refresh.Dispose() }
+            }
+            if ($pending) {
+                if ([IO.File]::Exists("$inbox\$id.json") -or [IO.File]::Exists("$inbox\$id.cancel") -or
+                    [IO.File]::Exists("$inbox\$id.turn.json") -or [IO.File]::Exists("$inbox\$id.queue-end.json")) { throw 'Waiting request was consumed or cancelled.' }
+            }
+            $request = [pscustomobject]@{version=1;id=$id;mode=$command;originSessionId=$identity.Session;targetSessionId=$target.Id
+                targetUserSid=$target.UserSid;targetAccount=$target.Account;allowCurrent=$false;project=$project;suite=$suite
+                snapshot=$snapshot;requireAutoApproval=$guarded;approvalId=$approvalId;interactive=$interactive;managed=$managed;ownerToken=$ownerToken;overrides=[pscustomobject]$overrides;intent=$intent;requestedAt=$null}
+            Add-RdpSubmission $config $identity $inbox $request $task
+        }
     } finally { Exit-RdpLifecycle $gate }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
-        $status = Get-RdpStatus $config $request $inbox $identity.UserSid
+        $status=Get-RdpQueueStatus $config $identity $inbox $id
+        if (!$status) {
+            $request=Read-RdpJson "$inbox\$id.json"
+            $status=Get-RdpStatus $config $request $inbox $identity.UserSid
+        }
         if ($null -ne $status.exitCode) { Write-RdpReply $status; exit ([int]$status.exitCode) }
         if ($waitSeconds -eq 0) { Write-RdpReply $status; exit 0 }
         if ($timer.Elapsed.TotalSeconds -ge $waitSeconds) {

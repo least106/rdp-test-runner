@@ -11,7 +11,7 @@ using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("0.2.5.0")]
+[assembly: AssemblyVersion("0.2.6.0")]
 
 namespace RdpTest {
     [DataContract]
@@ -95,11 +95,17 @@ namespace RdpTest {
             return Convert.ToInt32(target.GetType().InvokeMember(name, BindingFlags.GetProperty, null, target, null));
         }
         bool Busy() {
+            EventWaitHandle queue;
+            if (EventWaitHandle.TryOpenExisting(Root+"QueueActive", out queue)) {
+                queue.Dispose();
+                return true;
+            }
             int state = Number(task, "State");
             if (state == 2 || state == 4) return true;
             var instances = Invoke(task, "GetInstances", 0);
-            try { return Number(instances, "Count") != 0; }
+            try { if (Number(instances, "Count") != 0) return true; }
             finally { Marshal.ReleaseComObject(instances); }
+            return false;
         }
         void Prepare() {
             using (var f = File.OpenRead(Path.Combine(directory, "runner.json")))

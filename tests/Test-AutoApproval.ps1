@@ -24,7 +24,7 @@ function Invoke-TestCli([string[]]$Tokens,[int]$Expected,[string]$ErrorPattern) 
 $null = New-Item -ItemType Directory -Path $lab
 try {
     foreach ($dir in $inbox,"$lab\registry","$lab\snapshots") { [void][IO.Directory]::CreateDirectory($dir) }
-    foreach ($file in 'Common.ps1','Session.ps1','JobProcess.cs','Register-Project.ps1','rdp-test.ps1','Set-AutoApproval.ps1','WorkerSupport.ps1') {
+    foreach ($file in 'Common.ps1','Session.ps1','JobProcess.cs','Register-Project.ps1','Queue.ps1','rdp-test.ps1','Set-AutoApproval.ps1','WorkerSupport.ps1') {
         [IO.File]::Copy("$runner\$file","$lab\$file")
     }
     [IO.File]::WriteAllText("$lab\AutoDesktop.ps1",@'
@@ -200,6 +200,24 @@ function Exit-RdpLifecycle {}
     Require ($paused.paused -and !$paused.approved) 'Pause failed.'
     $null = Assert-Denied $run 'approvalPaused'
     Reject-Worker
+    & {
+        . "$lab\Queue.ps1"
+        function Get-IsolatedTestSessions { @() }
+        function Get-IsolatedConsoleSessionId { 1 }
+        function Select-IsolatedTestSession { [pscustomobject]@{Id=3;Account='queue-test'} }
+        function Get-RdpHostPath { 'mock' }
+        function Get-RdpLiveHost { [pscustomobject]@{session=3;token='owner'} }
+        $id=[guid]::NewGuid().ToString('N')
+        $queued=[pscustomobject]@{id=$id;mode='run';targetAccount='queue-test';targetSessionId=3;targetUserSid=$sid
+            originSessionId=1;allowCurrent=$false;project=$request.project;suite=$request.suite;snapshot=$request.snapshot
+            managed=$true;ownerToken='owner';interactive=$false;requireAutoApproval=$true;approvalId=$request.approvalId;overrides=[pscustomobject]@{}}
+        $turn=[pscustomobject]@{request=$queued;kind='run';id=$id;submitterSid=$sid}
+        $rejected=$false
+        try { Publish-RdpTurn $cfg ([pscustomobject]@{UserSid=$sid;Session=1}) $inbox $turn $null }
+        catch { $rejected=$_.Exception.Message -like '*approval is no longer valid*' }
+        Require ($rejected -and !(Test-Path "$inbox\$id.json")) 'Paused approval passed the queue head.'
+        'PASS pending grant is rechecked before publishing to the scheduler'
+    }
     Invoke-TestCli $refresh 1 '*active project approval*'
     $resume = & $tool -Action Resume @scope | ConvertFrom-Json
     Require ($resume.approved -and $resume.grantId -cne $request.approvalId) 'Resume failed to rotate identity.'

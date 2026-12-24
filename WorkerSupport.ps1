@@ -312,6 +312,8 @@ function Invoke-RdpWorker {
         $request = Read-RdpSubmission $submission.Path
         Assert-RdpBinding $request $JobId $identity $submission.Sid
         $result.approvalId = $request.approvalId
+        $result.queuedAt = $request.queuedAt
+        $result.sequence = $request.sequence
         if (($request.PSObject.Properties['requireAutoApproval'] -and $request.requireAutoApproval -isnot [bool]) -or
             ($request.mode -ne 'run' -and ($request.requireAutoApproval -or $null -ne $request.approvalId))) {
             $result.reason = 'approvalRequired'

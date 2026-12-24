@@ -13,7 +13,7 @@ function Reject([scriptblock]$action,[string]$reason) {
 $sid = 'S-1-5-21-100-200-300-1001'
 $other = 'S-1-5-21-100-200-300-1002'
 $caller = [pscustomobject]@{Session=1;UserSid=$sid;Elevated=$false}
-$config = [pscustomobject]@{targetSid=$sid;submitterSids=@($sid)}
+$config = [pscustomobject]@{targetSid=$sid;submitterSids=@($sid);stateRoot=(Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N')))}
 function Row([int]$Number, [int]$Protocol=2, [string]$User=$sid) {
     [pscustomobject]@{Id=$Number;State=0;Protocol=$Protocol;UserSid=$User;UserName='Test';Account='PC\Test';Error=''}
 }

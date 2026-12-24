@@ -13,10 +13,11 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 & .\scripts\runner\Install-Runner.ps1 -InstallRoot $runner -TaskName RdpTestRunner-Local -TargetUser $user -Submitter $user
 & $entry -Action desktop -InstallRoot $runner
-& $entry -Action probe -InstallRoot $runner -WaitSeconds 30
+$probeKey = [guid]::NewGuid().ToString('N')
+& $entry -Action probe -InstallRoot $runner -RequestId $probeKey -WaitSeconds 30
 ~~~
 
-如果另一套调度器也在使用这个桌面，且它通过独占打开一个固定文件来互斥，可在安装时加 `-SharedLockFile <已有的本机 .lock 文件>`。执行端会在整个任务期间以只读方式独占该文件。占用时返回 `busy`，文件丢失或不可读时停止，不会创建或修改该文件。未配置时只与同一会话的其他新版执行器互斥。
+如果另一套调度器也在使用这个桌面，且它通过独占打开一个固定文件来互斥，可在安装时加 `-SharedLockFile <已有的本机 .lock 文件>`。执行端会在整个任务期间以只读方式独占该文件。在派发前发现占用会排队，其他调度器在派发瞬间抢到锁时仍可能返回 `busy`。文件丢失或不可读时停止，不会创建或修改该文件。未配置时只与同一会话的其他新版执行器互斥。
 
 选择现有可信 NTFS 父目录下的全新路径。若另用测试账号，需让它能遍历到安装目录，并明确指定 `-TargetUser` 和 `-Submitter`。临时验收另选唯一的新路径和任务名。结束后确认所有任务终止，再用该安装目录的 `Remove-RunnerTask.ps1` 移除本次临时任务，保留结果。等待到期时先按 ID 查到终态。
 
@@ -26,7 +27,7 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
 - `-Action desktop` 只读查询。`enabled` 表示系统功能已开启，`canCreate` 表示来源、空闲条件和启动检查通过，登录与绘制仍须实测。`childSessionId=-1` 表示没有编号。`reserved=true` 表示 Windows 保留了未登录的编号，未发现对应会话。不要自行按编号注销。
 - 若 `enabled=false`，请由电脑管理员按本机策略决定是否使用 [WTSEnableChildSessions](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsenablechildsessions) 启用。启用后可能需重新登录父会话。运行器不会改远程桌面、注册表、防火墙或凭据保护设置。也可继续连接独立测试 RDP，传 `-ExistingOnly`。
-- v0.2.5 的 `probe` 与 `run` 默认只复用本工具创建的桌面，空闲时可自动创建。Windows 同时只支持一个活动子会话。已有外部连接时，仅在确认专用于测试且不会转发鼠标移动后，在两个命令上都指定 `-SessionId`。只有普通单次运行或探测且唯一候选已确认专供测试时才用 `-ExistingOnly`。它不能和 `-Mode interactive` 或 `-RequireAutoApproval` 组合。需要用户在场时只用 `-Mode interactive -SessionId $session`，未就绪时省略会话号。
+- v0.2.6 的 `probe` 与 `run` 默认只复用本工具创建的桌面，空闲时可自动创建。Windows 同时只支持一个活动子会话。已有外部连接时，仅在确认专用于测试且不会转发鼠标移动后，在两个命令上都指定 `-SessionId`。只有普通单次运行或探测且唯一候选已确认专供测试时才用 `-ExistingOnly`。它不能和 `-Mode interactive` 或 `-RequireAutoApproval` 组合。需要用户在场时只用 `-Mode interactive -SessionId $session`，未就绪时省略会话号。
 - 新登录前检查两类风险。检查器会比对工作会话的进程名与当前账号可见的、在 Microsoft 目录以外的交互式登录任务，也会检查当前用户的 `Run\WallpaperEngine` 与已运行的壁纸引擎。仅当任务策略是 `IgnoreNew`、状态为运行中且任务计划程序仍持有实例时，才跳过此任务的重名警告。只有同名进程不能证明该任务仍在运行。其余发现重名时，`logonConflicts` 给出程序名，`canCreate=false` 阻止新登录。该检查可能误报，无法覆盖脚本间接启动、服务、组任务或检查后发生的变更。不要为绕过检查而关闭用户程序或改启动配置。
 - 安装时使用 .NET Framework 的本地编译器生成 `RdpDesktop.exe`，仅在维持连接时运行。工具申请用最小启动程序代替常规桌面。用 `-Action desktop` 查看 `viewerPid` 和 `shell`。值为 `minimal` 表示已收到该程序的启动信号，`system` 表示未确认，Windows 仍可能启动资源管理器与登录项。两种情况下系统登录任务都可能运行，不承诺账号隔离。
 - `managed=true` 表示当前安装持有连接。任务运行时保持连接，任务结束后空闲约 60 秒自动注销。要提前释放，确认所有任务结束后执行 `& $entry -Action release`。只对工具本次创建且身份仍匹配的空闲连接有效。不要在自动桌面进行日常工作或保留未保存文件。
@@ -65,7 +66,7 @@ Set-Location (Join-Path $env:LOCALAPPDATA 'RdpTestRunner')
 
 ### 升级执行器
 
-等所有任务结束、自动桌面释放，备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，保留原安装目录、计划任务、项目和历史结果。更新 Skill 时也要更新执行器。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.4 升级。项目授权和 `refresh` 要求两者都升级到 v0.2.5。
+等所有任务结束、自动桌面释放，备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，保留原安装目录、计划任务、项目和历史结果。更新 Skill 时也要更新执行器。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.5 升级。队列要求两者都升级到 v0.2.6。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -74,6 +75,46 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 ~~~
 
 核对成功后，将旧 Skill 移至技能目录之外，再将新目录装入同一位置。自定义执行器路径要相应替换。不要重复注册任务。
+
+## 多项目排队
+
+同一台电脑、同一安装和同一提交账号共用一个先进先出队列。所有 AI 项目应使用同一个 `-InstallRoot`。不同账号和不同安装有独立的收件箱，仍由执行端互斥锁保护桌面，不保证跨收件箱的排队顺序。只有通过预检的任务才加入队列。授权失败和等待人工协作的记录不占位。
+
+~~~powershell
+& $entry -Action queue
+$key = [guid]::NewGuid().ToString('N')
+# Choose a new ID per test, and keep it if the client loses the reply.
+$job = & $entry -Action run -Project $project -Suite $suite -RequestId $key -RequireAutoApproval -WaitSeconds 0 | ConvertFrom-Json
+& $entry -Action status -JobId $key
+# Only on an explicit cancellation request
+# & $entry -Action cancel -JobId $key
+~~~
+
+先按[自动审批](#自动审批)核对授权和探测结果。这里演示已授权的运行。探测也会排队，使用另一个 ID。原生命令行支持 `queue` 和 `--request-id`。ID 为 32 位小写十六进制非零 GUID。重复同一提交只查询已有任务，参数、套件或快照改变时不要复用 ID。不指定 ID 时自动生成，每次提交都算新请求。
+
+- `queue` 返回 `count`、`items`。每项含任务 ID、项目、套件、顺序、位置及从入队起的秒数。位置 1 表示队首，可能仍在等待共享锁。计划任务已提交时为 `dispatched`，执行器报告启动后为 `running`。用 `status` 查询单个独立执行器任务。
+- `-WaitSeconds` 限制调用方等待时间，返回 3 后仍可能自动运行。排队最长两小时，不占用套件的运行超时。提前取消会返回 125 且不启动测试。撤销、暂停、重新授权、快照变化或桌面所有权变化会阻止不匹配的任务运行。不要在排队期间替换测试文件。
+- 遇到竞争时按需启动一个隐藏的普通权限 PowerShell 调度进程，所有待提交的独立任务交接后退出。提交终端退出不代表取消。若调度进程异常退出，查询或下次提交会将未派发的任务标为 `coordinatorStopped`。不会自动重放。已派发的任务继续按原 ID 追踪。
+- `refresh` 和接入队列的旧调度器保持同步等待，调用方自行执行原有操作。它们不接受独立执行器的 `cancel`。同步提交者退出后，活动的旧计划任务仍占用位置。管理或升级前确认队列已空、任务已经停止并且受管桌面已释放。
+
+### 接入已有调度器
+
+仅指定 `-SharedLockFile` 会保留双方互斥，并让本工具在共享锁被占用时等待。要让旧入口也按顺序等待，在旧调度脚本中从可信安装目录加载 `Common.ps1`、`Session.ps1`、`AutoDesktop.ps1` 和 `Queue.ps1`，先验证原计划任务及其工作目录。使用本机普通权限提交令牌。以下代码只展示排队范围。
+
+~~~powershell
+$config = Get-RdpConfiguration
+$identity = Get-RdpExecutionIdentity
+$id = [guid]::NewGuid().ToString('N')
+$turn = Enter-RdpLocalTurn $config $identity $id 'legacy' $project $suite $existingTaskName
+try {
+    # Reselect and validate the dedicated desktop. Acquire the shared lock,
+    # run the existing validated task and check its own result while holding it.
+} finally {
+    Exit-RdpLocalTurn $turn
+}
+~~~
+
+先排队，再取得共享锁。不得持锁等队首。确认旧工作进程在提交者退出后仍有互斥保护。传入固定的本地任务名，仅用它查询运行状态。不要从排队文件读取命令或脚本来执行。旧入口仍负责其快照、权限、身份校验和结果。明确指定已有会话时必须核对用途。默认只允许工具维护的桌面。
 
 ## 自动审批
 
@@ -98,7 +139,8 @@ $reviewed = '<reviewed 64-character snapshot SHA-256>'
 每次重新运行 `inspect`，确认 `autoApproval.approved=true`，记录 `autoApproval.grantId`，再检查可用的受管桌面并探测。提交时保留审批检查。
 
 ~~~powershell
-& $entry -Action run -Project $project -Suite $suite -RequireAutoApproval -WaitSeconds 120
+$key = [guid]::NewGuid().ToString('N')
+& $entry -Action run -Project $project -Suite $suite -RequestId $key -RequireAutoApproval -WaitSeconds 120
 ~~~
 
 撤销时使用授予时的原始快照标识。即使内容相同，重新登记也会使快照授权失效。撤销会阻止后续启动，已在运行的进程需另行按任务 ID 取消。用户明确要求的单次普通运行保留原有入口，它不会创建或续期授权。
@@ -132,7 +174,8 @@ if ($LASTEXITCODE -ne 0 -or $report.project -cne $project -or $report.suite -cne
     $report.snapshot -cne $refresh.snapshot -or !$report.autoApproval.approved -or
     $report.autoApproval.scope -ne 'project' -or $report.autoApproval.grantId -cne $prior.grantId) { throw 'Review authorization.' }
 # After desktop checks and a successful probe
-& $entry -Action run -Manifest $manifest -Suite $suite -RequireAutoApproval -WaitSeconds 120
+$key = [guid]::NewGuid().ToString('N')
+& $entry -Action run -Manifest $manifest -Suite $suite -RequestId $key -RequireAutoApproval -WaitSeconds 120
 ~~~
 
 刷新只适用于单账号登记。候选快照通过检查后才更新项目登记。它影响共享程序的套件和旧快照授权，不为其他套件授予权限。相同构建返回 `refreshed=false`，不重复登记。旧快照保留，按需由部署者核对后清理。

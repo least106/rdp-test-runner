@@ -53,7 +53,7 @@ function New-RunnerDirectory([string]$Path, [string[]]$Writers, [string]$InboxOw
 
 New-RunnerDirectory $root @()
 New-RdpDesktopBinary (Join-Path $root 'RdpDesktop.exe')
-foreach ($file in 'Common.ps1','Session.ps1','AutoDesktop.ps1','DesktopHost.cs','HostMain.cs','Set-ConsoleStartup.ps1','Set-AutoApproval.ps1','Restore-ConsoleStartup.cmd','Worker.ps1','WorkerSupport.ps1','JobProcess.cs','rdp-test.ps1','Register-Project.ps1','Remove-RunnerTask.ps1') {
+foreach ($file in 'Common.ps1','Session.ps1','AutoDesktop.ps1','DesktopHost.cs','HostMain.cs','Set-ConsoleStartup.ps1','Set-AutoApproval.ps1','Restore-ConsoleStartup.cmd','Worker.ps1','WorkerSupport.ps1','JobProcess.cs','Queue.ps1','rdp-test.ps1','Register-Project.ps1','Remove-RunnerTask.ps1') {
     [IO.File]::Copy((Join-Path $PSScriptRoot $file), (Join-Path $root $file))
 }
 $probe = Join-Path $root 'probe'

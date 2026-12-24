@@ -44,18 +44,35 @@ function Initialize-RdpHost {
 }
 
 function Enter-RdpLifecycle([int]$Milliseconds = 50000) {
-    $mutex = [Threading.Mutex]::new($false,'Local\RdpTestRunner.Lifecycle')
+    # The viewer observes its own session mutex. Serialize inbox mutations
+    # from different sessions of this submitting account as well.
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $taken = @()
     try {
-        try { $taken = $mutex.WaitOne($Milliseconds) }
-        catch [Threading.AbandonedMutexException] { $taken = $true }
-        if ($taken) { return $mutex }
-    } catch { $mutex.Dispose(); throw }
-    $mutex.Dispose()
-    if ($Milliseconds) { throw 'Desktop lifecycle operation timed out.' }
+        foreach ($name in "Global\RdpTestRunner.Queue.$sid",'Local\RdpTestRunner.Lifecycle') {
+            $mutex = [Threading.Mutex]::new($false,$name)
+            try {
+                try { $ok = $mutex.WaitOne($Milliseconds) }
+                catch [Threading.AbandonedMutexException] { $ok = $true }
+                if (!$ok) {
+                    if ($Milliseconds) { throw 'Desktop lifecycle operation timed out.' }
+                    return
+                }
+                $taken += $mutex
+                $mutex = $null
+            } finally { if ($mutex) { $mutex.Dispose() } }
+        }
+        $gate = $taken
+        $taken = @()
+        return $gate
+    } finally { Exit-RdpLifecycle $taken }
 }
 
 function Exit-RdpLifecycle($Gate) {
-    if ($Gate) { $Gate.ReleaseMutex(); $Gate.Dispose() }
+    for ($i=$Gate.Count-1; $i -ge 0; $i--) {
+        $Gate[$i].ReleaseMutex()
+        $Gate[$i].Dispose()
+    }
 }
 
 function Get-RdpHostPath($Config, $Identity) {
@@ -226,7 +243,10 @@ function Stop-RdpManagedDesktop($Config,$Identity,$Task) {
         $live = Get-RdpLiveHost $path
         if (!$live) { return [pscustomobject]@{released=$false;reason='unmanaged'} }
         if (!(Get-RdpDesktopInfo $Config $Identity).managed) { throw 'Child ownership changed. Refusing release.' }
-        if (Test-RdpTaskBusy $Task) { throw 'Desktop is busy. No release requested.' }
+        $inbox=Join-Path $Config.stateRoot "inbox\$($Identity.UserSid)"
+        if ((Test-RdpTaskBusy $Task) -or ([IO.Directory]::Exists($inbox) -and @(Get-RdpTurns $Config $Identity $inbox).Count)) {
+            throw 'Desktop is busy. No release requested.'
+        }
         $stop = [Threading.EventWaitHandle]::OpenExisting("Local\RdpTestRunner.Stop.$($live.token)")
         try { $null = $stop.Set() } finally { $stop.Dispose() }
     } finally { Exit-RdpLifecycle $gate }
