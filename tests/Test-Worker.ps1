@@ -168,6 +168,45 @@ exit 0
         Require ($script:warmup -eq 1 -and $null -eq $r.processExitCode) 'Ignored cancellation.'
         $script:warmup = 0
     }
+    Check 'Default is insufficient while this review helper still waits for consent' {
+        $script:helperReads=0
+        $script:helperDisposed=$false
+        function Invoke-RdpExitConfirmation($Context) {
+            $helper=[pscustomobject]@{}
+            $helper | Add-Member ScriptProperty HasExited { $script:helperReads++; $script:helperReads -ge 3 }
+            $helper | Add-Member ScriptMethod Dispose { $script:helperDisposed=$true }
+            $Context.ReviewHelper=$helper
+            return [ordered]@{state='expired';image='Owned.exe'}
+        }
+        $interactiveFixture=$true
+        $reg=[guid]::NewGuid().ToString('N')
+        $companionFixture=@{image='Owned.exe';registration=$reg}
+        New-Submission @{managed=$false;interactive=$true;confirmCleanup=@{image='Owned.exe';registration=$reg;description='Visible consent'}}
+        $first=Run-Submitted 'passed'
+        Require ($first.exitReview.handoff -eq 'ready' -and $first.exitReview.state -eq 'expired' -and
+            $script:helperReads -eq 3 -and $script:helperDisposed) 'Handed off before the original helper returned.'
+        New-Submission @{managed=$false;interactive=$true}
+        $next=Run-Submitted 'passed'
+        Require (!$next.exitReview -and $script:helperReads -eq 3) 'Helper reference crossed jobs.'
+    }
+    Check 'late consent cannot displace the next queued interactive test' {
+        $script:warmup=0
+        function Invoke-RdpExitConfirmation($Context) {
+            # Windows is still on its secure desktop when the handoff starts.
+            # The next two desktop reads simulate Winlogon and ERROR_ACCESS_DENIED.
+            $script:warmup=2
+            return [ordered]@{state='expired';image='Owned.exe'}
+        }
+        $interactiveFixture=$true
+        $reg=[guid]::NewGuid().ToString('N')
+        $companionFixture=@{image='Owned.exe';registration=$reg}
+        New-Submission @{managed=$false;interactive=$true;confirmCleanup=@{image='Owned.exe';registration=$reg;description='Queue handoff check'}}
+        $first=Run-Submitted 'passed'
+        Require ($first.exitReview.state -eq 'expired') 'Missing expiry record.'
+        New-Submission @{managed=$false;interactive=$true}
+        $next=Run-Submitted 'passed'
+        Require ($script:warmup -eq 0 -and $next.processExitCode -eq 0 -and !$next.exitReview) 'Secure desktop reached next task.'
+    }
     Check 'missing viewer and stale or cross-session ownership cannot launch a suite' {
         $token = [guid]::NewGuid().ToString('N')
         $other = [Threading.EventWaitHandle]::new($true,'ManualReset',"Global\RdpTestRunner.Managed.$otherSession.$token")

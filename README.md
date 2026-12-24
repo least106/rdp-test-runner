@@ -8,7 +8,7 @@
 
 ## 使用前
 
-- **v0.2.10 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
+- **v0.2.11 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
 - 每台电脑只需配置一次最低权限的按需计划任务。无需常驻服务。使用外部 RDP 时需指定专用测试连接。系统无法自动登录时，可选择[一次性本地配置或手动连接](skills/rdp-test-runner/references/setup.md#windows-要求额外登录时)。
 - 只登记可信的静音测试程序。桌面分离不会隔离同一账号的文件权限或音频设备。不同信任级别的项目应使用独立账号和安装目录。
 
@@ -36,7 +36,7 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 
 ## 2. 每台电脑配置一次执行器
 
-下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。从 v0.2.9 等旧版升级时，请同时更新 Skill 并按说明[升级执行器](skills/rdp-test-runner/references/setup.md#升级执行器)，保留已有的计划任务与项目。
+下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。从 v0.2.10 等旧版升级时，先将 ZIP 解压到新目录，按说明[升级执行器](skills/rdp-test-runner/references/setup.md#升级执行器)，再替换 Skill。核对 `RdpDesktop.exe` 和 `RdpCleanup.exe` 的版本均为 `0.2.11.0`。无需重复注册计划任务。
 
 ~~~powershell
 $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
@@ -122,6 +122,8 @@ if ($job.state -in 'queued','running') {
 
 v0.2.7 起，Skill 可以在后台等待任务。支持后台通知的 Codex 环境会把结果交回当前仍在执行的调用，期间可以继续做其他工作。结束本轮后不会自动重启对话。没有通知接口时，PowerShell 的等待命令直接返回 JSON 和退出码。详见[接收通知](skills/rdp-test-runner/references/setup.md#把结果送回当前对话)。
 
+v0.2.11 的一次确认任务可以先用 `& $entry -Action wait -JobId $id -Until review`。收到 `reviewPending=true` 时，Codex 可在提问中说明测试会话、程序用途和未保存内容风险，随后按原 ID 继续 `wait`。聊天回复不会授权退出。提前收到终态时无需再提醒。
+
 - `-Action wait -JobId $id` 等待最终结果或人工处理请求。已完成的任务立即返回。中断后用原 ID 继续等。
 - 需要确认启动时加 `-Until started`。收到 `running` 后再等终态。快速结束的任务可能直接返回终态。
 - 等待命令只监听本次任务的文件变化，没有事件时每 15 秒复核状态。未能确认结果时保留原 ID，不重新提交。
@@ -204,13 +206,13 @@ Skill 提交默认立即返回任务 ID。保存这个 ID，在同一提交账�
 
 ### 手动启动的程序和退出授权
 
-可选的[一次确认](skills/rdp-test-runner/references/setup.md#一次确认)适用于单独登记、仅用于测试的管理员窗口程序。AI 说明程序用途，执行器在同账号可见 RDP 内复核项目、套件、路径、哈希、进程创建时间与会话。用例通过后先显示 8 秒说明，再请求 Windows UAC。确认后只结束本次核验的实例，不需要打开授权列表。未保存的修改会丢失。拒绝或超时不重试。应用启动时需要的 UAC 仍由本人确认。
+可选的[一次确认](skills/rdp-test-runner/references/setup.md#一次确认)适用于单独登记、仅用于测试的管理员窗口程序。AI 说明程序用途，执行器在同账号可见 RDP 内复核项目、套件、路径、哈希、进程创建时间与会话。用例通过后，说明最多显示 20 秒。无人操作会自动拒绝退出并保留程序，队列继续执行，回执包含 `exitReview.state=expired`、`autoDeclined=true`、`uacRequested=false`。只有点「打开 UAC」才会请求 Windows 确认。接受 `RdpCleanup.exe` 的 UAC 会强制结束目标，未保存的数据可能丢失。已经出现的 Windows 弹窗需本人处理，授权从说明开始最多有效 60 秒，过期不重试。应用启动所需的 UAC 仍由本人确认。
 
 登记时给 `Register-Project.ps1` 添加 `-CleanupSuite observe -CleanupApp TestWindow.exe`。提交交互任务时带 `-ConfirmCleanup TestWindow.exe -CleanupDescription '本次验证设置窗口的专用样例'`。程序须位于原清单所在目录。不要登记日常使用的程序。调用方需检查 `exitReview.state` 和残留记录。身份不明或存在冲突时保留手动勾选流程。
 
 `activity.json` 保存主进程身份、起止时间、退出码和执行器发出的终止请求。控制退出码不能确定是谁关了窗口。对专用可见 RDP 里的 `interactive` 用例，执行器还会记录用例启动后新出现的外部窗口进程。时间关联不能证明归属，已有进程、短暂窗口和无窗口程序可能不在记录内。
 
-用例结束后，队列继续交接。用 `-Action status -JobId $id` 查看 `cleanup.apps`、剩余数量和未知状态。`result.json` 保留原用例结论。后续退出在查询时另行记录。
+普通残留不会阻塞队列。若已发起 UAC，拒绝或过期后会等本次退出助手退出且桌面可用，最多额外 90 秒。请对仍显示的过期 UAC 点「否」。交接情况见 `exitReview.handoff` 和 `handoffWaitMs`。用 `-Action status -JobId $id` 查看 `cleanup.apps`、剩余数量和未知状态。`result.json` 保留原用例结论。后续退出在查询时另行记录。
 
 **仅在同账号的可见测试 RDP 中**，确认本机安装目录和程序可信后，双击 `RdpCleanup.exe`。检测到候选程序时由本人确认 UAC。授权窗口按本次登录自动列出「运行中」和「历史残留」的程序，无需粘贴任务 ID。任务交接后可点「刷新」。请核对项目、用例、PID 和完整路径，再逐项勾选并授权。默认全不选。强制结束可能丢失未保存的数据。
 

@@ -19,7 +19,7 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: AssemblyVersion("0.2.10.0")]
+[assembly: AssemblyVersion("0.2.11.0")]
 namespace RdpTest {
     [DataContract]
     sealed class Seen {
@@ -367,11 +367,32 @@ namespace RdpTest {
         }
     }
 
+    // Never open Windows consent on a timer. Check both clocks on a click
+    // as well, since a queued click may be delivered before the timer tick.
+    sealed class ExitPreview {
+        public enum Choice { Waiting, Keep, OpenUac, Expired }
+        public const int NoResponse = 1460; // ERROR_TIMEOUT, before ShellExecute
+        const int Seconds = 20;
+        readonly DateTime issued;
+        public Choice Result { get; private set; }
+        public ExitPreview(DateTime issued) { this.issued=issued; }
+        public int Remaining(DateTime now,TimeSpan elapsed) {
+            if (now<issued || elapsed<TimeSpan.Zero) return 0;
+            double age=Math.Max((now-issued).TotalSeconds,elapsed.TotalSeconds);
+            return age>=Seconds ? 0 : Seconds-(int)age;
+        }
+        public void Update(Choice action,DateTime now,TimeSpan elapsed) {
+            if (Result!=Choice.Waiting) return;
+            Result=Remaining(now,elapsed)==0 ? Choice.Expired : action;
+        }
+    }
+
     // The description is a label, never authority. For the one-confirmation
     // path, derive the target from the deployment record and original live job.
     sealed class ExitConfirmation {
         public Candidate Item;
         public string Purpose, Image, Digest;
+        public DateTime Issued;
         static readonly StringComparison IgnoreCase=StringComparison.OrdinalIgnoreCase;
         static string Hash(Stream stream) {
             using (var sha=SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","");
@@ -431,7 +452,7 @@ namespace RdpTest {
                 start.started,start.snapshot,job.rootStartedAt,job.rootPid.ToString(),job.workerPid.ToString(),
                 request.registration,request.description,target.sha256,issued.Ticks.ToString(),logon.ToString()}));
             using(var data=new MemoryStream(bytes))
-                return new ExitConfirmation {Item=item,Purpose=request.description,Image=image,Digest=Hash(data)};
+                return new ExitConfirmation {Item=item,Purpose=request.description,Image=image,Digest=Hash(data),Issued=issued};
         }
         static ExitConfirmation Current(string id) {
             var catalog=ReviewSession.Discover();
@@ -446,12 +467,16 @@ namespace RdpTest {
         }
         public static int Offer(string id) {
             try {
+                var clock=Stopwatch.StartNew();
                 var before=Current(id);
-                using (var notice=new Notice(before)) {
+                var preview=new ExitPreview(before.Issued);
+                using (var notice=new Notice(before,preview,clock)) {
                     Application.Run(notice);
-                    if (!notice.Proceed) return 1223;
                 }
+                if (preview.Result==ExitPreview.Choice.Expired) return ExitPreview.NoResponse;
+                if (preview.Result!=ExitPreview.Choice.OpenUac) return 1223;
                 if (Current(id).Digest!=before.Digest) return 5;
+                if (preview.Remaining(DateTime.UtcNow,clock.Elapsed)==0) return ExitPreview.NoResponse;
                 var start=new ProcessStartInfo {
                     FileName=Assembly.GetExecutingAssembly().Location,WorkingDirectory=ReviewSession.Root,
                     UseShellExecute=true,Verb="runas",Arguments="--confirm "+id+" "+before.Digest
@@ -481,7 +506,6 @@ namespace RdpTest {
     // An opt-in notice is limited to a visible, interactive test. Merely showing
     // or ignoring it cannot bring up a UAC prompt or authorize a process.
     sealed class Notice : Form {
-        public bool Proceed {get; private set;}
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval=1000 };
         readonly Stopwatch age = Stopwatch.StartNew();
         protected override bool ShowWithoutActivation { get { return true; } }
@@ -492,7 +516,7 @@ namespace RdpTest {
                 return p;
             }
         }
-        public Notice(ExitConfirmation plan) {
+        public Notice(ExitConfirmation plan,ExitPreview preview,Stopwatch clock) {
             Text="RDP 测试 · 本次退出确认";
             FormBorderStyle=FormBorderStyle.FixedToolWindow;
             ShowInTaskbar=false;
@@ -504,20 +528,30 @@ namespace RdpTest {
             var warning=new Label {Left=14,Top=123,Width=510,Height=53,
                 Text="确认 RdpCleanup.exe 的 UAC 将强制结束以上实例一次。"+
                      "\r\n未保存内容可能丢失。拒绝可保留程序。"};
-            var countdown=new Label {Left=14,Top=187,Width=360,Height=26,Text="即将请求 Windows 确认…"};
-            var cancel=new Button {Text="保留程序",Left=398,Top=179,Width=125,Height=34};
-            Controls.AddRange(new Control[] {text,warning,countdown,cancel});
+            var countdown=new Label {Left=14,Top=187,Width=267,Height=26};
+            var cancel=new Button {Text="保留程序",Left=286,Top=179,Width=110,Height=34};
+            var open=new Button {Text="打开 UAC",Left=404,Top=179,Width=119,Height=34};
+            Controls.AddRange(new Control[] {text,warning,countdown,cancel,open});
             var area=Screen.PrimaryScreen.WorkingArea;
             Location=new System.Drawing.Point(area.Right-Width-12,area.Bottom-Height-12);
             TopMost=true;
-            cancel.Click+=delegate {Close();};
-            timer.Tick+=delegate {
-                if (!ReviewSession.Active() || !Catalog.StillRunning(ReviewSession.Root,plan.Item.Job.id)) { Close(); return; }
-                int left=8-(int)age.Elapsed.TotalSeconds;
-                if (left<=0) { Proceed=true; Close(); return; }
-                countdown.Text=left+" 秒后请求 Windows 确认";
+            CancelButton=cancel;
+            Action<ExitPreview.Choice> update=delegate(ExitPreview.Choice action) {
+                try {
+                    if (!ReviewSession.Active() || !Catalog.StillRunning(ReviewSession.Root,plan.Item.Job.id))
+                        action=ExitPreview.Choice.Keep;
+                } catch { action=ExitPreview.Choice.Keep; }
+                DateTime now=DateTime.UtcNow;
+                TimeSpan elapsed=clock.Elapsed;
+                preview.Update(action,now,elapsed);
+                if (preview.Result!=ExitPreview.Choice.Waiting) { timer.Stop(); Close(); return; }
+                countdown.Text=preview.Remaining(now,elapsed)+" 秒后自动拒绝，保留程序";
             };
-            Shown+=delegate {timer.Start();};
+            cancel.Click+=delegate {update(ExitPreview.Choice.Keep);};
+            open.Click+=delegate {update(ExitPreview.Choice.OpenUac);};
+            timer.Interval=250;
+            timer.Tick+=delegate {update(ExitPreview.Choice.Waiting);};
+            Shown+=delegate {timer.Start(); update(ExitPreview.Choice.Waiting);};
             FormClosed+=delegate {timer.Dispose();};
         }
         public Notice(string job) {

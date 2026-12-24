@@ -66,11 +66,18 @@ Set-Location (Join-Path $env:LOCALAPPDATA 'RdpTestRunner')
 
 ### 升级执行器
 
-等所有任务结束、自动桌面释放，关闭退出授权窗口并备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，默认保留原计划任务、项目和历史结果。一次确认和退出授权提示需要同时更新 Skill 和本机执行器。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.9 升级。
+等所有任务结束、自动桌面释放，关闭退出授权窗口并备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，默认保留原计划任务、项目和历史结果。一次确认和退出授权提示需要同时更新 Skill 和本机执行器。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.10 升级。
+
+**v0.2.11 升级要点**　旧版退出助手会在倒计时结束时自动打开 UAC。请先用新安装包升级执行器，再替换 Skill。新版 Skill 会拒绝向旧助手提交 `-ConfirmCleanup`。仅安装 Skill 无法改变旧助手的行为。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 & .\scripts\runner\Update-Runner.ps1 -InstallRoot $runner
+if (!$?) { throw 'Runner upgrade failed' }
+foreach ($name in 'RdpDesktop.exe','RdpCleanup.exe') {
+    $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
+    if ($version -ne [version]'0.2.11.0') { throw "Unexpected version of $name" }
+}
 & .\scripts\Invoke-RdpTest.ps1 -Action desktop -InstallRoot $runner
 ~~~
 
@@ -90,7 +97,13 @@ $info = & $entry -Action inspect -Manifest $manifest -Suite observe | ConvertFro
 
 `$sid` 是当前同账号的 SID，`$session` 是已探测且由本人指定的可见测试 RDP。`observe` 需要 `requiresInteraction=true`，测试入口本身仍须以普通权限运行。登记时固定原路径和文件哈希，清单不能自行声明此能力。重新登记需再次指定，自动刷新不会继承。调用方可在 `resume` 时传同样的参数。原生命令用 `--cleanup confirm --cleanup-app TestWindow.exe --cleanup-description "Test settings window"`。说明为 4 至 80 个字符的单行文字，只用于展示。不要包含敏感信息、命令或换行。
 
-用户在套件运行期间从登记的原目录手动打开专用程序，自行确认启动所需的 UAC。此功能不会启动管理员程序。测试成功后，执行器只对本次新观测到、仍可见且唯一匹配的实例显示说明，约 8 秒内可点「保留程序」。确认 Windows 对 `RdpCleanup.exe` 的提升请求后，它再次核验原任务的有效期、会话、账号、注册记录、路径、哈希、进程创建时间与保护状态，强制结束该管理员实例，随后退出。清理确认最多有效 60 秒。超时无法替用户关闭 Windows 安全桌面上的弹窗，迟到的确认不会执行清理。
+用户在套件运行期间手动启动登记目录中的专用程序，自行确认应用启动所需的 UAC。测试通过后，执行器只为本次新观察到且仍可见的唯一匹配实例显示说明。自 v0.2.11 起，提示最多显示 20 秒，按下列方式处理。
+
+- 不操作时自动拒绝退出，说明自行关闭，保留原程序并交接队列。回执含 `exitReview.state=expired`、`autoDeclined=true` 和 `uacRequested=false`。这条路径不会弹出退出 UAC。点「保留程序」或关闭说明可提前跳过，记录为 `declined`。
+- 确实需要结束时，在测试桌面点「打开 UAC」，确认 Windows 显示的是 `RdpCleanup.exe`。本人同意后，助手再次核验原任务、会话、账号、注册、路径、文件哈希、进程创建时间和保护状态，再强制结束目标。未保存的内容可能丢失。本人拒绝则保留程序。
+- 本次授权从退出流程开始最多有效 60 秒，包含预览时间。已打开的 Windows UAC 由系统控制。助手不会代点「否」或关闭系统进程。授权过期后无法再结束程序。
+
+退出助手仍在等待 Windows 时，即使输入桌面名已是 `Default`，下一项 GUI 测试也可能被挡住。执行器先关闭本次授权，再用本次助手的进程句柄和原会话的桌面状态核对交接条件，最多额外等 90 秒。该等待不会延长授权。若超时后仍看到 `RdpCleanup.exe` 的 UAC，请本人点「否」收起。`exitReview.handoff` 记录 `ready`、`sessionUnavailable` 或 `desktopUnavailable`，`handoffWaitMs` 记录等待耗时。会话丢失或等待用尽时，后续任务仍要独立通过会话和桌面预检。
 
 AI 说明不构成授权依据。常驻程序、隐藏窗口、同名多实例、异常记录或文件变化均不能依靠名称猜测。程序用途无法确认时不要使用此模式。`manualReview` 时可在测试 RDP 手动打开 `RdpCleanup.exe`。`nothingToClose` 表示没有待处理的观测对象。测试未通过时跳过一次确认。拒绝后不重试。结果保存在 `exitReview`，和测试结论分开判断。测试已通过时也要检查退出状态和残留。
 
@@ -152,6 +165,7 @@ if ($job.state -in 'queued','running') {
 执行器运行期间会独占任务文件。校验任务绑定后，观察者可用占用状态确认任务仍待完成，只有已验证的启动记录能证明测试已启动。文件锁无法证明成功。缺少结果且文件锁已释放时，恢复逻辑仍会核对计划任务实例。当前环境无法核对时，保留 ID，从有权查询的普通权限环境重新等待。不要重提测试。
 
 - 默认等到终态或需要人工处理，返回一次 JSON 和相应退出码。需要单独确认启动时加 `-Until started`，以执行器的 `running` 回执为准。若先收到终态，直接处理该结果。只有 `running` 时才继续等待完成。
+- 一次确认任务可在提交后用 `& $entry -Action wait -JobId $key -Until review`。若回执含 `state=running` 和 `reviewPending=true`，表示普通权限的退出助手已启动，且仍在本次 20 秒提示期限内。由当前对话提醒一次，告知忽略提示会自动拒绝，在测试 RDP 核对实测程序、用途、未保存内容风险及 `RdpCleanup.exe`。这条通知既不能证明 Windows 已显示 UAC，也不授予退出权限。收到通知后立即按原 ID 用默认 `wait` 收终态。同一个 ID 重复查询可能再次读到有效状态，不要重复提醒或提交。先收到终态则直接处理结果。
 - `wait` 默认最多等 86400 秒，`-WaitSeconds 0` 只查一次。等候到期返回 3 和 `waitExpired=true`，原任务继续。用原 ID 重新等待。测试本身也可能返回 3，要核对回执。人工待办立即返回 4，先处理人工步骤。
 - 在有 `functions.exec`、`notify` 和后台命令会话的 Codex 环境里，替换下面的 ID，在一个后台调用内运行。示例使用 Windows PowerShell 和默认 Skill 路径。自定义目录时沿用原入口与 `-InstallRoot`。只把任务 ID 带入命令，不拼接测试输出。 外层 PowerShell 用 `exit $LASTEXITCODE` 保留具体退出码。
 

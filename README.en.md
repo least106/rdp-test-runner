@@ -8,7 +8,7 @@ Run Windows GUI tests in another active RDP session **on the same machine**. Kee
 
 ## Requirements
 
-**v0.2.10** can create an isolated desktop on demand from the local console. Use Windows PowerShell 5.1, the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
+**v0.2.11** can create an isolated desktop on demand from the local console. Use Windows PowerShell 5.1, the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
 
 Only register trusted test programs. Sessions separate desktop input. Accounts can still share files and audio hardware, so configure silent playback in the suite and use different accounts for different trust levels.
 
@@ -57,7 +57,7 @@ Expect `passed` and exit code 0 for the probe. A new project list is empty. If s
 - Installation builds a small local .NET Framework viewer on a non-input Win32 desktop. `desktop` reports its `viewerPid` and `shell`. Windows may ignore the per-connection start program. With `system`, Explorer and its startup apps may still run. Even with `minimal`, scheduled logon tasks can fire. Test programs run in a separate RDP session.
 - After the last job, a managed child logs off after about 60 seconds of inactivity. Use `-Action release` for early cleanup. Keep unsaved work out of that desktop. Existing external sessions are left connected. Their clients control pointer synchronization.
 - If single sign-on fails with error 2055 or login times out, check the local policy. If permitted, use **Control Panel → Credential Manager → Windows Credentials → Add a generic credential**. Enter `rdp-test-runner/localhost` as the address, the exact output of `whoami` as the username, and the Windows account password in that local dialog. A PIN will not work. The local child viewer uses this optional entry only for the current account. Other software running as the same user may read a generic credential. Delete the entry in Credential Manager to revoke it. Never put secrets into chats, command lines, manifests or logs.
-- To upgrade from a stock v0.1.0 or v0.2.0–v0.2.9 installation, wait for jobs and the managed desktop to finish, extract the ZIP into a fresh directory and run `& "$kit\scripts\runner\Update-Runner.ps1" -InstallRoot $runner` from the new kit. Update both the Skill and the worker. By default the upgrade keeps your existing scheduled action, configuration and snapshots. Move the old Skill outside the skills directory before installing the new one.
+- To upgrade from a stock v0.1.0 or v0.2.0–v0.2.10 installation, wait for jobs and the managed desktop to finish, extract the ZIP into a fresh directory and run `& "$kit\scripts\runner\Update-Runner.ps1" -InstallRoot $runner` from the new kit. Check that the assembly version of both `RdpDesktop.exe` and `RdpCleanup.exe` is `0.2.11.0`. The new Skill refuses `-ConfirmCleanup` with an older helper. By default the upgrade keeps your existing scheduled action, configuration and snapshots. Move the old Skill outside the skills directory before installing the new one.
 
 Each worker serializes access to the test desktop across installations. To coordinate with another tool using exclusive file locking, pass its existing local `.lock` file to `-SharedLockFile` during installation. The worker opens it read-only and exclusively for the job. A missing or inaccessible file blocks execution.
 
@@ -152,13 +152,15 @@ An operator can add `-CleanupSuite observe -CleanupApp TestWindow.exe` to `Regis
 
 Check `cleanupTarget` with `inspect`. Add `-ConfirmCleanup TestWindow.exe -CleanupDescription 'Settings dialog test window'` to an interactive run or resume with an explicit session ID. The agent explains what the app does, why it needs to exit and the risk of losing unsaved changes. The description is a short plain-text label. Only the registered target is eligible.
 
-After a passing test, the dedicated RDP shows an eight-second preview. Approving the Windows UAC prompt for `RdpCleanup.exe` allows one forced exit. The helper rechecks the job, account, session, path, file hashes and process instance. No background service or standing grant is created. Requests expire in 60 seconds. UAC for launching the test app remains separate. Check `exitReview.state` and `cleanup.apps` independently of the test outcome. Never retry a declined prompt. Use manual review for ambiguous or unregistered apps.
+After a passing test, the dedicated RDP shows the purpose, image and PID for up to 20 seconds. Ignoring this notice automatically declines cleanup, keeps the app open and lets the queue advance without a UAC prompt. Check `exitReview.state=expired`, `autoDeclined=true` and `uacRequested=false`. Choose **保留程序** (Keep) to decline immediately.
+
+Choose **打开 UAC** (Open UAC) to request Windows consent. Approving `RdpCleanup.exe` allows a single forced exit after rechecking the job, account, session, path, file hashes and process instance. Unsaved work can be lost. The 60-second limit includes the preview. Windows controls an already open prompt. Choose **No** if it remains visible after expiry. No approval is retried. UAC for launching the app remains separate. Use manual review for ambiguous or unregistered apps.
 
 ### Manual review
 
 The worker records root process identity, start and exit times, exit codes and termination requests in `activity.json`. A control exit code alone cannot identify who closed a window. For an `interactive` test running in a dedicated external RDP, the worker also samples newly visible processes outside its job. Short-lived, pre-existing or headless apps may be absent. An observation alone does not establish ownership.
 
-The next queued job can start when the test finishes. Look up the original ID with `-Action status -JobId $id` to check `cleanup.apps`. Later observations preserve the original result. The first observed disappearance can be later than the actual exit.
+An external app alone doesn't hold the queue. After an expired or declined request the runner waits up to 90 additional seconds for its own helper to exit and the same desktop to recover. Check `exitReview.handoff` and `handoffWaitMs`. Look up the original ID with `-Action status -JobId $id` to check `cleanup.apps`. Later observations preserve the original result. The first observed disappearance can be later than the actual exit.
 
 For an optional reminder, add `-PromptForCleanup` to `-Action run -Mode interactive -SessionId $session` or `-Action resume -SessionId $session`. The native CLI uses `--cleanup prompt`. The first external app triggers a brief notice on the visible test desktop. Only clicking the review button requests UAC. Ignoring it leaves the queue running. Managed desktops never show this notice.
 
@@ -179,6 +181,8 @@ Only contention starts a temporary hidden PowerShell coordinator. It exits after
 ## Retrieve results
 
 Since v0.2.7 the Skill can wait for a job while Codex continues other work. Hosts with background notifications can deliver the result to the active turn. A finished turn stays closed. With PowerShell, the command returns the receipt directly.
+
+For one-time exit review, wait with `& $entry -Action wait -JobId $id -Until review`. If the result is `running` with `reviewPending=true`, Codex can remind the operator once with the session, purpose and risk. Continue waiting with `& $entry -Action wait -JobId $id`. A chat response cannot grant Windows consent. A terminal result needs no reminder.
 
 ~~~powershell
 & $entry -Action wait -JobId $job.id

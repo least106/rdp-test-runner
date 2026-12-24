@@ -430,6 +430,10 @@ function Invoke-RdpExitConfirmation($Context) {
     $null=Assert-RdpLiveDesktop $Context.Request $Context.JobId $Context.Identity $Context.SubmitterSid
     $start=[Diagnostics.ProcessStartInfo]::new()
     $start.FileName=Join-Path $PSScriptRoot 'RdpCleanup.exe'
+    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.11.0') {
+        $review.reason='cleanupUpgradeRequired'
+        return $review
+    }
     $start.WorkingDirectory=$PSScriptRoot
     $start.Arguments='--finish'
     $start.EnvironmentVariables['RDP_TEST_FINISH_JOB']=$Context.JobId
@@ -440,27 +444,65 @@ function Invoke-RdpExitConfirmation($Context) {
     try {
         $review.requestedAt=[DateTime]::UtcNow.ToString('o')
         $child=[Diagnostics.Process]::Start($start)
-        try {
-            $timer=[Diagnostics.Stopwatch]::StartNew()
-            while (!$child.WaitForExit(250)) {
-                if ([IO.File]::Exists($Context.Cancel)) { $review.state='cancelled';return $review }
-                if ($timer.Elapsed.TotalSeconds -ge 65) { $review.state='expired';return $review }
-            }
+        $Context.ReviewHelper=$child
+        # This is a wake-up hint only. The helper independently checks the
+        # registration and live instance before showing a Windows prompt.
+        $a.reviewRequestedAt=$review.requestedAt
+        Write-RdpJson $Context.ActivityPath $a -Replace
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        while (!$child.WaitForExit(250)) {
+            if ([IO.File]::Exists($Context.Cancel)) { $review.state='cancelled';break }
+            if ($timer.Elapsed.TotalSeconds -ge 65) { $review.state='expired';break }
+        }
+        if ($review.state -notin 'expired','cancelled') {
             $review.state=switch ($child.ExitCode) {
                 0 {'exited'}
                 1223 {'declined'}
+                1460 {
+                    # No click during the initial notice. Windows consent was never requested.
+                    $review.autoDeclined=$true
+                    $review.uacRequested=$false
+                    'expired'
+                }
                 3 {'expired'}
                 4 {'unconfirmed'}
                 5 {'manualReview'}
                 default {'unavailable'}
             }
-            if ($review.state -eq 'exited' -and (Get-RdpAppState $live[0] $a.session) -notin 'exited','replaced') {
-                $review.state='unconfirmed'
-            }
-        } finally { $child.Dispose() }
+        }
+        if ($review.state -eq 'exited' -and (Get-RdpAppState $live[0] $a.session) -notin 'exited','replaced') {
+            $review.state='unconfirmed'
+        }
     } finally { $lease.Dispose() }
     $review.finished=[DateTime]::UtcNow.ToString('o')
     return $review
+}
+
+function Wait-RdpReviewDesktop($Context) {
+    # The lease is closed. UAC can still be visible even when the input
+    # desktop is Default. Wait only on this job's original helper handle.
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $review=$Context.Result.exitReview
+    do {
+        try {
+            $null=Assert-RdpLiveDesktop $Context.Request $Context.JobId $Context.Identity $Context.SubmitterSid
+            if (!$Context.ReviewHelper -or $Context.ReviewHelper.HasExited) {
+                $review.handoff='ready'
+                break
+            }
+        } catch {
+            if ($_.Exception.Data['rdpReason'] -ne 'inputDesktopUnavailable') {
+                $review.handoff='sessionUnavailable'
+                break
+            }
+        }
+        if ($timer.Elapsed.TotalSeconds -ge 90) {
+            $review.handoff='desktopUnavailable'
+            break
+        }
+        Start-Sleep -Milliseconds 300
+    } while ($true)
+    $review.handoffWaitMs=$timer.ElapsedMilliseconds
 }
 
 function Invoke-RdpWorker {
@@ -546,7 +588,7 @@ function Invoke-RdpWorker {
         Set-RdpDesktopOccupant $desktopLock.Stream $JobId
         $context = [pscustomobject]@{Config=$Config; Bound=$null; Requirements=$null; Request=$request; JobId=$JobId; Identity=$identity; SubmitterSid=$submission.Sid
             Cancel=$submission.Cancel; Clock=[Diagnostics.Stopwatch]::StartNew(); Seconds=60; Result=$result
-            ActivityPath="$jobDirectory\activity.json"; Since=0L}
+            ActivityPath="$jobDirectory\activity.json"; Since=0L; ReviewHelper=$null}
         $result.stage = 'desktop'
         Wait-RdpInitialDesktop $context
         $live = Assert-RdpRunReady $context
@@ -615,8 +657,15 @@ function Invoke-RdpWorker {
             }
         }
         if ($result.confirmCleanup) {
-            try { $result.exitReview=Invoke-RdpExitConfirmation $context }
-            catch { $result.exitReview=@{state='unavailable';error=$_.Exception.GetBaseException().Message} }
+            try {
+                try { $result.exitReview=Invoke-RdpExitConfirmation $context }
+                catch { $result.exitReview=@{state='unavailable';error=$_.Exception.GetBaseException().Message} }
+                if ($result.exitReview.state -in 'expired','cancelled','declined','unavailable') {
+                    Wait-RdpReviewDesktop $context
+                }
+            } finally {
+                if ($context.ReviewHelper) { $context.ReviewHelper.Dispose() }
+            }
         }
         $result.finished = [DateTime]::UtcNow.ToString('o')
         Write-RdpJson -Path "$jobDirectory\result.json" -Value $result

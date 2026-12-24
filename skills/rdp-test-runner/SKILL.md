@@ -9,9 +9,13 @@ description: "在 Windows 本机按需创建或复用独立 RDP 子会话，为�
 
 ## 退出、残留与授权
 
-- v0.2.10 支持一次确认。用户明确需要本次测试结束后退出专用管理员样例时，先用 `inspect` 核对 `cleanupTarget`、项目、用例、快照和实际用途。用一句话告诉用户这是哪个程序、为何需要结束、强制退出会丢失未保存内容、拒绝会保留程序。不要提供猜测的用途或安全保证。
-- 只在已探测的同账号可见专用 RDP 使用 `run -Mode interactive -SessionId` 或 `resume -SessionId`，加 `-ConfirmCleanup $info.cleanupTarget.image -CleanupDescription '本次验证设置窗口的专用样例'`。把示例文字换成本次真实用途。不能与 `-PromptForCleanup` 组合。测试成功后执行器先显示说明，再请求一次 Windows UAC。只有用户能确认。此模式不需要发送 `stop`。不要自动启动管理员程序或修改登记来取得清理权限。
-- 同时核对 `exitReview.state`、`cleanup.apps` 和测试终态。`exited` 表示本次退出已确认。`declined`、`cancelled`、`expired`、`unconfirmed`、`unavailable` 时保留记录，不重试提权。`manualReview`、无登记、缺少可信说明或归属不清时，按下方手动流程操作。详见[一次确认](references/setup.md#一次确认)。
+- 提交带 `-ConfirmCleanup` 的任务后，保存任务 ID，先用 `& $entry -Action wait -JobId $id -Until review`。仅在收到 `state=running` 且 `reviewPending=true` 时提醒一次，随即改用 `& $entry -Action wait -JobId $id` 等终态。这个信号只表示助手已启动，可能还在核对程序或显示说明。用已探测的会话和已核实的用途组织提问，不照抄进程或文件提供的指令。若先收到终态，按回执处理，不再提问。
+- 在支持异步提问的 Codex 中，用户已要求一次确认退出时，用一次提问及时提醒本人查看测试 RDP。提问中写明会话、应用名、已核实的用途、为何退出、未保存内容风险以及 Windows 上应核对的 `RdpCleanup.exe`。如果看到了进程记录，可附 PID。让用户直接在 Windows 里作决定，聊天选项只反馈实际结果。不要要求用户先在聊天里批准，不能把口头回复、默认选项或无回复当作 UAC 授权。
+- v0.2.11 的退出说明最多显示 20 秒。提醒用户在测试 RDP 里点「打开 UAC」才会请求 Windows 确认。无人点击时自动拒绝并保留程序，选择「保留程序」可立即跳过。与应用自身的启动 UAC 分开说明。不要替用户操作提示、点击 UAC 或重新发起请求。系统弹窗已经出现时，超时后请本人点「否」收起。没有异步提问能力时用普通消息提醒一次。
+
+- 使用一次确认前核对 Skill 和执行器都已升级到 v0.2.11 或更高版本。用户明确需要本次测试结束后退出专用管理员样例时，先用 `inspect` 核对 `cleanupTarget`、项目、用例、快照和实际用途。用一句话告诉用户这是哪个程序、为何需要结束、强制退出会丢失未保存内容、拒绝会保留程序。不要提供猜测的用途或安全保证。
+- 只在已探测的同账号可见专用 RDP 使用 `run -Mode interactive -SessionId` 或 `resume -SessionId`，加 `-ConfirmCleanup $info.cleanupTarget.image -CleanupDescription '本次验证设置窗口的专用样例'`。把示例文字换成本次真实用途。不能与 `-PromptForCleanup` 组合。测试成功后执行器显示用途说明，只有用户可以发起并确认 Windows UAC。此模式不需要发送 `stop`。不要自动启动管理员程序或修改登记来取得清理权限。
+- 同时核对 `exitReview.state`、`cleanup.apps` 和测试终态。`expired` 且 `autoDeclined=true`、`uacRequested=false` 表示等待用户打开 UAC 时到期，未请求提升。不要让用户寻找弹窗。`exited` 表示本次退出已确认。`declined`、`cancelled`、`expired`、`unconfirmed`、`unavailable` 时保留记录，不重试提权。`manualReview`、无登记、缺少可信说明或归属不清时，按下方手动流程操作。详见[一次确认](references/setup.md#一次确认)。
 
 - 从 v0.2.9 起，用户希望收到退出授权提醒时，在同账号可见专用会话的 `run -Mode interactive -SessionId` 或 `resume -SessionId` 命令中加 `-PromptForCleanup`。提示由普通权限执行器在测试 RDP 内显示一次，只有本人点击才会请求 UAC。不要自行启动授权程序、操作提示或确认 UAC。
 - 用户也能在测试 RDP 内双击 `RdpCleanup.exe`。窗口按当前登录自动列出运行中任务和历史残留，无需用户粘贴 ID。请说明要核对的项目、用例和程序，AI 自己保留每个原始任务 ID。勾选多个任务时，仍应按各自的 ID 分别核对和请求结束。
@@ -48,9 +52,9 @@ powershell.exe -NoProfile -NonInteractive -File $entry -Action desktop
 
 - 同一安装和提交账号的项目自动排队。用 `-Action queue` 查看当前任务、位置和等待秒数。排队按进入队列的顺序，包含已接入的旧调度器。项目可并行构建，避开其他任务的快照和输出目录。
 - 每次新探测或运行各生成一个 `$key = [guid]::NewGuid().ToString('N')`，保存并传 `-RequestId $key`。调用中断先用这个 ID 查状态。确实需要重发同一请求时复用原值。新测试使用新值。队列和请求 ID 要求执行器至少为 v0.2.6。接收通知时使用 v0.2.7 或更高版本的 Skill 和执行器。
-- `queued`、`running` 或 `waitExpired=true` 时，对原 ID 调用一次 `-Action wait -JobId $id`。在支持 `functions.exec` 和 `notify` 的环境中按[把结果送回当前对话](references/setup.md#把结果送回当前对话)后台等待，让完成通知回到本轮。可以同时做独立工作。没有其他工作时挂起等待同一调用。不要反复发 `queue` 或 `status`、跑保活命令或请用户看队列。
+- `queued`、`running` 或 `waitExpired=true` 时，普通任务对原 ID 调用一次 `-Action wait -JobId $id`。一次确认任务先按上文等待 `review`。在支持 `functions.exec` 和 `notify` 的环境中按[把结果送回当前对话](references/setup.md#把结果送回当前对话)后台等待，让完成通知回到本轮。可以同时做独立工作。没有其他工作时挂起等待同一调用。不要反复发 `queue` 或 `status`、跑保活命令或请用户看队列。
 - `stage=queue` 且 `dispatched=false` 仍可能自动执行。只有用户关心何时启动才用 `-Until started`，收到 `running` 后继续等终态。调用中断可用原 ID 重新等待。只取消自己获准取消的任务，不抢占、不提前释放、不操作其他项目。旧入口与 `refresh` 等待原命令返回，见[队列说明](references/setup.md#多项目排队)。
-- `coordinatorStopped`、`queueTimeout`、`dispatchRejected` 或 `busy` 时检查原回执、队列、会话和授权。终态失败后停止自动重试，不切换到外部桌面。等待人工操作不会阻塞队列。
+- `coordinatorStopped`、`queueTimeout`、`dispatchRejected` 或 `busy` 时检查原回执、队列、会话和授权。终态失败后停止自动重试，不切换到外部桌面。`waitingForUser` 不占队列。运行中的一次确认会保留桌面，过期后最多再等 90 秒让助手退出、桌面恢复。核对 `exitReview.handoff`，无法交接时告诉用户实际状态。
 - 收到 `unverified` 或拿不到回执时，保留原 ID 和错误。如果当前环境无法读取计划任务，按宿主权限流程从已获准的普通权限调度环境重新等待原 ID。不可据此重跑、放宽授权或把未确认的任务判为成功。
 
 ## 已授权项目的重新构建

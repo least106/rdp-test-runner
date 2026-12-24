@@ -32,6 +32,36 @@ using System.Threading;
 namespace RdpTest {
     public static class GuardFixture {
         static void Check(bool value, string message) { if (!value) throw new Exception(message); }
+        public static void VerifyPreview() {
+            var start=DateTime.UtcNow;
+            var preview=new ExitPreview(start);
+            var almost=TimeSpan.FromMilliseconds(19999);
+            var limit=TimeSpan.FromSeconds(20);
+            Check(preview.Remaining(start,TimeSpan.Zero)==20 && preview.Remaining(start+almost,almost)==1,
+                "Incorrect preview countdown.");
+            preview.Update(ExitPreview.Choice.Waiting,start+almost,almost);
+            Check(preview.Result==ExitPreview.Choice.Waiting,"Timer requested consent.");
+            preview.Update(ExitPreview.Choice.Waiting,start+limit,limit);
+            preview.Update(ExitPreview.Choice.OpenUac,start+limit,limit);
+            Check(preview.Result==ExitPreview.Choice.Expired && ExitPreview.NoResponse==1460,
+                "Timeout did not keep the app or a late click re-opened consent.");
+            foreach (var elapsed in new [] {TimeSpan.Zero,limit}) {
+                preview=new ExitPreview(start);
+                preview.Update(ExitPreview.Choice.OpenUac,elapsed==limit ? start : start+limit,elapsed);
+                Check(preview.Result==ExitPreview.Choice.Expired,"Delayed timer or clock change admitted late click.");
+            }
+            preview=new ExitPreview(start);
+            preview.Update(ExitPreview.Choice.OpenUac,start.AddSeconds(-1),TimeSpan.Zero);
+            Check(preview.Result==ExitPreview.Choice.Expired,"Clock rollback admitted click.");
+            preview=new ExitPreview(start);
+            preview.Update(ExitPreview.Choice.Keep,start,TimeSpan.Zero);
+            preview.Update(ExitPreview.Choice.OpenUac,start,TimeSpan.Zero);
+            Check(preview.Result==ExitPreview.Choice.Keep,"Keep was not final.");
+            preview=new ExitPreview(start);
+            preview.Update(ExitPreview.Choice.OpenUac,start+almost,almost);
+            Check(preview.Result==ExitPreview.Choice.OpenUac && preview.Remaining(start+limit,limit)==0,
+                "Consent must require a timely click and second deadline check.");
+        }
         public static string Match(string root,int session,long logon,string key) {
             string sid=WindowsIdentity.GetCurrent().User.Value;
             var row=ExitConfirmation.Match(root,key,sid,session,logon,Catalog.Scan(root,sid,session,logon));
@@ -126,6 +156,8 @@ namespace RdpTest {
         [IO.File]::ReadAllText("$src\ExitReview.cs"),$fixture)
     $compiled=$provider.CompileAssemblyFromSource($options,$sources)
     if ($compiled.NativeCompilerReturnValue) { throw ($compiled.Output -join ' ') }
+    [RdpTest.GuardFixture]::VerifyPreview()
+    'PASS no consent on timeout, late clicks, keep or clock changes, with an explicit on-time request'
     [RdpTest.GuardFixture]::Verify($exe)
     'PASS critical, protected, unknown, system, shell, fan, runner and mismatched jobs refused; expiry checked'
     $session=$identity.Session
