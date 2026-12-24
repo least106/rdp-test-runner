@@ -13,8 +13,27 @@ $null = [IO.Directory]::CreateDirectory($temp)
 $file = Join-Path $temp 'RdpDesktop.exe'
 try {
     New-RdpDesktopBinary $file
+    $worker = Join-Path $temp 'Worker.ps1'
+    $nonce = [guid]::NewGuid().ToString('N')
+    [IO.File]::WriteAllText($worker,@'
+param([string]$JobId)
+$ErrorActionPreference='Stop'
+Add-Type -Name TestWindow -Namespace Fixture -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")]public static extern System.IntPtr GetConsoleWindow();'
+if ([Fixture.TestWindow]::GetConsoleWindow() -ne [IntPtr]::Zero) { exit 16 }
+if ($args.Count -or $JobId -cne 'JOB_NONCE') { exit 17 }
+exit 23
+'@.Replace('JOB_NONCE',$nonce))
+    foreach ($value in $nonce,('0'*32),"$nonce extra",'invalid') {
+        $test = Start-Process -FilePath $file -WindowStyle Hidden -Wait -PassThru -ArgumentList @('--worker',$value)
+        try {
+            $expected = if ($value -ceq $nonce) { 23 } else { 1 }
+            if ($test.ExitCode -ne $expected) { throw "Windowless host failed with exit $($test.ExitCode)." }
+        } finally { $test.Dispose() }
+    }
+    'PASS worker has no console, returns exact exit code and rejects extra arguments and invalid IDs'
     $result = Start-RdpPrivateViewer -Check -CheckRoot $temp
 } finally {
+    if ([IO.File]::Exists("$temp\Worker.ps1")) { [IO.File]::Delete("$temp\Worker.ps1") }
     if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }
     [IO.Directory]::Delete($temp)
 }

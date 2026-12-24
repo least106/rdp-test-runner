@@ -11,7 +11,7 @@ using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("0.2.7.0")]
+[assembly: AssemblyVersion("0.2.8.0")]
 
 namespace RdpTest {
     [DataContract]
@@ -229,12 +229,31 @@ namespace RdpTest {
                 return 1;
             }
         }
+        // Task Scheduler must start a GUI-subsystem image. Starting powershell.exe
+        // with -WindowStyle Hidden may already have created a Windows Terminal tab.
+        static int RunWorker(string id) {
+            string root = AppDomain.CurrentDomain.BaseDirectory;
+            string script = Path.Combine(root, "Worker.ps1");
+            var start = new ProcessStartInfo {
+                FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+                Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script + "\" -JobId " + id,
+                WorkingDirectory = root,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using (var child = Process.Start(start)) {
+                child.WaitForExit();
+                return child.ExitCode;
+            }
+        }
         [STAThread]
         static int Main(string[] args) {
             try {
                 Guid nonce;
                 if (args.Length < 2 || !Guid.TryParseExact(args[1],"N",out nonce)) return 1;
                 string token = nonce.ToString("N");
+                if (args.Length == 2 && args[0] == "--worker" && nonce != Guid.Empty && args[1] == token)
+                    return RunWorker(token);
                 if (args.Length == 3 && args[0] == "--shell") return TestShell.Wait(token,Int32.Parse(args[2]));
                 if (args.Length != 2 || (args[0] != "--host" && args[0] != "--check")) return 1;
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);

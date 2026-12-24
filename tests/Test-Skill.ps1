@@ -28,7 +28,7 @@ try {
     $kit = "$root\portable\rdp-test-runner"
     $entry = "$kit\scripts\Invoke-RdpTest.ps1"
     $all = @(Get-ChildItem -LiteralPath "$root\portable" -Recurse -File -Force)
-    Require ($all.Count -eq 23 -and (Test-Path -LiteralPath "$kit\scripts\runner\Queue.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Set-AutoApproval.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Install-Runner.ps1")) 'Unexpected kit contents.'
+    Require ($all.Count -eq 25 -and (Test-Path -LiteralPath "$kit\scripts\runner\Queue.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Set-AutoApproval.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Install-Runner.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\ExitReview.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\ProcessActivity.cs")) 'Unexpected kit contents.'
     foreach ($file in $all) {
         $relative = $file.FullName.Substring($kit.Length + 1)
         Require (($relative -ceq 'LICENSE' -or $relative -ceq 'scripts\runner\Restore-ConsoleStartup.cmd' -or $file.Extension -in '.md','.yaml','.ps1','.cs') -and
@@ -63,6 +63,9 @@ exit 0
         @('-Action','run','-Project','..\fake','-Suite','smoke'),
         @('-Action','run','-Suite','smoke'),
         @('-Action','cancel','-JobId','..\other'),
+        @('-Action','stop','-JobId','..\other'),
+        @('-Action','stop','-JobId',('a'*32),'-SessionId','7'),
+        @('-Action','stop','-JobId',('a'*32),'-Pid','24'),
         @('-Action','status'),
         @('-Action','wait'),
         @('-Action','wait','-JobId','..\other'),
@@ -125,6 +128,8 @@ exit 0
     Require (($reply.tokens -join ' ') -ceq "status $id") 'Status ID changed.'
     $invalid = Call-Entry @('-Action','wait','-JobId',$id) 1
     Require ($invalid -like '*Unexpected status ID*') 'An unbound reply was treated as a notification.'
+    $reply = Call-Entry @('-Action','stop','-JobId',$id) 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "stop $id") 'Stop must only forward the job ID.'
     $reply = Call-Entry @('-Action','cancel','-JobId',$id) 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "cancel $id") 'Cancellation ID changed.'
     $remote = $here + 1

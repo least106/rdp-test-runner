@@ -8,6 +8,17 @@ $ErrorActionPreference = 'Stop'
 
 function Write-RdpReply($Value) { ConvertTo-Json -InputObject $Value -Depth 10 }
 
+function Add-RdpCleanupStatus($Status,$Request,[switch]$Stop) {
+    if (!$Stop -and !$Status.activity.interactive) { return }
+    try {
+        $cleanup = Get-RdpCleanup $Status $Request $identity $inbox -Stop:$Stop
+        $Status | Add-Member -MemberType NoteProperty -Name cleanup -Value $cleanup
+    } catch {
+        if ($Stop) { throw }
+        $Status | Add-Member -MemberType NoteProperty -Name cleanupError -Value $_.Exception.Message
+    }
+}
+
 # Pre-dispatch records stay in the submitter inbox. They are never worker requests
 # or passing results. Publishing ID.json once consumes a waiting request.
 function Read-RdpIntake($Inbox,$Id,$Identity) {
@@ -40,8 +51,8 @@ function Write-RdpIntakeStatus($Record,$Inbox) {
 
 try {
     $command = $args[0]
-    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel','drain') {
-        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N | status ID | cancel ID'
+    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel','stop','drain') {
+        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N | status ID | cancel ID | stop ID'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -95,10 +106,12 @@ try {
         Invoke-RdpCoordinator $config $identity $inbox
         exit 0
     }
-    if ($command -in 'status','cancel') {
+    if ($command -in 'status','cancel','stop') {
         if ($args.Count -ne 2 -or $args[1] -cnotmatch '\A[0-9a-f]{32}\z') { throw "$command requires a canonical job ID." }
         $id = $args[1]
+        if ($command -eq 'stop' -and ![IO.File]::Exists((Join-Path $inbox "$id.json"))) { throw 'Job has not been dispatched.' }
         $queued=Get-RdpQueueStatus $config $identity $inbox $id -Cancel:($command -eq 'cancel')
+        if ($queued -and $command -eq 'stop') { throw 'Job has no observed application.' }
         if ($queued) { Write-RdpReply $queued; exit ([int]$queued.exitCode) }
         if (![IO.File]::Exists((Join-Path $inbox "$id.json")) -and [IO.File]::Exists((Join-Path $inbox "$id.intake.json"))) {
             $record = Read-RdpIntake $inbox $id $identity
@@ -112,6 +125,14 @@ try {
         $request = Read-RdpJson (Join-Path $inbox "$id.json")
         if ($request.id -cne $id) { throw 'Request identity mismatch.' }
         $status = Get-RdpStatus $config $request $inbox $identity.UserSid
+        Add-RdpCleanupStatus $status $request -Stop:($command -eq 'stop')
+        if ($command -eq 'stop') {
+            Write-RdpReply $status
+            $cleanup = $status.cleanup
+            if ($cleanup -and !$cleanup.remaining -and !$cleanup.unknown -and !$cleanup.unconfirmed -and
+                !$cleanup.recordError -and !$cleanup.observationError) { exit 0 }
+            exit 4
+        }
         if ($command -eq 'cancel' -and $null -eq $status.exitCode) {
             $marker = [IO.File]::Open((Join-Path $inbox "$id.cancel"),'OpenOrCreate','Write','ReadWrite')
             $marker.Dispose()
@@ -310,6 +331,9 @@ try {
         if (!$status) {
             $request=Read-RdpJson "$inbox\$id.json"
             $status=Get-RdpStatus $config $request $inbox $identity.UserSid
+            if ($null -ne $status.exitCode -or $timer.Elapsed.TotalSeconds -ge $waitSeconds) {
+                Add-RdpCleanupStatus $status $request
+            }
         }
         if ($null -ne $status.exitCode) { Write-RdpReply $status; exit ([int]$status.exitCode) }
         if ($waitSeconds -eq 0) { Write-RdpReply $status; exit 0 }

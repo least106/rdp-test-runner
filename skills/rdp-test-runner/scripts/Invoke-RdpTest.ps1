@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','wait','cancel')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','wait','cancel','stop')][string]$Action,
     [string]$InstallRoot = $env:RDP_TEST_RUNNER_HOME,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Project,
     [ValidateNotNullOrEmpty()][string]$Manifest,
@@ -100,10 +100,10 @@ try {
         $options += @('--project',$selector,'--suite',$Suite)
     } elseif ($Project -or $Manifest -or $Suite) { throw 'Project and suite options require inspect, refresh or run.' }
 
-    if ($Action -in 'status','wait','cancel','resume') {
+    if ($Action -in 'status','wait','cancel','stop','resume') {
         if ($JobId -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Specify a canonical -JobId.' }
         $options += $JobId
-    } elseif ($JobId) { throw 'Job ID requires status, wait, cancel or resume.' }
+    } elseif ($JobId) { throw 'Job ID requires status, wait, cancel, stop or resume.' }
     if ($Action -ne 'wait' -and $PSBoundParameters.ContainsKey('Until')) { throw '-Until requires -Action wait.' }
     if ($PSBoundParameters.ContainsKey('RequestId')) {
         if ($Action -notin 'probe','run' -or $RequestId -cnotmatch '\A[0-9a-f]{32}\z' -or $RequestId -ceq [guid]::Empty.ToString('N')) {

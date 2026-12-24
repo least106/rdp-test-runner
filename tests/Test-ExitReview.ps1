@@ -1,0 +1,162 @@
+# Model the operator gate and exercise the pinned handles on two silent, locally built
+# throwaway processes. Never launch the review window, elevate or touch any installed task.
+#requires -Version 5.1
+$ErrorActionPreference='Stop'
+$src=Split-Path $PSScriptRoot -Parent
+. "$src\Common.ps1"
+. "$src\Session.ps1"
+function Require($value,$message) { if (!$value) { throw $message } }
+function Reject([scriptblock]$action) { try { $null=& $action } catch { return }; throw 'Unsafe request accepted.' }
+$identity=Get-RdpExecutionIdentity
+if ($identity.Elevated) { throw 'Run the exit review checks without elevation.' }
+$lab=Join-Path ([IO.Path]::GetTempPath()) ('rdp-exit-'+[guid]::NewGuid().ToString('N'))
+$null=[IO.Directory]::CreateDirectory($lab)
+$exe=Join-Path $lab 'SilentFixture.exe'
+$provider=[Microsoft.CSharp.CSharpCodeProvider]::new()
+$children=@()
+try {
+    $options=[CodeDom.Compiler.CompilerParameters]::new()
+    $options.GenerateExecutable=$true
+    $options.OutputAssembly=$exe
+    $options.CompilerOptions='/target:winexe /optimize+ /warnaserror+'
+    $compiled=$provider.CompileAssemblyFromSource($options,'class Fixture { static void Main() { System.Threading.Thread.Sleep(15000); } }')
+    if ($compiled.NativeCompilerReturnValue) { throw ($compiled.Output -join ' ') }
+    $options=[CodeDom.Compiler.CompilerParameters]::new()
+    $options.GenerateInMemory=$true
+    $options.ReferencedAssemblies.AddRange([string[]]@('System.dll','System.Core.dll','System.Drawing.dll',
+        'System.Windows.Forms.dll','System.Runtime.Serialization.dll','System.Xml.dll'))
+    $fixture=@'
+using System;
+using System.Security.Principal;
+using System.Threading;
+namespace RdpTest {
+    public static class GuardFixture {
+        static void Check(bool value, string message) { if (!value) throw new Exception(message); }
+        public static void Verify(string exe) {
+            string key=Guid.NewGuid().ToString("N");
+            Check(Review.ValidKey(key) && !Review.ValidKey("") && !Review.ValidKey(key+"1") &&
+                !Review.ValidKey(Guid.Empty.ToString("N")) && !Review.ValidKey("../"+key),
+                "Exit review accepted a missing, invalid or truncated job ID.");
+            Check(ExitPermit.SafeFlags(true,false,true,0xfffffffe), "Normal protection level rejected.");
+            Check(!ExitPermit.SafeFlags(true,true,true,0xfffffffe) &&
+                  !ExitPermit.SafeFlags(false,false,true,0xfffffffe) &&
+                  !ExitPermit.SafeFlags(true,false,false,0xfffffffe) &&
+                  !ExitPermit.SafeFlags(true,false,true,0), "Critical, protected or unknown process admitted.");
+            foreach (string image in new [] {"FanControl.exe","consent.exe","lsass.exe","powershell.exe","cmd.exe",
+                    "WindowsTerminal.exe","explorer.exe","RdpDesktop.exe","RdpCleanup.exe","dwm.exe","svchost.exe"}) {
+                Check(!ExitPermit.AllowedPath(@"D:\Tools\"+image,null,null), "Name protection lost.");
+                Check(!ExitPermit.AllowedPath(exe,image,null), "Original name protection lost.");
+            }
+            Check(!ExitPermit.AllowedPath(Environment.SystemDirectory+@"\sample.exe",null,null) &&
+                !ExitPermit.AllowedPath(exe,"sample.exe","Microsoft Corporation") &&
+                !ExitPermit.AllowedPath(@"\\server\share\app.exe",null,null) &&
+                !ExitPermit.AllowedPath("D:\\Tools\\\u202eexe.app.exe",null,null), "Unsafe path accepted.");
+            DateTime now=DateTime.UtcNow;
+            Check(Review.Within(TimeSpan.Zero,now,now.AddMinutes(1)) && !Review.Within(TimeSpan.Zero,now,now) &&
+                !Review.Within(TimeSpan.FromMinutes(10),now,now.AddDays(1)), "Approval lifetime broken.");
+            string sid=WindowsIdentity.GetCurrent().User.Value;
+            var start = new Run { id="abc",session=17,workerPid=55,interactive=true,managed=false,
+                originSessionId=1,userSid=sid,submitterSid=sid,mode="run" };
+            var run = new Run { id="abc",session=17,workerPid=55,rootPid=65,interactive=true,externalProcesses=new Seen[0] };
+            Check(run.Matches(start,"abc",sid,17) && !run.Matches(start,"def",sid,17) && !run.Matches(start,"abc",sid,18)
+                && !run.Matches(start,"abc","another",17), "Wrong job, session or SID accepted.");
+            start.managed=true;
+            Check(!run.Matches(start,"abc",sid,17), "Managed desktop admitted.");
+        }
+        public static IDisposable PermitForTest(string id, int session, int pid, string stamp) {
+            var run=new Run { id=id,session=session,workerPid=33,rootPid=42,
+                rootStartedAt=DateTime.UtcNow.AddMinutes(-1).ToString("o"),observedAt=DateTime.UtcNow.ToString("o") };
+            var permit=new ExitPermit(run,new Seen { pid=pid,created=stamp,state="present" },WindowsIdentity.GetCurrent().User.Value);
+            permit.Arm();
+            return permit;
+        }
+        public static void Exercise(string id, int session, int pid, int other, string stamp) {
+            string sid=WindowsIdentity.GetCurrent().User.Value;
+            var run=new Run { id=id,session=session,workerPid=33,rootPid=42,
+                rootStartedAt=DateTime.UtcNow.AddMinutes(-1).ToString("o"),observedAt=DateTime.UtcNow.ToString("o") };
+            var app=new Seen { pid=pid,created=stamp,state="present" };
+            bool denied=false;
+            app.created=(Int64.Parse(stamp)+1).ToString();
+            try { using (new ExitPermit(run,app,sid)) {} } catch (UnauthorizedAccessException) { denied=true; }
+            Check(denied,"Recycled PID was accepted.");
+            app.created=stamp;
+            using (var permit=new ExitPermit(run,app,sid)) {
+                permit.Arm();
+                Check(Activity.Approved(id,session,pid,stamp) && !Activity.Approved(id,session,other,stamp) &&
+                    !Activity.Approved(Guid.NewGuid().ToString("N"),session,pid,stamp),"Approval leaked to another job.");
+                using (var request=new EventWaitHandle(false,EventResetMode.ManualReset,Activity.Signal(id,session,pid,stamp)+".request")) {
+                    Check(permit.Finished(delegate {return false;}) && !request.WaitOne(0),"Expired review acknowledged.");
+                }
+            }
+            Check(!Activity.Approved(id,session,pid,stamp) && Activity.Inspect(pid,session)[0]=="present","Revocation failed.");
+            using (var permit=new ExitPermit(run,app,sid)) {
+                permit.Arm();
+                string response=null;
+                var thread=new Thread(new ThreadStart(delegate {response=Activity.Request(id,session,pid,stamp);}));
+                thread.Start();
+                while (thread.IsAlive && !permit.Finished(delegate {return true;})) Thread.Sleep(20);
+                thread.Join();
+                Check(response=="acknowledged","No confirmation from the pinned fixture.");
+            }
+        }
+    }
+}
+'@
+    $sources=[string[]]@((Get-IsolatedTestSessionSource),[IO.File]::ReadAllText("$src\ProcessActivity.cs"),
+        [IO.File]::ReadAllText("$src\ExitReview.cs"),$fixture)
+    $compiled=$provider.CompileAssemblyFromSource($options,$sources)
+    if ($compiled.NativeCompilerReturnValue) { throw ($compiled.Output -join ' ') }
+    [RdpTest.GuardFixture]::Verify($exe)
+    'PASS critical, protected, unknown, system, shell, fan, runner and mismatched jobs refused; expiry checked'
+    $session=$identity.Session
+    $key=[guid]::NewGuid().ToString('N')
+    foreach ($n in 1,2) { $children+=Start-Process -FilePath $exe -WindowStyle Hidden -PassThru }
+    $first=$children[0]
+    $second=$children[1]
+    $null=$first.Handle
+    $stamp=[RdpTest.Activity]::Inspect($first.Id,$session)[1]
+    $request=[pscustomobject]@{id=$key;targetSessionId=$session;interactive=$true;managed=$false;mode='run'
+        originSessionId=$session+1;targetUserSid=$identity.UserSid}
+    $app=[pscustomobject]@{pid=$first.Id;created=$stamp;image='SilentFixture.exe';state='present'}
+    $status=[pscustomobject]@{activity=[pscustomobject]@{id=$key;session=$session;interactive=$true;rootPid=42;externalProcesses=@($app)}}
+    $record=Get-RdpCleanup $status $request $identity $lab
+    Require ($record.remaining -eq 1 -and !$record.apps[0].approved) 'Unapproved or missing fixture.'
+    Reject { Get-RdpCleanup $status $request $identity $lab -Stop }
+    $request.managed=$true
+    Reject { Get-RdpCleanup $status $request $identity $lab -Stop }
+    $request.managed=$false
+    Require ([RdpTest.Activity]::Request($key,$session,$first.Id,$stamp) -eq 'notApproved') 'No consent required.'
+    'PASS an unapproved request, managed job and wrong dispatcher cannot stop the fixture'
+    & {
+        function Get-RdpAppState { 'unknown' }
+        $before=Get-RdpCleanup $status $request $identity $lab
+        Require ($before.unknown -eq 1 -and !$before.apps[0].approved) 'Missing access was treated as approval.'
+        $permit=[RdpTest.GuardFixture]::PermitForTest($key,$session,$first.Id,$stamp)
+        try {
+            $during=Get-RdpCleanup $status $request $identity $lab
+            Require ($during.unknown -eq 1 -and $during.apps[0].approved) 'Cross-session query denial hid a valid review.'
+            $app.state='unknown'
+            Require (!(Get-RdpCleanup $status $request $identity $lab).apps[0].approved) 'Unverified worker observation accepted.'
+            $app.state='present'
+        } finally { $permit.Dispose() }
+        Require (!(Get-RdpCleanup $status $request $identity $lab).apps[0].approved) 'Cached approval persisted after revocation.'
+    }
+    'PASS a denied origin query keeps unknown state and only the exact live, locally verified permit is visible'
+    [RdpTest.GuardFixture]::Exercise($key,$session,$first.Id,$second.Id,$stamp)
+    Require ($first.WaitForExit(1000) -and $first.ExitCode -eq 125 -and !$second.HasExited) 'Exact-instance termination failed.'
+    'PASS only the approved silent instance exits; the same-name instance survives and no stale permit remains'
+    $record=Get-RdpCleanup $status $request $identity $lab
+    $saved=Read-RdpJson "$lab\$key.cleanup.json"
+    Require (!$record.remaining -and $record.apps[0].exitObservedAt -and $saved.apps[0].state -eq 'exited') 'Late exit not recorded.'
+    $app.pid=$second.Id
+    Require ((Get-RdpAppState $app $session) -eq 'replaced') 'PID reuse was treated as a live old instance.'
+    'PASS late exit and reused process ID are recorded separately from the original suite outcome'
+} finally {
+    $provider.Dispose()
+    foreach ($child in $children) {
+        try { if (!$child.HasExited) { $child.Kill(); $child.WaitForExit() } } finally { $child.Dispose() }
+    }
+    $resolved=(Get-Item -LiteralPath $lab).FullName
+    if ([IO.Path]::GetDirectoryName($resolved) -ieq [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') -and
+        [IO.Path]::GetFileName($resolved) -cmatch '^rdp-exit-[0-9a-f]{32}$') { Remove-Item -LiteralPath $resolved -Recurse -Force }
+}

@@ -8,7 +8,7 @@
 
 ## 使用前
 
-- **v0.2.7 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
+- **v0.2.8 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
 - 每台电脑只需配置一次最低权限的按需计划任务。无需常驻服务。使用外部 RDP 时需指定专用测试连接。系统无法自动登录时，可选择[一次性本地配置或手动连接](skills/rdp-test-runner/references/setup.md#windows-要求额外登录时)。
 - 只登记可信的静音测试程序。桌面分离不会隔离同一账号的文件权限或音频设备。不同信任级别的项目应使用独立账号和安装目录。
 
@@ -36,7 +36,7 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 
 ## 2. 每台电脑配置一次执行器
 
-下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。从 v0.2.6 等旧版升级时，请同时更新 Skill 并按说明[升级执行器](skills/rdp-test-runner/references/setup.md#升级执行器)，保留已有的计划任务与项目。
+下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。从 v0.2.7 等旧版升级时，请同时更新 Skill 并按说明[升级执行器](skills/rdp-test-runner/references/setup.md#升级执行器)，保留已有的计划任务与项目。
 
 ~~~powershell
 $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
@@ -53,6 +53,18 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 - 自选路径时，在可信 NTFS 父目录下选择全新目录。用 `-InstallRoot` 或环境变量 `RDP_TEST_RUNNER_HOME` 告诉 Skill 安装位置。目标账号必须能访问该目录。
 - 多个新版执行器对同一测试会话互斥。若旧调度器使用独占文件锁，安装时加 `-SharedLockFile` 并传入其已有的本机 `.lock` 文件。发现占用先等待，执行期间只读独占。双方接入同一队列后按序交接，文件丢失则停下。
 - 只想用 PowerShell 时，在源码根目录直接运行 `.\Install-Runner.ps1`，参数相同。可跳过 Skill 安装，使用下文的原生命令。
+
+### 无控制台执行器
+
+v0.2.8 新安装通过 `RdpDesktop.exe --worker` 启动执行器，避免为测试脚本打开额外的终端。测试应用自己的窗口照常显示。旧安装升级后保留原动作，执行器会先核验身份再脱离自己的控制台，启动瞬间仍可能闪窗。
+
+要切换旧入口，请等所有任务结束、受管桌面释放，关闭退出授权窗口，备份计划任务定义和权限。由部署者在新版 Skill 目录运行下面的命令。回退时换成 `-WorkerHost Legacy`。更新只接受符合原安装路径、账号及最低权限要求的任务。
+
+~~~powershell
+& .\scripts\runner\Update-Runner.ps1 -InstallRoot $runner -WorkerHost Windowless
+~~~
+
+运行一次 `probe` 核对回执。`workerConsole=none` 表示执行器没有控制台，`detached` 表示从既有控制台脱离。
 
 ### 桌面如何创建和释放
 
@@ -108,7 +120,7 @@ if ($job.state -in 'queued','running') {
 
 ### 在当前对话接收通知
 
-v0.2.7 的 Skill 可以在后台等待任务。支持后台通知的 Codex 环境会把结果交回当前仍在执行的调用，期间可以继续做其他工作。结束本轮后不会自动重启对话。没有通知接口时，PowerShell 的等待命令直接返回 JSON 和退出码。详见[接收通知](skills/rdp-test-runner/references/setup.md#把结果送回当前对话)。
+v0.2.7 起，Skill 可以在后台等待任务。支持后台通知的 Codex 环境会把结果交回当前仍在执行的调用，期间可以继续做其他工作。结束本轮后不会自动重启对话。没有通知接口时，PowerShell 的等待命令直接返回 JSON 和退出码。详见[接收通知](skills/rdp-test-runner/references/setup.md#把结果送回当前对话)。
 
 - `-Action wait -JobId $id` 等待最终结果或人工处理请求。已完成的任务立即返回。中断后用原 ID 继续等。
 - 需要确认启动时加 `-Until started`。收到 `running` 后再等终态。快速结束的任务可能直接返回终态。
@@ -190,6 +202,18 @@ Skill 提交默认立即返回任务 ID。保存这个 ID，在同一提交账�
 
 `jobDirectory` 下保存结果与产物。若会话消失，查询可能返回恢复生成的失败回执。请勿把含账号、路径或桌面内容的回执和截图直接贴到公开 issue。
 
+### 手动启动的程序和退出授权
+
+`activity.json` 保存主进程身份、起止时间、退出码和执行器发出的终止请求。控制退出码不能确定是谁关了窗口。对专用可见 RDP 里的 `interactive` 用例，执行器还会记录用例启动后新出现的外部窗口进程。时间关联不能证明归属，已有进程、短暂窗口和无窗口程序可能不在记录内。
+
+用例结束后，队列继续交接。用 `-Action status -JobId $id` 查看 `cleanup.apps`、剩余数量和未知状态。`result.json` 保留原用例结论。后续退出在查询时另行记录。
+
+需要强制结束手动启动的实例时，先核对本机安装目录和程序可信。**仅在同账号的可见测试 RDP 中**，由本人右键 `RdpCleanup.exe` 以管理员身份运行，确认 UAC，输入原任务 ID，读取任务并核对路径。默认全不选，逐项勾选并授权。强制结束可能丢失未保存的数据。
+
+仅在上述授权有效时，从原提交会话用 `& $entry -Action stop -JobId $id` 请求结束所选实例。已选实例一旦退出或更换，授权不转移。每个实例最多一次，最长十分钟，关闭授权窗口可撤销。其他同账号程序也可能请求使用有效授权。详见[适用范围与保护规则](skills/rdp-test-runner/references/setup.md#本次退出授权)。
+
+`stop` 与 `cancel` 各自独立。前者只清理明确授权的外部实例，返回 4 表示还有残留、观测出错或请求未确认。后者取消执行器管理的任务。两者都不能启动管理员程序。
+
 ### 原生命令行
 
 ~~~powershell
@@ -210,12 +234,13 @@ CLI 可用 `inspect --project NAME --suite NAME`、`run --mode auto|interactive|
 
 ### 本地回归
 
-下列检查无需交互桌面。逐个运行，失败时查看具体报错。
+下列检查使用普通权限 Windows PowerShell 5.1，无需交互桌面。退出授权检查只使用临时创建的两个静默程序，不提升权限。逐个运行，失败时查看具体报错。
 
 ~~~powershell
 .\tests\Test-JobProcess.ps1
 .\tests\Test-Queue.ps1
 .\tests\Test-Worker.ps1
+.\tests\Test-ExitReview.ps1
 .\tests\Test-AutoDesktop.ps1
 .\tests\Test-Upgrade.ps1
 .\tests\Test-ConsoleStartup.ps1

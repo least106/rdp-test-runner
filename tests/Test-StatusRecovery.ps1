@@ -91,6 +91,23 @@ function Write-WorkerResult($Fixture) {
 }
 
 try {
+    Check 'running and recovered jobs retain only bound observations without inferring a suite result' {
+        $f=New-StatusFixture
+        $f.Started | Add-Member NoteProperty workerPid 4321
+        $f.Started | Add-Member NoteProperty interactive $true
+        Write-RdpJson $f.StartPath $f.Started -Replace
+        $a=@{id=$f.Request.id;session=$targetSession;workerPid=4322;interactive=$true;rootPid=8877;rootExitCode=0}
+        Write-RdpJson "$($f.Dir)\activity.json" $a
+        $script:instanceRunning=$true
+        Require (!(Status $f).activity) 'Wrong worker evidence accepted.'
+        $a.workerPid=4321
+        Write-RdpJson "$($f.Dir)\activity.json" $a -Replace
+        Require ((Status $f).activity.rootPid -eq 8877) 'No live activity.'
+        $script:instanceRunning=$false
+        $result=Status $f
+        Require ($result.state -eq 'environmentFailed' -and $result.activity.rootPid -eq 8877 -and
+            $result.reason -eq 'workerStopped' -and $null -eq $result.processExitCode) 'Lost activity or inferred success.'
+    }
     Check 'queued startup grace and live scheduled instances stay pending' {
         $f = New-StatusFixture -Queued
         $running = Status $f

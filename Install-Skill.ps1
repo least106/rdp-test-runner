@@ -12,7 +12,7 @@ $files = [ordered]@{ 'LICENSE' = (Get-Item -LiteralPath "$PSScriptRoot\LICENSE")
 foreach ($path in 'SKILL.md','agents\openai.yaml','references\setup.md','scripts\Invoke-RdpTest.ps1') {
     $files[$path] = (Get-Item -LiteralPath "$PSScriptRoot\skills\$name\$path").FullName
 }
-foreach ($path in 'Install-Runner.ps1','Update-Runner.ps1','Common.ps1','Session.ps1','AutoDesktop.ps1','DesktopHost.cs','HostMain.cs','Set-ConsoleStartup.ps1','Set-AutoApproval.ps1','Restore-ConsoleStartup.cmd','Worker.ps1','WorkerSupport.ps1','JobProcess.cs',
+foreach ($path in 'Install-Runner.ps1','Update-Runner.ps1','Common.ps1','Session.ps1','AutoDesktop.ps1','DesktopHost.cs','HostMain.cs','Set-ConsoleStartup.ps1','Set-AutoApproval.ps1','Restore-ConsoleStartup.cmd','Worker.ps1','WorkerSupport.ps1','JobProcess.cs','ProcessActivity.cs','ExitReview.cs',
                   'Queue.ps1','rdp-test.ps1','Register-Project.ps1','Remove-RunnerTask.ps1','probe\Test-Desktop.ps1') {
     $files["scripts\runner\$path"] = (Get-Item -LiteralPath "$PSScriptRoot\$path").FullName
 }

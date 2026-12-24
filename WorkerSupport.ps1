@@ -199,6 +199,57 @@ function Set-RdpLaunchFailure($Result, [int]$Code) {
     if ($Code -eq 740) { $Result.nextAction = 'Separate manual setup from the limited test. Do not retry elevated.' }
 }
 
+function Get-RdpVisibleApps($Process, [int]$Session, [long]$Since) {
+    foreach ($number in [RdpTest.Activity]::Visible()) {
+        if ($number -eq $PID -or $number -eq $Process.RootProcessId) { continue }
+        $info = [RdpTest.Activity]::Inspect($number,$Session)
+        if ($info[0] -ne 'present' -or [long]$info[1] -lt $Since -or !$Process.IsOutsideJob($number,[long]$info[1])) { continue }
+        if (!$info[2] -or $info[2] -in 'conhost.exe','OpenConsole.exe','WindowsTerminal.exe','explorer.exe','RdpCleanup.exe') { continue }
+        [pscustomobject]@{pid=$number;created=$info[1];image=$info[2];state='present'
+            observedAt=[DateTime]::UtcNow.ToString('o');exitObservedAt=$null}
+    }
+}
+
+function Update-RdpActivity($Context,$Process,[switch]$Publish,[switch]$Scan) {
+    $a = $Context.Result.activity
+    if (!$a) { return }
+    $changed = $Publish.IsPresent
+    try {
+        if (!$a.rootExitedAt -and $Process.get_RootExited()) {
+            $a.rootExitedAt = $Process.RootTime($true)
+            $a.rootExitCode = $Process.get_ExitCode()
+            $a.exitSource = if ($a.rootTerminationRequested) { 'runnerTerminationRequested' }
+                elseif ($a.rootExitCode -eq -1073741510) { 'controlExitCode' } else { 'processExit' }
+            $changed = $true
+        }
+        if ($Scan -and $a.interactive) {
+            foreach ($app in Get-RdpVisibleApps $Process $a.session $Context.Since) {
+                if ($a.externalProcesses.created -contains $app.created -and
+                    @($a.externalProcesses | Where-Object { $_.pid -eq $app.pid -and $_.created -eq $app.created }).Count) { continue }
+                if ($a.externalProcesses.Count -ge 64) { $a.observationError='applicationLimit'; break }
+                $a.externalProcesses += $app
+                $changed = $true
+            }
+            foreach ($app in $a.externalProcesses) {
+                if ($app.exitObservedAt) { continue }
+                $state = Get-RdpAppState $app $a.session
+                if ($state -ne $app.state) {
+                    $app.state = $state
+                    if ($state -in 'exited','replaced') { $app.exitObservedAt = [DateTime]::UtcNow.ToString('o') }
+                    $changed = $true
+                }
+            }
+        }
+        if ($changed) {
+            $a.observedAt = [DateTime]::UtcNow.ToString('o')
+            Write-RdpJson $Context.ActivityPath $a -Replace:([IO.File]::Exists($Context.ActivityPath))
+        }
+    } catch {
+        # A lost diagnostic must never strand a job or turn a nonzero process exit into success.
+        $a.observationError = $_.Exception.GetBaseException().Message
+    }
+}
+
 function Invoke-RdpJobProcess {
     param($Context, [string]$Program, [string[]]$Arguments, [string]$WorkingDirectory,
         [hashtable]$Environment, [string]$Output, [string]$LogDirectory, [string]$ExitCodeField)
@@ -211,6 +262,8 @@ function Invoke-RdpJobProcess {
     $childEnvironment['RDP_TEST_SESSION_ID'] = [string]$Context.Identity.Session
     [string[]]$childArguments = @(foreach ($argument in $Arguments) { $argument.Replace('{output}', $Output) })
     if (!('RdpTest.JobProcess' -as [type])) { Add-Type -Path "$PSScriptRoot\JobProcess.cs" -ErrorAction Stop }
+    $isTest = $ExitCodeField -eq 'processExitCode'
+    if ($isTest -and $Context.Result.interactive) { Initialize-RdpActivity }
     $null = Assert-RdpRunReady $Context
     if ($Context.Request.requireAutoApproval) {
         # Recheck grant revocation immediately before each child, including the desktop probe.
@@ -229,9 +282,40 @@ function Invoke-RdpJobProcess {
     }
     $Context.Result.stage = if ($ExitCodeField -eq 'probeExitCode') { 'probe' } else { 'test' }
     try {
+        if ($isTest) {
+            $Context.Result.activity = [ordered]@{
+                id=$Context.JobId; session=$Context.Identity.Session; workerPid=$PID; interactive=$Context.Result.interactive
+                rootPid=$process.RootProcessId; rootStartedAt=$process.RootTime($false); rootExitedAt=$null
+                rootExitCode=$null; exitSource=$null; treeTerminationReason=$null; rootTerminationRequested=$false
+                externalProcesses=@(); observationError=$null
+            }
+            $Context.Since = [DateTime]::Parse($Context.Result.activity.rootStartedAt).ToFileTimeUtc()
+            Update-RdpActivity $Context $process -Publish
+        }
+        $nextScan = 0
+        $unavailable = $null
         # Calling the getter as a method preserves native failures in Windows PowerShell 5.1.
         while ($process.get_ActiveProcesses() -gt 0) {
-            $null = Assert-RdpRunReady $Context
+            try {
+                $null = Assert-RdpRunReady $Context
+                if ($null -ne $unavailable) {
+                    $unavailable = $null
+                    $Context.Result.reason = $null
+                }
+            } catch {
+                # A human may briefly switch away from Default. Only tolerate this after
+                # launch, on an otherwise valid interactive RDP, within the runtime budget.
+                if (!$isTest -or !$Context.Result.interactive -or $Context.Result.reason -ne 'inputDesktopUnavailable') { throw }
+                if ($null -eq $unavailable) { $unavailable = $Context.Clock.ElapsedMilliseconds }
+                if ($Context.Clock.ElapsedMilliseconds - $unavailable -ge 60000) { throw }
+                Start-Sleep -Milliseconds 150
+                continue
+            }
+            if ($isTest) {
+                $scan = $Context.Clock.ElapsedMilliseconds -ge $nextScan
+                Update-RdpActivity $Context $process -Scan:$scan
+                if ($scan) { $nextScan = $Context.Clock.ElapsedMilliseconds + 750 }
+            }
             $remaining = ($Context.Seconds * 1000) - $Context.Clock.ElapsedMilliseconds
             Start-Sleep -Milliseconds ([Math]::Max(1L, [Math]::Min(150L, $remaining)))
         }
@@ -239,8 +323,15 @@ function Invoke-RdpJobProcess {
         Assert-RdpRunPending $Context
     } finally {
         try {
-            if ($process.get_ActiveProcesses() -gt 0) { $process.TerminateAndWait([uint32]$Context.Result.exitCode) }
+            if ($process.get_ActiveProcesses() -gt 0) {
+                if ($isTest -and $Context.Result.activity) {
+                    $Context.Result.activity.treeTerminationReason = $Context.Result.reason
+                    $Context.Result.activity.rootTerminationRequested = !$process.get_RootExited()
+                }
+                $process.TerminateAndWait([uint32]$Context.Result.exitCode)
+            }
             $Context.Result[$ExitCodeField] = $process.get_ExitCode()
+            if ($isTest) { Update-RdpActivity $Context $process -Publish -Scan }
         } finally { $process.Dispose() }
     }
 }
@@ -302,7 +393,7 @@ function Invoke-RdpWorker {
         session=$identity.Session; userSid=$identity.UserSid; account=$identity.Account; submitterSid=$submission.Sid
         project=$null; suite=$null; snapshot=$null; mode=$null; originSessionId=$null; managed=$false
         requestedAt=$null; started=[DateTime]::UtcNow.ToString('o'); finished=$null; inputDesktop=$null; protocol=$null; station=$null
-        processExitCode=$null; probeExitCode=$null; artifacts=@()
+        processExitCode=$null; probeExitCode=$null; artifacts=@(); workerPid=$PID; interactive=$false; activity=$null
     }
     $desktopLock = $null
     $sharedLock = $null
@@ -323,6 +414,7 @@ function Invoke-RdpWorker {
             throw 'Tests require a separate dispatching session.'
         }
         $result.managed = $request.managed -is [bool] -and $request.managed
+        $result.interactive = $request.interactive -is [bool] -and $request.interactive -and !$result.managed
         foreach ($field in @('mode','originSessionId','project','suite','snapshot')) { $result[$field] = $request.$field }
         $requestedAt = ConvertTo-RdpTime $request.requestedAt
         $result.requestedAt = $requestedAt.ToString('o')
@@ -349,10 +441,13 @@ function Invoke-RdpWorker {
         }
         Set-RdpDesktopOccupant $desktopLock.Stream $JobId
         $context = [pscustomobject]@{Config=$Config; Bound=$null; Requirements=$null; Request=$request; JobId=$JobId; Identity=$identity; SubmitterSid=$submission.Sid
-            Cancel=$submission.Cancel; Clock=[Diagnostics.Stopwatch]::StartNew(); Seconds=60; Result=$result}
+            Cancel=$submission.Cancel; Clock=[Diagnostics.Stopwatch]::StartNew(); Seconds=60; Result=$result
+            ActivityPath="$jobDirectory\activity.json"; Since=0L}
         $result.stage = 'desktop'
         Wait-RdpInitialDesktop $context
         $live = Assert-RdpRunReady $context
+        Initialize-IsolatedTestSessionApi
+        $result.workerConsole = [RdpTest.TestSessionApi]::WorkerConsole("$PSScriptRoot\Worker.ps1",$JobId,$identity.Session)
         $result.inputDesktop = 'Default'
         $result.protocol = $live.Protocol
         $result.station = $live.StationName

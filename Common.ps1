@@ -307,6 +307,116 @@ function Get-RdpActionArguments([string]$InstallRoot) {
     '-NoProfile -WindowStyle Hidden -NonInteractive -ExecutionPolicy Bypass -File "' + (Join-Path $InstallRoot 'Worker.ps1') + '" -JobId "$(Arg0)"'
 }
 
+function Test-RdpWorkerAction($Action,[string]$Root) {
+    if ($Action.Type -ne 0 -or $Action.WorkingDirectory -ine $Root) { return $false }
+    if ($Action.Path -ieq (Join-Path $Root 'RdpDesktop.exe')) {
+        return $Action.Arguments -ceq '--worker "$(Arg0)"'
+    }
+    # Existing registrations stay valid until the operator switches the action.
+    return $Action.Path -ieq (Get-RdpPowerShell) -and $Action.Arguments -ceq (Get-RdpActionArguments $Root)
+}
+
+function Initialize-RdpActivity {
+    if (!('RdpTest.Activity' -as [type])) { Add-Type -Path "$PSScriptRoot\ProcessActivity.cs" -ErrorAction Stop }
+}
+
+function Get-RdpAppState($App,[int]$Session) {
+    $info = [RdpTest.Activity]::Inspect($App.pid,$Session)
+    if ($info[0] -eq 'present' -and $info[1] -cne $App.created) { return 'replaced' }
+    return $info[0]
+}
+
+function Read-RdpActivity($Started,[string]$Dir) {
+    $path = Join-Path $Dir 'activity.json'
+    if (!$Started.workerPid -or ![IO.File]::Exists($path)) { return }
+    try {
+        # The worker may be atomically replacing this file during a status call.
+        $stream = [IO.File]::Open($path,'Open','Read','ReadWrite,Delete')
+        try {
+            $reader = [IO.StreamReader]::new($stream)
+            try { $a = $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop }
+            finally { $reader.Dispose() }
+        } finally { $stream.Dispose() }
+        if ($a.id -ceq $Started.id -and $a.session -eq $Started.session -and
+            $a.workerPid -eq $Started.workerPid -and $a.interactive -eq $Started.interactive) { return $a }
+    } catch { return }
+}
+
+# Additional observations never change the suite outcome or hold the queue.
+function Get-RdpCleanup($Status,$Request,$Identity,[string]$Inbox,[switch]$Stop) {
+    # Concurrent wait and status calls must not overwrite a stop acknowledgement.
+    $mutex=[Threading.Mutex]::new($false,"Local\RdpTestRunner.Observation.$($Identity.UserSid).$($Request.id)")
+    try {
+        try { $taken=$mutex.WaitOne(5000) } catch [Threading.AbandonedMutexException] { $taken=$true }
+        if (!$taken) { throw 'Exit observation is busy.' }
+        try { Read-RdpCleanup $Status $Request $Identity $Inbox -Stop:$Stop }
+        finally { $mutex.ReleaseMutex() }
+    } finally { $mutex.Dispose() }
+}
+
+function Read-RdpCleanup($Status,$Request,$Identity,[string]$Inbox,[switch]$Stop) {
+    $a = $Status.activity
+    $id = $Request.id
+    if (!$a -or $a.id -cne $id -or $a.session -ne $Request.targetSessionId -or
+        $a.interactive -isnot [bool] -or !$a.interactive -or
+        $Request.interactive -isnot [bool] -or !$Request.interactive -or
+        $Request.managed -isnot [bool] -or $Request.managed -or $Request.mode -cne 'run') {
+        if ($Stop) { throw 'Exit review requires an observed interactive test in a dedicated RDP.' }
+        return
+    }
+    if ($Stop) {
+        if ($Identity.Elevated -or $Request.originSessionId -ne $Identity.Session -or
+            $Request.targetUserSid -ne $Identity.UserSid -or $Identity.Session -eq $a.session -or
+            $a.session -eq (Get-IsolatedConsoleSessionId)) { throw 'Exit review requires the original limited dispatcher and same-account RDP.' }
+        $null = Select-IsolatedTestSession -Sessions @(Get-IsolatedTestSessions) -OriginSessionId $Identity.Session -ConsoleSessionId (Get-IsolatedConsoleSessionId) -SessionId $a.session -User $Identity.UserSid
+    }
+    $receipt = Join-Path $Inbox "$id.cleanup.json"
+    $last = if ([IO.File]::Exists($receipt)) { Read-RdpJson $receipt }
+    if ($last -and ($last.id -cne $id -or $last.session -ne $a.session -or $last.rootPid -ne $a.rootPid)) { throw 'Unbound exit observation.' }
+    $apps = @()
+    $changed = $false
+    $unconfirmed = 0
+    if ($a.externalProcesses.Count) { Initialize-RdpActivity }
+    foreach ($app in $a.externalProcesses) {
+        if (!(Test-IsolatedInteger $app.pid) -or $app.pid -le 0 -or $app.created -isnot [string] -or
+            $app.created -cnotmatch '\A[0-9]{1,18}\z') { throw 'Invalid observed instance.' }
+        $prior = $last.apps | Where-Object { $_.pid -eq $app.pid -and $_.created -ceq $app.created } | Select-Object -First 1
+        $row = [ordered]@{pid=$app.pid;created=$app.created;image=$app.image;state=$app.state;approved=$false
+            exitObservedAt=$app.exitObservedAt;lastRequestAt=$prior.lastRequestAt;response=$prior.response}
+        if ($prior.exitObservedAt) { $row.exitObservedAt=$prior.exitObservedAt; $row.state=$prior.state }
+        if (!$row.exitObservedAt) {
+            $row.state = Get-RdpAppState $app $a.session
+            # The origin session may be denied PROCESS_QUERY_LIMITED_INFORMATION
+            # for a high-integrity app that the interactive worker observed. The
+            # exact permit is independently verified against a pinned handle in
+            # the review window. Keep "unknown" until exit is observed locally.
+            if ($row.state -in 'present','unknown' -and $app.state -eq 'present') {
+                $row.approved = [RdpTest.Activity]::Approved($id,$a.session,$app.pid,$app.created)
+                if ($Stop -and $row.approved) {
+                    $row.lastRequestAt = [DateTime]::UtcNow.ToString('o')
+                    $row.response = [RdpTest.Activity]::Request($id,$a.session,$app.pid,$app.created)
+                    if ($row.response -ne 'acknowledged') { $unconfirmed++ }
+                    $row.state = Get-RdpAppState $app $a.session
+                    $row.approved = $false
+                    $changed = $true
+                }
+            }
+            if ($row.state -in 'exited','replaced') { $row.exitObservedAt = [DateTime]::UtcNow.ToString('o') }
+        }
+        if (!$prior -or $prior.state -ne $row.state -or $prior.approved -ne $row.approved) { $changed=$true }
+        $apps += [pscustomobject]$row
+    }
+    $cleanup = [ordered]@{id=$id;session=$a.session;rootPid=$a.rootPid;apps=$apps
+        unconfirmed=$unconfirmed
+        remaining=@($apps | Where-Object state -eq 'present').Count
+        unknown=@($apps | Where-Object state -eq 'unknown').Count;observationError=$a.observationError}
+    if ($changed) {
+        try { Write-RdpJson $receipt $cleanup -Replace:([bool]$last) }
+        catch { $cleanup.recordError = $_.Exception.Message }
+    }
+    return [pscustomobject]$cleanup
+}
+
 function Get-RdpJobArtifacts {
     param([string]$Output, [string[]]$Names)
     if ([IO.File]::GetAttributes($Output) -band [IO.FileAttributes]::ReparsePoint) { throw 'Artifact output directory is a reparse point.' }
@@ -368,6 +478,7 @@ function New-RdpObservedFailure($Started, [string]$JobDirectory, [string]$Source
     $record = [ordered]@{}
     foreach ($field in $Started.PSObject.Properties) { $record[$field.Name] = $field.Value }
     $record.Remove('declaredArtifacts')
+    $record.activity = Read-RdpActivity $Started $JobDirectory
     $record.state = 'environmentFailed'
     $record.exitCode = 1
     $record.reason = $reason
@@ -427,6 +538,8 @@ function Get-RdpStatus($Config, $Request, [string]$Inbox, [string]$SubmitterSid)
         Assert-RdpRecordBinding $started $Request $SubmitterSid
         if ($started.state -cne 'running' -or $null -ne $started.exitCode) { throw 'Invalid worker start record.' }
         $status.state = 'running'
+        $status.workerPid = $started.workerPid
+        $status.activity = Read-RdpActivity $started $dir
     }
     $receipt = Join-Path $Inbox ($Request.id + '.dispatch.json')
     $inboxPath = Join-Path $Inbox ($Request.id + '.recovered.json')

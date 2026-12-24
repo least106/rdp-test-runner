@@ -102,6 +102,7 @@ switch ($Mode) {
     }
     fail { exit 19 }
     numerical { exit 740 }
+    control { exit -1073741510 }
     cancel { [IO.File]::WriteAllText($env:FIXTURE_CANCEL,''); Start-Sleep 20 }
     disconnect { [IO.File]::WriteAllText((Join-Path $env:RDP_TEST_OUTPUT 'disconnect'),''); Start-Sleep 20 }
     hang { Start-Sleep 20 }
@@ -188,7 +189,8 @@ exit 0
     Check 'probe and request replay' {
         New-Submission @{mode='probe';project=$null;suite=$null;snapshot=$null}
         $r = Run-Submitted 'passed'
-        Require ($r.inputDesktop -eq 'Default' -and $null -eq $r.processExitCode) 'Bad probe result.'
+        Require ($r.inputDesktop -eq 'Default' -and $null -eq $r.processExitCode -and
+            $r.workerConsole -eq 'unrelated') 'Bad probe result or attempted console change in a simulated RDP.'
         $original = [IO.File]::ReadAllText("$root\jobs\$script:job\result.json")
         Reject { Invoke-RdpWorker $config $script:job } '*claimed*'
         Require ($original -ceq [IO.File]::ReadAllText("$root\jobs\$script:job\result.json")) 'Replay changed a finished result.'
@@ -293,6 +295,30 @@ exit 0
         }
         Require ([IO.File]::ReadAllText("$root\jobs\$script:job\output\report.txt") -ceq $script:job) 'Wrong job artifact.'
     }
+    Check 'root exit evidence survives control codes, cancellation races and normal completion' {
+        $fixtureState = 'control'
+        New-Submission; $r = Run-Submitted 'testFailed'
+        $a = Read-RdpJson "$root\jobs\$script:job\activity.json"
+        Require ($a.rootPid -gt 0 -and $a.rootPid -eq $r.activity.rootPid -and $a.id -ceq $script:job -and
+            $a.rootStartedAt -and $a.rootExitedAt -and $a.workerPid -eq $PID -and $a.exitSource -eq 'controlExitCode' -and
+            $a.rootExitCode -eq -1073741510 -and !$a.rootTerminationRequested -and !$a.observationError) 'Control exit was guessed or lost.'
+        $fixtureState = 'ok'
+        New-Submission; $r = Run-Submitted 'passed'
+        Require ($r.activity.exitSource -eq 'processExit' -and !$r.activity.interactive -and
+            !$r.activity.externalProcesses.Count -and !$r.activity.observationError) 'Unexpected external tracking.'
+    }
+    Check 'interactive manual app observations do not hold the next job or leak into its results' {
+        function Get-RdpVisibleApps($Process,$Session,$Since) {
+            if ($Session -ne $workerSession -or $Since -le 0) { throw 'Wrong app observation scope.' }
+            [pscustomobject]@{pid=5678;image='sample.exe';created='133721017654321000';state='present';exitObservedAt=$null}
+        }
+        function Get-RdpAppState { 'present' }
+        New-Submission @{managed=$false;interactive=$true}; $r = Run-Submitted 'passed'
+        Require ($r.activity.externalProcesses.Count -eq 1 -and $r.activity.externalProcesses[0].pid -eq 5678 -and
+            !$r.activity.observationError -and $r.activity.externalProcesses[0].state -eq 'present') "Observation lost: $($r.activity | ConvertTo-Json -Compress)"
+        New-Submission; $next = Run-Submitted 'passed'
+        Require ($next.id -ne $r.id -and !$next.activity.externalProcesses.Count) 'Observation crossed job boundaries.'
+    }
     Check 'missing declared artifact fails an otherwise successful process' {
         $fixtureState = 'missing'
         New-Submission; $r = Run-Submitted 'testFailed'
@@ -302,6 +328,7 @@ exit 0
         $fixtureState = 'cancel'
         New-Submission; $r = Run-Submitted 'cancelled'
         Require ($r.exitCode -eq 125 -and $r.processExitCode -eq 125 -and $r.artifacts[0].present) "Running cancellation evidence lost: $($r | ConvertTo-Json -Compress)"
+        Require ($r.activity.exitSource -eq 'runnerTerminationRequested' -and $r.activity.treeTerminationReason -eq 'userCancelled') 'Runner cancellation not recorded.'
         $fixtureState = 'disconnect'
         New-Submission; $r = Run-Submitted 'environmentFailed'
         Require ($r.error -like '*No eligible*' -and $r.processExitCode -eq 1 -and $r.artifacts[0].present) 'Lost desktop was ignored.'
@@ -311,6 +338,7 @@ exit 0
         $fixtureState = 'cancelling'
         New-Submission; $r = Run-Submitted 'cancelled'
         Require ($r.reason -eq 'userCancelled' -and $r.exitCode -eq 125 -and $r.processExitCode -eq 0) 'Lost cancellation or child exit code.'
+        Require ($r.activity.exitSource -eq 'processExit' -and !$r.activity.rootTerminationRequested) 'Already exited app attributed to runner.'
         $fixtureState = 'late'; $clockSeconds = 2
         New-Submission; $r = Run-Submitted 'timedOut'
         Require ($r.reason -eq 'runtimeTimeout' -and $r.exitCode -eq 124 -and $r.processExitCode -eq 0) 'Lost timeout or child exit code.'

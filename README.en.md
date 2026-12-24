@@ -8,7 +8,7 @@ Run Windows GUI tests in another active RDP session **on the same machine**. Kee
 
 ## Requirements
 
-**v0.2.7** can create an isolated desktop on demand from the local console. Use Windows PowerShell 5.1, the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
+**v0.2.8** can create an isolated desktop on demand from the local console. Use Windows PowerShell 5.1, the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
 
 Only register trusted test programs. Sessions separate desktop input. Accounts can still share files and audio hardware, so configure silent playback in the suite and use different accounts for different trust levels.
 
@@ -57,9 +57,19 @@ Expect `passed` and exit code 0 for the probe. A new project list is empty. If s
 - Installation builds a small local .NET Framework viewer on a non-input Win32 desktop. `desktop` reports its `viewerPid` and `shell`. Windows may ignore the per-connection start program. With `system`, Explorer and its startup apps may still run. Even with `minimal`, scheduled logon tasks can fire. Test programs run in a separate RDP session.
 - After the last job, a managed child logs off after about 60 seconds of inactivity. Use `-Action release` for early cleanup. Keep unsaved work out of that desktop. Existing external sessions are left connected. Their clients control pointer synchronization.
 - If single sign-on fails with error 2055 or login times out, check the local policy. If permitted, use **Control Panel → Credential Manager → Windows Credentials → Add a generic credential**. Enter `rdp-test-runner/localhost` as the address, the exact output of `whoami` as the username, and the Windows account password in that local dialog. A PIN will not work. The local child viewer uses this optional entry only for the current account. Other software running as the same user may read a generic credential. Delete the entry in Credential Manager to revoke it. Never put secrets into chats, command lines, manifests or logs.
-- To upgrade from a stock v0.1.0 or v0.2.0–v0.2.6 installation, wait for jobs and the managed desktop to finish, extract the ZIP into a fresh directory and run `& "$kit\scripts\runner\Update-Runner.ps1" -InstallRoot $runner` from the new kit. Update both the Skill and the worker for v0.2.7 notifications. Keep the task, configuration and snapshots. Move the old Skill outside the skills directory before installing the new one.
+- To upgrade from a stock v0.1.0 or v0.2.0–v0.2.7 installation, wait for jobs and the managed desktop to finish, extract the ZIP into a fresh directory and run `& "$kit\scripts\runner\Update-Runner.ps1" -InstallRoot $runner` from the new kit. Update both the Skill and the worker. By default the upgrade keeps your existing scheduled action, configuration and snapshots. Move the old Skill outside the skills directory before installing the new one.
 
 Each worker serializes access to the test desktop across installations. To coordinate with another tool using exclusive file locking, pass its existing local `.lock` file to `-SharedLockFile` during installation. The worker opens it read-only and exclusively for the job. A missing or inaccessible file blocks execution.
+
+### Run the worker without a console
+
+New installations use `RdpDesktop.exe --worker` to launch PowerShell without allocating a console. Application windows remain visible on the test desktop. Older installations detach the worker from its own console after validation, so a terminal may still flash.
+
+To switch an existing installation, wait for the queue and managed desktop to finish, close the exit review window and back up the scheduled task definition and permissions. An authorized operator can run the command below from the new kit. Use `-WorkerHost Legacy` to restore the original action. Check the next probe for `workerConsole=none`. A value of `detached` indicates an existing console.
+
+~~~powershell
+& "$kit\scripts\runner\Update-Runner.ps1" -InstallRoot $runner -WorkerHost Windowless
+~~~
 
 ## Try the sample
 
@@ -134,6 +144,18 @@ After the operator confirms readiness, use `-Action probe -SessionId $session -W
 
 When `dispatched=false`, use the returned JSON and `status` instead of looking for worker files. Check `stage` and `reason`. A native launch error (`nativeErrorCode`, e.g. 740 for elevation) is separate from the test's own `processExitCode`. Loss of access to the input desktop alone cannot identify a UAC prompt.
 
+## Review external apps and request an exit
+
+The worker records root process identity, start and exit times, exit codes and termination requests in `activity.json`. A control exit code alone cannot identify who closed a window. For an `interactive` test running in a dedicated external RDP, the worker also samples newly visible processes outside its job. Short-lived, pre-existing or headless apps may be absent. An observation alone does not establish ownership.
+
+The next queued job can start when the test finishes. Look up the original ID with `-Action status -JobId $id` to check `cleanup.apps`. Later observations preserve the original result. The first observed disappearance can be later than the actual exit.
+
+1. Only use trusted local builds and installation directories. In the **same-account dedicated RDP**, the operator may manually run `RdpCleanup.exe` as administrator and confirm UAC. Enter the original job ID and check the actual path and PID of each app before selecting it. All boxes start unchecked.
+2. Grant only the selected instances. Forced termination can discard unsaved work. The window holds one permit per selected instance for up to ten minutes. Closing it revokes the permits. Replacements and unselected children receive no authority. The tool rejects critical and protected processes, system paths, other accounts, the shell and other sensitive components. Other local applications running as the same user may also request an active permit.
+3. From the original limited session, use `& $entry -Action stop -JobId $id`, then check `status`. Exit code 4 indicates a remaining app, an observation error or an unconfirmed request. `acknowledged` means the review window confirmed termination. A successful cleanup is independent of the test result. Use `cancel` for the worker's own job tree.
+
+Windows may deny the limited dispatcher's cross-session process query. The status then keeps `state=unknown`. A separate `approved=true` indicates a live permit for the original job, session, PID and creation time. The review window verifies the pinned process again. After an acknowledgement, recheck status for the observed exit. Never repeat the stop request on the basis of an unknown state.
+
 ## Share one desktop across projects
 
 Use the same installation and Windows submitting account for all projects. The queue admits probes, runs, resumed tests, refreshes and integrated legacy dispatchers in FIFO order. Check `& $entry -Action queue` for position, project, suite and age. The first item may be waiting for an external lock. Separate installations or accounts retain mutual exclusion without shared ordering.
@@ -144,7 +166,7 @@ Only contention starts a temporary hidden PowerShell coordinator. It exits after
 
 ## Retrieve results
 
-The v0.2.7 Skill can wait for a job while Codex continues other work. Hosts with background notifications can deliver the result to the active turn. A finished turn stays closed. With PowerShell, the command returns the receipt directly.
+Since v0.2.7 the Skill can wait for a job while Codex continues other work. Hosts with background notifications can deliver the result to the active turn. A finished turn stays closed. With PowerShell, the command returns the receipt directly.
 
 ~~~powershell
 & $entry -Action wait -JobId $job.id

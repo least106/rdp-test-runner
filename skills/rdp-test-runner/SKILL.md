@@ -7,6 +7,13 @@ description: "在 Windows 本机按需创建或复用独立 RDP 子会话，为�
 
 只从用户的工作会话调度。用本 Skill 目录中的 `scripts/Invoke-RdpTest.ps1`，下文以 `$entry` 表示它的绝对路径。使用 Windows PowerShell 5.1。保留项目的静音设置，禁止在工作桌面直接启动测试、点击、切换焦点或播放声音。
 
+## 退出、残留与授权
+
+- v0.2.8 起，按原 ID 查 `status`。`activity` 保留主进程 PID、起止时间、退出码和执行器终止请求。控制台退出码不能证明谁关了窗口。执行器丢失时保留最后观测，不猜测通过。
+- 交互用例还要看 `cleanup.apps`、`remaining`、`unknown` 和记录错误。外部程序只是本次新观察到的窗口，可能属于其他操作。报告残留，允许队列继续。禁止按名称、PID、窗口或下一任务清理。
+- 只在用户要求清理本次应用、本人已在[专用 RDP 勾选实例](references/setup.md#本次退出授权)、原 ID 显示有效授权时运行 `powershell.exe -NoProfile -NonInteractive -File $entry -Action stop -JobId $id`。该请求会强制结束所有已勾选且仍有效的实例。不得自行打开授权窗口、代点确认、修改保护规则或用其他办法提权。无授权或被保护时只报告。
+- `stop` 不取消任务。再次核对原 ID 的 `status`。跨会话查询管理员程序可能返回 `state=unknown`，只有 `approved=true` 表示当前存在针对该实例的退出授权。`response=acknowledged` 后不要重复发送请求。退出码 4 表示仍有残留、未知状态或记录错误，0 只代表已知列表无残留。测试是否通过仍看终态回执。
+
 ## 先检查套件
 
 ~~~powershell

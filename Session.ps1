@@ -36,6 +36,25 @@ namespace RdpTest {
         private static extern void WTSFreeMemory(IntPtr data);
         [DllImport("kernel32.dll", ExactSpelling=true)]
         private static extern uint WTSGetActiveConsoleSessionId();
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetConsoleWindow();
+        [DllImport("kernel32.dll", SetLastError=true)]
+        private static extern bool FreeConsole();
+        public static string WorkerConsole(string script, string id, int session) {
+            // Only detach the calling dedicated worker. Never close a console window,
+            // signal a process group or alter the terminal settings of the account.
+            if (session <= 0 || session == ConsoleSessionId() ||
+                System.Diagnostics.Process.GetCurrentProcess().SessionId != session) return "unrelated";
+            if (GetConsoleWindow() == IntPtr.Zero) return "none";
+            string[] args = Environment.GetCommandLineArgs();
+            string[] expected = { "-NoProfile","-WindowStyle","Hidden","-NonInteractive","-ExecutionPolicy",
+                                  "Bypass","-File",script,"-JobId",id };
+            if (args.Length != expected.Length + 1) return "attached";
+            for (int i=0; i<expected.Length; i++)
+                if (!String.Equals(args[i+1],expected[i],StringComparison.OrdinalIgnoreCase)) return "attached";
+            if (!FreeConsole()) return "detachFailed";
+            return GetConsoleWindow() == IntPtr.Zero ? "detached" : "attached";
+        }
         [DllImport("user32.dll", SetLastError=true)]
         private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
         [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]

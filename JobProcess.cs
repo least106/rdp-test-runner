@@ -23,6 +23,41 @@ namespace RdpTest
         private SafeFileHandle process;
         public int RootProcessId { get; private set; }
 
+        [DllImport("kernel32.dll", SetLastError=true)]
+        static extern bool GetProcessTimes(SafeFileHandle handle, out long created, out long exited, out long kernel, out long user);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        static extern bool IsProcessInJob(SafeFileHandle handle, SafeFileHandle job, out bool member);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        static extern SafeFileHandle OpenProcess(uint rights, bool inherit, int id);
+
+        public bool IsOutsideJob(int id, long instance)
+        {
+            using (var handle = OpenProcess(0x1000, false, id)) {
+                bool member;
+                long created, exited, kernel, user;
+                return !handle.IsInvalid && GetProcessTimes(handle,out created,out exited,out kernel,out user) &&
+                    created == instance && exited == 0 && IsProcessInJob(handle, job, out member) && !member;
+            }
+        }
+
+        public string RootTime(bool exit)
+        {
+            long created, exited, kernel, user;
+            if (!GetProcessTimes(process, out created, out exited, out kernel, out user))
+                throw Native.Error("GetProcessTimes(root process)");
+            long value = exit ? exited : created;
+            return value == 0 ? null : DateTime.FromFileTimeUtc(value).ToString("o");
+        }
+
+        public bool RootExited {
+            get {
+                uint wait = Native.WaitForSingleObject(process, 0);
+                if (wait == 258) return false;
+                if (wait != 0) throw Native.Error("WaitForSingleObject(root process)");
+                return true;
+            }
+        }
+
         private JobProcess(SafeFileHandle jobHandle)
         {
             job = jobHandle;

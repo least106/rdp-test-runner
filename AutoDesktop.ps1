@@ -1,6 +1,6 @@
 #requires -Version 5.1
 # CLI and provisioning helpers. The private viewer runs in a separate .NET process.
-function New-RdpDesktopBinary([string]$Destination) {
+function New-RdpDesktopBinary([string]$Destination,[switch]$ExitReview) {
     if ([IO.File]::Exists($Destination)) { throw "Refusing to overwrite $Destination" }
     . "$PSScriptRoot\Session.ps1"
     $provider = [Microsoft.CSharp.CSharpCodeProvider]::new()
@@ -11,14 +11,14 @@ function New-RdpDesktopBinary([string]$Destination) {
     $settings.ReferencedAssemblies.AddRange([string[]]@('System.dll','System.Core.dll','System.Drawing.dll',
         'System.Windows.Forms.dll','System.Runtime.Serialization.dll','System.Xml.dll'))
     try {
-        $sources = [string[]]@((Get-IsolatedTestSessionSource),[IO.File]::ReadAllText("$PSScriptRoot\DesktopHost.cs"),
-            [IO.File]::ReadAllText("$PSScriptRoot\HostMain.cs"))
+        $files = if ($ExitReview) { 'ProcessActivity.cs','ExitReview.cs' } else { 'DesktopHost.cs','HostMain.cs' }
+        $sources = [string[]]@((Get-IsolatedTestSessionSource); foreach ($file in $files) { [IO.File]::ReadAllText("$PSScriptRoot\$file") })
         $built = $provider.CompileAssemblyFromSource($settings,$sources)
         if ($built.NativeCompilerReturnValue -ne 0) { throw ($built.Output -join [Environment]::NewLine) }
     } finally { $provider.Dispose() }
 }
 
-function Get-RdpTask($Config) {
+function Get-RdpTask($Config,[string]$Root=$PSScriptRoot) {
     $service = New-Object -ComObject Schedule.Service
     $service.Connect()
     $task = $service.GetFolder('\').GetTask($Config.taskName)
@@ -30,8 +30,7 @@ function Get-RdpTask($Config) {
         $definition.Principal.RunLevel -ne 0 -or $definition.Principal.LogonType -ne 3 -or
         (Get-RdpSid $principalId) -ne $Config.targetSid -or
         $definition.Settings.MultipleInstances -ne 0 -or $definition.Triggers.Count -ne 0 -or $definition.Actions.Count -ne 1 -or
-        $action.Type -ne 0 -or $action.Path -ne (Get-RdpPowerShell) -or $action.WorkingDirectory -ne $PSScriptRoot -or
-        $action.Arguments -cne (Get-RdpActionArguments $PSScriptRoot)) {
+        !(Test-RdpWorkerAction $action $Root)) {
         throw 'Registered task does not match the installed least-privilege worker.'
     }
     return $task
