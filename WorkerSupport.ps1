@@ -210,6 +210,22 @@ function Get-RdpVisibleApps($Process, [int]$Session, [long]$Since) {
     }
 }
 
+function Show-RdpCleanupNotice($Context) {
+    if ($Context.Identity.Session -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or
+        $Context.Identity.Elevated -or $Context.Request.managed -or !$Context.Result.interactive -or
+        $Context.SubmitterSid -ne $Context.Identity.UserSid) { throw 'Invalid notice target.' }
+    $null = Assert-RdpLiveDesktop $Context.Request $Context.JobId $Context.Identity $Context.SubmitterSid
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = Join-Path $PSScriptRoot 'RdpCleanup.exe'
+    $start.Arguments = '--notice'
+    $start.EnvironmentVariables['RDP_TEST_NOTICE_JOB'] = $Context.JobId
+    $start.WorkingDirectory = $PSScriptRoot
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $child = [Diagnostics.Process]::Start($start)
+    $child.Dispose()
+}
+
 function Update-RdpActivity($Context,$Process,[switch]$Publish,[switch]$Scan) {
     $a = $Context.Result.activity
     if (!$a) { return }
@@ -243,6 +259,16 @@ function Update-RdpActivity($Context,$Process,[switch]$Publish,[switch]$Scan) {
         if ($changed) {
             $a.observedAt = [DateTime]::UtcNow.ToString('o')
             Write-RdpJson $Context.ActivityPath $a -Replace:([IO.File]::Exists($Context.ActivityPath))
+            if ($Context.Request.promptForCleanup -and !$Context.Result.cleanupNotice -and
+                @($a.externalProcesses | Where-Object state -eq 'present').Count) {
+                try {
+                    Show-RdpCleanupNotice $Context
+                    $Context.Result.cleanupNotice = 'launched'
+                } catch {
+                    $Context.Result.cleanupNotice = 'unavailable'
+                    $Context.Result.cleanupNoticeError = $_.Exception.GetBaseException().Message
+                }
+            }
         }
     } catch {
         # A lost diagnostic must never strand a job or turn a nonzero process exit into success.
@@ -415,6 +441,12 @@ function Invoke-RdpWorker {
         }
         $result.managed = $request.managed -is [bool] -and $request.managed
         $result.interactive = $request.interactive -is [bool] -and $request.interactive -and !$result.managed
+        if ($request.PSObject.Properties['promptForCleanup'] -and
+            ($request.promptForCleanup -isnot [bool] -or !$request.promptForCleanup -or
+             $request.mode -cne 'run' -or !$result.interactive -or $request.managed -isnot [bool] -or
+             $identity.UserSid -ne $submission.Sid -or $request.requireAutoApproval)) {
+            throw 'Cleanup notices require a dedicated same-account interactive test.'
+        }
         foreach ($field in @('mode','originSessionId','project','suite','snapshot')) { $result[$field] = $request.$field }
         $requestedAt = ConvertTo-RdpTime $request.requestedAt
         $result.requestedAt = $requestedAt.ToString('o')

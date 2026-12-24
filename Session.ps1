@@ -84,6 +84,17 @@ namespace RdpTest {
             }
             return data;
         }
+        public static long LogonTime(int session) {
+            int size;
+            IntPtr data = Read(session, 24, out size); // WTSSessionInfo / WTSINFOW
+            try {
+                if (size != 216 || Marshal.ReadInt32(data,4) != session)
+                    throw new InvalidOperationException("Unexpected WTS session record.");
+                long stamp = Marshal.ReadInt64(data,size-16);
+                if (stamp <= 0) throw new InvalidOperationException("Unknown session logon time.");
+                return stamp;
+            } finally { WTSFreeMemory(data); }
+        }
         private static string ReadString(int session, int information) {
             int bytes; IntPtr data = Read(session, information, out bytes);
             try {

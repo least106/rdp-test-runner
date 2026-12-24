@@ -52,6 +52,8 @@ function Get-RdpLiveHost($Path) { if (Test-Path -LiteralPath $Path) { [pscustomo
     $null = & "$lab\Register-Project.ps1" -Manifest $manifest -Submitter $sid
     $select = @('--project','permission-check-023','--suite')
     $report = Invoke-TestCli (@('inspect') + $select + 'admin') 0
+    Invoke-TestCli (@('run') + $select + @('native','--cleanup','prompt')) 1 '*interactive session*'
+    Invoke-TestCli (@('run') + $select + @('native','--mode','interactive','--session','3','--cleanup','wrong')) 1 '*interactive session*'
     Require ($report.requirements.executionLevel -ceq 'requireAdministrator' -and $report.recommendedMode -eq 'unsupported' -and
         !(Get-ChildItem -LiteralPath $inbox)) 'Inspection missed the manifest or wrote a job.'
     foreach ($suite in 'admin','declared') {
@@ -82,9 +84,9 @@ function Get-RdpLiveHost($Path) { if (Test-Path -LiteralPath $Path) { [pscustomo
     [IO.File]::WriteAllText("$lab\viewer",'managed')
     Invoke-TestCli @('resume',$r.id,'--session','3') 1 '*visible dedicated*'
     [IO.File]::Delete("$lab\viewer")
-    $resumed = Invoke-TestCli @('resume',$r.id,'--session','3','--wait','0') 0
+    $resumed = Invoke-TestCli @('resume',$r.id,'--session','3','--wait','0','--cleanup','prompt') 0
     $request = Read-RdpJson "$inbox\$($r.id).json"
-    Require ($resumed.id -eq $r.id -and $resumed.state -eq 'queued' -and $request.interactive -and !$request.managed -and
+    Require ($resumed.id -eq $r.id -and $resumed.state -eq 'queued' -and $request.interactive -and !$request.managed -and $request.promptForCleanup -and
         $request.targetSessionId -eq 3 -and $request.snapshot -eq $r.snapshot -and $request.mode -eq 'run') 'Resume binding changed.'
     Invoke-TestCli @('resume',$r.id,'--session','3') 1 '*not waiting*'
     'PASS resume binds the explicit external session once and never accepts replacement parameters'

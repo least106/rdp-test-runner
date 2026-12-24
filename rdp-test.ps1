@@ -52,7 +52,7 @@ function Write-RdpIntakeStatus($Record,$Inbox) {
 try {
     $command = $args[0]
     if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel','stop','drain') {
-        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N | status ID | cancel ID | stop ID'
+        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--cleanup prompt] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--cleanup prompt] | status ID | cancel ID | stop ID'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -147,7 +147,7 @@ try {
     $pending = $null
     $first = 1
     $allowed = @('--session','--wait','--desktop','--request-id')
-    if ($command -eq 'run') { $allowed += @('--project','--suite','--set','--mode','--approval') }
+    if ($command -eq 'run') { $allowed += @('--project','--suite','--set','--mode','--approval','--cleanup') }
     if ($command -eq 'refresh') { $allowed = @('--project','--suite') }
     if ($command -eq 'inspect') { $allowed = @('--project','--suite','--set') }
     if ($command -eq 'resume') {
@@ -160,7 +160,7 @@ try {
             throw 'Job is not waiting in this origin session.'
         }
         $first = 2
-        $allowed = @('--session','--wait')
+        $allowed = @('--session','--wait','--cleanup')
     }
     for ($i=$first; $i -lt $args.Count; $i+=2) {
         $key = $args[$i]
@@ -216,6 +216,11 @@ try {
         $mode = 'interactive'
         $command = 'run'
     }
+    $promptForCleanup=$options.ContainsKey('--cleanup')
+    if ($promptForCleanup -and ($options['--cleanup'] -cne 'prompt' -or $session -le 0 -or
+        $mode -cne 'interactive' -or $identity.UserSid -ne $config.targetSid)) {
+        throw '--cleanup prompt requires an explicit same-account interactive session.'
+    }
     $managedOnly = $options['--desktop'] -eq 'managed' -or (!$options.ContainsKey('--desktop') -and $session -eq -1)
     if ($managedOnly -and $session -ne -1) { throw 'Cannot combine --desktop managed with --session.' }
     $project = $null
@@ -262,6 +267,7 @@ try {
             if ($pending) { throw 'Requirements changed while waiting. Cancel and resubmit.' }
             $id=if ($keyId) { $keyId } else { [guid]::NewGuid().ToString('N') }
             if ($keyId) { $intent=Get-RdpIntent @($identity.Session,$command,$project,$suite,$snapshot,$mode,$session,$options['--desktop'],$guarded,$block,([pscustomobject]$overrides)) }
+            if ($keyId -and $promptForCleanup) { $intent=Get-RdpIntent @($intent,'cleanup-prompt') }
             $record = [ordered]@{id=$id;intent=$intent;reason=$block;autoApproval=$approval;project=$project;suite=$suite;snapshot=$snapshot;requirements=$requirements
                 submitterSid=$identity.UserSid;originSessionId=$identity.Session;overrides=[pscustomobject]$overrides;created=[DateTime]::UtcNow.ToString('o')}
             $gate=Enter-RdpLifecycle
@@ -286,6 +292,7 @@ try {
         if ($keyId) {
             $intent=Get-RdpIntent @($identity.Session,$command,$project,$suite,$snapshot,$mode,
                 $session,$options['--desktop'],$approvalId,$guarded,([pscustomobject]$overrides))
+            if ($promptForCleanup) { $intent=Get-RdpIntent @($intent,'cleanup-prompt') }
             $known=if ([IO.File]::Exists("$inbox\$id.json")) { Read-RdpJson "$inbox\$id.json" }
                 elseif ([IO.File]::Exists("$inbox\$id.turn.json")) { (Read-RdpJson "$inbox\$id.turn.json").request }
                 elseif ([IO.File]::Exists("$inbox\$id.queue-end.json")) { Read-RdpJson "$inbox\$id.queue-end.json" }
@@ -322,6 +329,7 @@ try {
             $request = [pscustomobject]@{version=1;id=$id;mode=$command;originSessionId=$identity.Session;targetSessionId=$target.Id
                 targetUserSid=$target.UserSid;targetAccount=$target.Account;allowCurrent=$false;project=$project;suite=$suite
                 snapshot=$snapshot;requireAutoApproval=$guarded;approvalId=$approvalId;interactive=$interactive;managed=$managed;ownerToken=$ownerToken;overrides=[pscustomobject]$overrides;intent=$intent;requestedAt=$null}
+            if ($promptForCleanup) { $request | Add-Member NoteProperty promptForCleanup $true }
             Add-RdpSubmission $config $identity $inbox $request $task
         }
     } finally { Exit-RdpLifecycle $gate }

@@ -9,6 +9,7 @@ param(
     [ValidateSet('auto','interactive','assisted')][string]$Mode,
     [switch]$ExistingOnly,
     [switch]$RequireAutoApproval,
+    [switch]$PromptForCleanup,
     [ValidateRange(1,2147483647)][int]$SessionId,
     [ValidatePattern('\A[0-9a-f]{32}\z')][string]$RequestId,
     [ValidateRange(0,86400)][int]$WaitSeconds = 0,
@@ -127,6 +128,12 @@ try {
         $options += @('--approval','auto')
     }
     if ($Action -eq 'resume' -and (!$SessionId -or $ExistingOnly)) { throw 'Resume requires a specific dedicated -SessionId.' }
+    if ($PromptForCleanup) {
+        if (!$SessionId -or ($Action -ne 'resume' -and ($Action -ne 'run' -or $Mode -ne 'interactive'))) {
+            throw '-PromptForCleanup requires a visible -SessionId with -Action run -Mode interactive or -Action resume.'
+        }
+        $options += @('--cleanup','prompt')
+    }
     if ($Action -in 'probe','run','resume') {
         if ($SessionId) {
             if ($SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId) {

@@ -9,6 +9,8 @@ description: "在 Windows 本机按需创建或复用独立 RDP 子会话，为�
 
 ## 退出、残留与授权
 
+- 从 v0.2.9 起，用户希望收到退出授权提醒时，在同账号可见专用会话的 `run -Mode interactive -SessionId` 或 `resume -SessionId` 命令中加 `-PromptForCleanup`。提示由普通权限执行器在测试 RDP 内显示一次，只有本人点击才会请求 UAC。不要自行启动授权程序、操作提示或确认 UAC。
+- 用户也能在测试 RDP 内双击 `RdpCleanup.exe`。窗口按当前登录自动列出运行中任务和历史残留，无需用户粘贴 ID。请说明要核对的项目、用例和程序，AI 自己保留每个原始任务 ID。勾选多个任务时，仍应按各自的 ID 分别核对和请求结束。
 - v0.2.8 起，按原 ID 查 `status`。`activity` 保留主进程 PID、起止时间、退出码和执行器终止请求。控制台退出码不能证明谁关了窗口。执行器丢失时保留最后观测，不猜测通过。
 - 交互用例还要看 `cleanup.apps`、`remaining`、`unknown` 和记录错误。外部程序只是本次新观察到的窗口，可能属于其他操作。报告残留，允许队列继续。禁止按名称、PID、窗口或下一任务清理。
 - 只在用户要求清理本次应用、本人已在[专用 RDP 勾选实例](references/setup.md#本次退出授权)、原 ID 显示有效授权时运行 `powershell.exe -NoProfile -NonInteractive -File $entry -Action stop -JobId $id`。该请求会强制结束所有已勾选且仍有效的实例。不得自行打开授权窗口、代点确认、修改保护规则或用其他办法提权。无授权或被保护时只报告。

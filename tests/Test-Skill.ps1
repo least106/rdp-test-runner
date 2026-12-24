@@ -84,6 +84,10 @@ exit 0
         ($run + @('-RequireAutoApproval','-SessionId',"$($here+1)")),
         ($run + @('-RequireAutoApproval','-ExistingOnly')),
         @('-Action','probe','-RequireAutoApproval'),
+        @('-Action','probe','-PromptForCleanup'),
+        ($run + @('-PromptForCleanup')),
+        ($run + @('-Mode','interactive','-PromptForCleanup')),
+        ($run + @('-Mode','auto','-PromptForCleanup')),
         @('-Action','refresh','-Project','test','-Suite','normal'),
         @('-Action','refresh','-Manifest',"$runner\runner.json",'-Suite','normal','-Mode','interactive'),
         @('-Action','refresh','-Manifest',"$runner\runner.json",'-Suite','normal','-SessionId','7'),
@@ -141,6 +145,10 @@ exit 0
     }
     $reply = Call-Entry @('-Action','resume','-JobId',$id,'-SessionId',"$remote",'-WaitSeconds','12') 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "resume $id --session $remote --wait 12") 'Resume selection changed.'
+    $reply = Call-Entry ($run + @('-Mode','interactive','-SessionId',"$remote",'-PromptForCleanup')) 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "run --project example --suite smoke --mode interactive --cleanup prompt --session $remote --wait 0") 'Missing opt-in notice.'
+    $reply = Call-Entry @('-Action','resume','-JobId',$id,'-SessionId',"$remote",'-PromptForCleanup') 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "resume $id --cleanup prompt --session $remote --wait 0") 'Resume dropped the notice.'
     'PASS inspection, mode and resume select a closed action and forward no unrelated flags'
     $reply = Call-Entry @('-Action','probe','-SessionId',"$remote",'-WaitSeconds','4','-InstallRoot',$runner) 3 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "probe --session $remote --wait 4") 'Probe options changed.'

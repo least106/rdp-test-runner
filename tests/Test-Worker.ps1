@@ -308,6 +308,8 @@ exit 0
             !$r.activity.externalProcesses.Count -and !$r.activity.observationError) 'Unexpected external tracking.'
     }
     Check 'interactive manual app observations do not hold the next job or leak into its results' {
+        $script:notices=0
+        function Show-RdpCleanupNotice { $script:notices++ }
         function Get-RdpVisibleApps($Process,$Session,$Since) {
             if ($Session -ne $workerSession -or $Since -le 0) { throw 'Wrong app observation scope.' }
             [pscustomobject]@{pid=5678;image='sample.exe';created='133721017654321000';state='present';exitObservedAt=$null}
@@ -316,6 +318,16 @@ exit 0
         New-Submission @{managed=$false;interactive=$true}; $r = Run-Submitted 'passed'
         Require ($r.activity.externalProcesses.Count -eq 1 -and $r.activity.externalProcesses[0].pid -eq 5678 -and
             !$r.activity.observationError -and $r.activity.externalProcesses[0].state -eq 'present') "Observation lost: $($r.activity | ConvertTo-Json -Compress)"
+        Require ($script:notices -eq 0) 'Notices must be opt-in.'
+        New-Submission @{managed=$false;interactive=$true;promptForCleanup=$true}
+        $noticed = Run-Submitted 'passed'
+        Require ($script:notices -eq 1 -and $noticed.cleanupNotice -eq 'launched') 'Expected one notice for the interactive job.'
+        foreach ($bad in @(@{managed=$true;interactive=$true},@{managed=$false;interactive=$false},@{managed=$false;interactive=$true;mode='probe'})) {
+            $bad.promptForCleanup=$true
+            New-Submission $bad
+            $refused=Run-Submitted 'environmentFailed'
+            Require (!$refused.processExitCode -and $script:notices -eq 1) 'Unexpected cleanup prompt.'
+        }
         New-Submission; $next = Run-Submitted 'passed'
         Require ($next.id -ne $r.id -and !$next.activity.externalProcesses.Count) 'Observation crossed job boundaries.'
     }

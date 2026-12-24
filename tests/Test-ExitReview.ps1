@@ -32,11 +32,23 @@ using System.Threading;
 namespace RdpTest {
     public static class GuardFixture {
         static void Check(bool value, string message) { if (!value) throw new Exception(message); }
+        public static bool Notify(string root, int session, long logon, string key) {
+            return Catalog.StillRunning(root,key) &&
+                Catalog.Scan(root,WindowsIdentity.GetCurrent().User.Value,session,logon).CanNotify(key);
+        }
+        public static string[] Find(string root, int session, long logon) {
+            var catalog=Catalog.Scan(root,WindowsIdentity.GetCurrent().User.Value,session,logon);
+            var list=new System.Collections.Generic.List<string>();
+            list.Add(catalog.ActiveJobs.ToString());
+            foreach (var row in catalog.Items)
+                list.Add(row.Job.id+" "+(row.Running ? "live" : "old")+" "+row.Title+" "+row.App.pid);
+            return list.ToArray();
+        }
         public static void Verify(string exe) {
             string key=Guid.NewGuid().ToString("N");
-            Check(Review.ValidKey(key) && !Review.ValidKey("") && !Review.ValidKey(key+"1") &&
-                !Review.ValidKey(Guid.Empty.ToString("N")) && !Review.ValidKey("../"+key),
-                "Exit review accepted a missing, invalid or truncated job ID.");
+            Check(Catalog.ValidKey(key) && !Catalog.ValidKey("") && !Catalog.ValidKey(key+"1") &&
+                !Catalog.ValidKey(Guid.Empty.ToString("N")) && !Catalog.ValidKey("../"+key),
+                "Discovery accepted a missing, invalid or truncated job ID.");
             Check(ExitPermit.SafeFlags(true,false,true,0xfffffffe), "Normal protection level rejected.");
             Check(!ExitPermit.SafeFlags(true,true,true,0xfffffffe) &&
                   !ExitPermit.SafeFlags(false,false,true,0xfffffffe) &&
@@ -115,6 +127,55 @@ namespace RdpTest {
     $second=$children[1]
     $null=$first.Handle
     $stamp=[RdpTest.Activity]::Inspect($first.Id,$session)[1]
+    function New-ObservedApp($child,$jobId,[switch]$Finished) {
+        $dir="$lab\state\jobs\$jobId"
+        $null=[IO.Directory]::CreateDirectory($dir)
+        $time=[DateTime]::UtcNow.AddSeconds(-10).ToString('o')
+        $start=@{id=$jobId;session=$session;workerPid=$PID;interactive=$true;managed=$false;originSessionId=($session+1)
+            started=$time;project='test';suite='observe';mode='run';userSid=$identity.UserSid;submitterSid=$identity.UserSid}
+        $app=@{pid=$child.Id;created=[RdpTest.Activity]::Inspect($child.Id,$session)[1];state='present'}
+        $a=@{id=$jobId;session=$session;workerPid=$PID;interactive=$true;rootPid=42;rootStartedAt=$time
+            observedAt=[DateTime]::UtcNow.ToString('o');externalProcesses=@($app)}
+        Write-RdpJson "$dir\started.json" $start
+        Write-RdpJson "$dir\activity.json" $a
+        if ($Finished){Write-RdpJson "$dir\result.json" $start}
+        return $dir
+    }
+    $oldId=[guid]::NewGuid().ToString('N')
+    $active=New-ObservedApp $first $key
+    $done=New-ObservedApp $second $oldId -Finished
+    $claim=[IO.File]::Open("$active\claimed",'CreateNew','Write','None')
+    $logon=[DateTime]::UtcNow.AddMinutes(-1).ToFileTimeUtc()
+    try {
+        $list=[RdpTest.GuardFixture]::Find($lab,$session,$logon)
+        Require ($list.Count -eq 3 -and $list[0] -eq '1' -and $list[1] -ceq "$key live test / observe $($first.Id)" -and
+            $list[2] -ceq "$oldId old test / observe $($second.Id)") "Wrong automatic list: $list"
+        Require ([RdpTest.GuardFixture]::Find($lab,($session+1),$logon).Length -eq 1) 'Listed another desktop.'
+        Require ([RdpTest.GuardFixture]::Find($lab,$session,[DateTime]::UtcNow.ToFileTimeUtc()).Length -eq 1) 'Listed a previous logon.'
+        Require ([RdpTest.GuardFixture]::Notify($lab,$session,$logon,$key)) 'Missing notice for live job.'
+        Require (![RdpTest.GuardFixture]::Notify($lab,$session,$logon,$oldId)) 'Historical task could show a notice.'
+        Require (![RdpTest.GuardFixture]::Notify($lab,$session,$logon,'..')) 'Invalid notice accepted.'
+        $copy=New-ObservedApp $first ([guid]::NewGuid().ToString('N')) -Finished
+        $list=[RdpTest.GuardFixture]::Find($lab,$session,$logon)
+        Require ($list.Length -eq 2 -and $list[1].StartsWith($oldId)) 'Ambiguous job ownership.'
+        $a=Read-RdpJson "$copy\activity.json"
+        $a.externalProcesses[0].created=([long]$stamp+1).ToString()
+        Write-RdpJson "$copy\activity.json" $a -Replace
+        Require ([RdpTest.GuardFixture]::Find($lab,$session,$logon).Length -eq 3) 'PID reuse suppressed the real instance.'
+        $start=Read-RdpJson "$done\started.json"
+        $start.userSid='other'
+        Write-RdpJson "$done\started.json" $start -Replace
+        Require ([RdpTest.GuardFixture]::Find($lab,$session,$logon).Length -eq 2) 'Foreign user appeared.'
+        $start.userSid=$identity.UserSid
+        $start.managed=$true
+        Write-RdpJson "$done\started.json" $start -Replace
+        Require ([RdpTest.GuardFixture]::Find($lab,$session,$logon).Length -eq 2) 'Managed job appeared.'
+        [IO.File]::WriteAllText("$done\started.json",'{')
+        Require ([RdpTest.GuardFixture]::Find($lab,$session,$logon).Length -eq 2) 'Damaged historic job blocked active review.'
+    } finally { $claim.Dispose() }
+    Require (![RdpTest.GuardFixture]::Notify($lab,$session,$logon,$key)) 'Notice outlived its worker.'
+    'PASS notice tracks only the originating interactive job until handoff'
+    'PASS active and residual app discovery checks ownership, session, logon, time, unique instance and broken records'
     $request=[pscustomobject]@{id=$key;targetSessionId=$session;interactive=$true;managed=$false;mode='run'
         originSessionId=$session+1;targetUserSid=$identity.UserSid}
     $app=[pscustomobject]@{pid=$first.Id;created=$stamp;image='SilentFixture.exe';state='present'}
@@ -144,6 +205,7 @@ namespace RdpTest {
     'PASS a denied origin query keeps unknown state and only the exact live, locally verified permit is visible'
     [RdpTest.GuardFixture]::Exercise($key,$session,$first.Id,$second.Id,$stamp)
     Require ($first.WaitForExit(1000) -and $first.ExitCode -eq 125 -and !$second.HasExited) 'Exact-instance termination failed.'
+    Require ([RdpTest.GuardFixture]::Find($lab,$session,$logon).Length -eq 1) 'Exited target still listed.'
     'PASS only the approved silent instance exits; the same-name instance survives and no stale permit remains'
     $record=Get-RdpCleanup $status $request $identity $lab
     $saved=Read-RdpJson "$lab\$key.cleanup.json"

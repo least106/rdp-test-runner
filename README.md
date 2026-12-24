@@ -8,7 +8,7 @@
 
 ## 使用前
 
-- **v0.2.8 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
+- **v0.2.9 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
 - 每台电脑只需配置一次最低权限的按需计划任务。无需常驻服务。使用外部 RDP 时需指定专用测试连接。系统无法自动登录时，可选择[一次性本地配置或手动连接](skills/rdp-test-runner/references/setup.md#windows-要求额外登录时)。
 - 只登记可信的静音测试程序。桌面分离不会隔离同一账号的文件权限或音频设备。不同信任级别的项目应使用独立账号和安装目录。
 
@@ -36,7 +36,7 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 
 ## 2. 每台电脑配置一次执行器
 
-下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。从 v0.2.7 等旧版升级时，请同时更新 Skill 并按说明[升级执行器](skills/rdp-test-runner/references/setup.md#升级执行器)，保留已有的计划任务与项目。
+下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。从 v0.2.8 等旧版升级时，请同时更新 Skill 并按说明[升级执行器](skills/rdp-test-runner/references/setup.md#升级执行器)，保留已有的计划任务与项目。
 
 ~~~powershell
 $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
@@ -56,7 +56,7 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
 ### 无控制台执行器
 
-v0.2.8 新安装通过 `RdpDesktop.exe --worker` 启动执行器，避免为测试脚本打开额外的终端。测试应用自己的窗口照常显示。旧安装升级后保留原动作，执行器会先核验身份再脱离自己的控制台，启动瞬间仍可能闪窗。
+从 v0.2.8 起，新安装通过 `RdpDesktop.exe --worker` 启动执行器，避免为测试脚本打开额外的终端。测试应用自己的窗口照常显示。旧安装升级后保留原动作，执行器会先核验身份再脱离自己的控制台，启动瞬间仍可能闪窗。
 
 要切换旧入口，请等所有任务结束、受管桌面释放，关闭退出授权窗口，备份计划任务定义和权限。由部署者在新版 Skill 目录运行下面的命令。回退时换成 `-WorkerHost Legacy`。更新只接受符合原安装路径、账号及最低权限要求的任务。
 
@@ -208,7 +208,9 @@ Skill 提交默认立即返回任务 ID。保存这个 ID，在同一提交账�
 
 用例结束后，队列继续交接。用 `-Action status -JobId $id` 查看 `cleanup.apps`、剩余数量和未知状态。`result.json` 保留原用例结论。后续退出在查询时另行记录。
 
-需要强制结束手动启动的实例时，先核对本机安装目录和程序可信。**仅在同账号的可见测试 RDP 中**，由本人右键 `RdpCleanup.exe` 以管理员身份运行，确认 UAC，输入原任务 ID，读取任务并核对路径。默认全不选，逐项勾选并授权。强制结束可能丢失未保存的数据。
+**仅在同账号的可见测试 RDP 中**，确认本机安装目录和程序可信后，双击 `RdpCleanup.exe`。检测到候选程序时由本人确认 UAC。授权窗口按本次登录自动列出「运行中」和「历史残留」的程序，无需粘贴任务 ID。任务交接后可点「刷新」。请核对项目、用例、PID 和完整路径，再逐项勾选并授权。默认全不选。强制结束可能丢失未保存的数据。
+
+如需提醒，给 `-Action run -Mode interactive -SessionId $session` 或 `-Action resume -SessionId $session` 加 `-PromptForCleanup`。原生命令行使用 `--cleanup prompt`。首次检测到外部应用后，测试桌面右下角短暂显示一次提示，点击「查看并授权…」才请求 UAC。忽略提示不阻塞队列。无人值守的受管桌面不显示提示。
 
 仅在上述授权有效时，从原提交会话用 `& $entry -Action stop -JobId $id` 请求结束所选实例。已选实例一旦退出或更换，授权不转移。每个实例最多一次，最长十分钟，关闭授权窗口可撤销。其他同账号程序也可能请求使用有效授权。详见[适用范围与保护规则](skills/rdp-test-runner/references/setup.md#本次退出授权)。
 

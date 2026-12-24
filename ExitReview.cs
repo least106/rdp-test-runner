@@ -1,4 +1,4 @@
-// Optional operator UI. No parameters, command interpreter, auto-elevation, service or privileged file writes.
+// Optional operator UI. Only an operator launch or click in the dedicated RDP can request UAC.
 // The dispatcher cannot supply a PID. Only the handles checked by the operator remain open.
 using System;
 using System.Collections.Generic;
@@ -17,7 +17,7 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: AssemblyVersion("0.2.8.0")]
+[assembly: AssemblyVersion("0.2.9.0")]
 namespace RdpTest {
     [DataContract]
     sealed class Seen {
@@ -36,17 +36,21 @@ namespace RdpTest {
         [DataMember] public string submitterSid { get; set; }
         [DataMember] public int originSessionId { get; set; }
         [DataMember] public string mode { get; set; }
+        [DataMember] public string project { get; set; }
+        [DataMember] public string suite { get; set; }
+        [DataMember] public string started { get; set; }
         [DataMember] public string rootStartedAt { get; set; }
         [DataMember] public string observedAt { get; set; }
         [DataMember] public int rootPid { get; set; }
         [DataMember] public Seen[] externalProcesses { get; set; }
 
-        public static Run Read(string id, string leaf) {
-            string path = AppDomain.CurrentDomain.BaseDirectory;
-            foreach (string part in new [] {"state","jobs",Guid.ParseExact(id,"N").ToString("N"),leaf}) {
-                path = Path.Combine(path,part);
-                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) throw new InvalidDataException();
-            }
+        public static string Child(string parent, string name) {
+            string path = Path.Combine(parent,name);
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) throw new InvalidDataException();
+            return path;
+        }
+        public static Run Read(string directory, string leaf) {
+            string path = Child(directory,leaf);
             using (var stream = new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite | FileShare.Delete)) {
                 if (stream.Length > 131072) throw new InvalidDataException();
                 return (Run)new DataContractJsonSerializer(typeof(Run)).ReadObject(stream);
@@ -58,6 +62,105 @@ namespace RdpTest {
                 start.userSid == sid && start.submitterSid == sid && start.mode == "run" &&
                 start.originSessionId > 0 && start.originSessionId != current &&
                 start.interactive && start.managed == false && externalProcesses != null && externalProcesses.Length <= 64;
+        }
+    }
+
+    // Names, times and grouping come from the bound start record. Presence is
+    // always checked against the live process, even for completed jobs.
+    sealed class Candidate {
+        public Run Job;
+        public Seen App;
+        public string Title;
+        public DateTime Started;
+        public bool Running;
+        public string Instance { get { return App.pid + "." + App.created; } }
+        public string Identity { get { return Job.id + "." + Instance; } }
+    }
+
+    sealed class Catalog {
+        public int ActiveJobs, Skipped;
+        public Candidate[] Items = new Candidate[0];
+        public bool CanNotify(string id) {
+            return ValidKey(id) && Items.Any(x=>x.Running && x.Job.id == id);
+        }
+        static bool Name(string text) {
+            return !String.IsNullOrEmpty(text) && text.Length <= 64 && text.All(c =>
+                (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '-' || c == '_');
+        }
+        internal static bool ValidKey(string value) {
+            Guid id;
+            return Guid.TryParseExact(value,"N",out id) && id != Guid.Empty && id.ToString("N") == value;
+        }
+        static bool Running(string path) {
+            if (File.Exists(Path.Combine(path,"result.json"))) return false;
+            try {
+                using (File.Open(Run.Child(path,"claimed"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    return false; // An abandoned worker no longer owns its claim.
+            } catch (IOException e) {
+                if ((e.HResult & 65535) == 32) return true;
+                throw;
+            }
+        }
+        public static bool StillRunning(string root, string id) {
+            if (!ValidKey(id)) return false;
+            try { return Running(Run.Child(Run.Child(Run.Child(root,"state"),"jobs"),id)); }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+        static DateTime Utc(string text) {
+            return DateTimeOffset.ParseExact(text,"o",CultureInfo.InvariantCulture,DateTimeStyles.None).UtcDateTime;
+        }
+        public static Catalog Scan(string root, string sid, int session, long logon) {
+            var catalog = new Catalog();
+            if (session <= 0 || logon <= 0 || String.IsNullOrEmpty(sid)) return catalog;
+            var jobs = new DirectoryInfo(Run.Child(Run.Child(root,"state"),"jobs"));
+            var matches = new List<Candidate>();
+            foreach (var directory in jobs.EnumerateDirectories()) {
+                string key=directory.Name;
+                if (!ValidKey(key)) continue;
+                try {
+                    if ((directory.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                        directory.CreationTimeUtc.ToFileTimeUtc() < logon) continue;
+                    string path=directory.FullName;
+                    if (!File.Exists(Path.Combine(path,"started.json"))) continue;
+                    var start=Run.Read(path,"started.json");
+                    if (!start.interactive || start.managed != false || start.id != key || start.mode != "run" ||
+                        start.session != session || start.submitterSid != sid || start.userSid != sid ||
+                        start.originSessionId <= 0 || start.originSessionId == session ||
+                        !Name(start.project) || !Name(start.suite)) continue;
+                    DateTime when=Utc(start.started);
+                    if (when.ToFileTimeUtc() < logon || when > DateTime.UtcNow) continue;
+                    bool running=Running(path);
+                    if (running) catalog.ActiveJobs++;
+                    if (!File.Exists(Path.Combine(path,"activity.json"))) continue;
+                    var job=Run.Read(path,"activity.json");
+                    if (!job.Matches(start,key,sid,session)) continue;
+                    var launched=Utc(job.rootStartedAt);
+                    var seen=Utc(job.observedAt);
+                    if (launched < when || seen < launched || seen > DateTime.UtcNow) continue;
+                    foreach (var app in job.externalProcesses) {
+                        long stamp;
+                        if (app == null || app.state != "present" || app.pid <= 4 || app.pid == job.workerPid ||
+                            app.pid == job.rootPid || !Int64.TryParse(app.created,NumberStyles.None,CultureInfo.InvariantCulture,out stamp) ||
+                            stamp < launched.ToFileTimeUtc() || stamp > seen.ToFileTimeUtc()) continue;
+                        string[] live=Activity.Inspect(app.pid,session);
+                        if (live[0] != "present" || live[1] != app.created || String.IsNullOrEmpty(live[2])) continue;
+                        matches.Add(new Candidate { Job=job, App=app, Title=start.project+" / "+start.suite,
+                            Running=running, Started=when });
+                    }
+                } catch (Exception e) {
+                    // One unreadable or obsolete job cannot prevent review of the others.
+                    if (!(e is IOException || e is UnauthorizedAccessException || e is SerializationException ||
+                        e is FormatException || e is InvalidDataException || e is ArgumentException ||
+                        e is System.Xml.XmlException)) throw;
+                    catalog.Skipped++;
+                }
+            }
+            // Ambiguous provenance cannot confer a second permit on another job.
+            catalog.Items=matches.GroupBy(x=>x.Instance).Where(g=>g.Count()==1).Select(g=>g.First())
+                .OrderByDescending(x=>x.Running).ThenByDescending(x=>x.Started).ThenBy(x=>x.App.pid).ToArray();
+            return catalog;
         }
     }
 
@@ -180,71 +283,170 @@ namespace RdpTest {
         }
     }
 
+    static class ReviewSession {
+        public static readonly int Id = Process.GetCurrentProcess().SessionId;
+        public static readonly string Sid = WindowsIdentity.GetCurrent().User.Value;
+        public static readonly string Root = AppDomain.CurrentDomain.BaseDirectory;
+        public static long Logon { get; private set; }
+
+        public static bool Active() {
+            if (Id <= 0 || Id == TestSessionApi.ConsoleSessionId() ||
+                !TestSessionApi.Sessions().Any(s => s.Id == Id && s.UserSid == Sid && s.Protocol == 2 &&
+                    s.State == 0 && String.IsNullOrEmpty(s.Error)) || TestSessionApi.InputDesktop() != "Default")
+                return false;
+            long current=TestSessionApi.LogonTime(Id);
+            if (Logon == 0) Logon=current;
+            return current == Logon;
+        }
+        public static Catalog Discover() {
+            if (!Active()) throw new UnauthorizedAccessException();
+            return Catalog.Scan(Root,Sid,Id,Logon);
+        }
+        // No job, path or program is supplied by a caller. The elevated window
+        // discovers its own candidates again and requires explicit selection.
+        public static int RequestReview(string noticeJob=null) {
+            var catalog=Discover();
+            if (catalog.Items.Length == 0 || (noticeJob != null && !catalog.CanNotify(noticeJob))) return 2;
+            try {
+                var start=new ProcessStartInfo {
+                    FileName=Assembly.GetExecutingAssembly().Location, WorkingDirectory=Root,
+                    UseShellExecute=true, Verb="runas", Arguments="--review"
+                };
+                using (var review=Process.Start(start)) return review == null ? 1 : 0;
+            } catch (System.ComponentModel.Win32Exception e) {
+                if (e.NativeErrorCode == 1223) return 1223;
+                throw;
+            }
+        }
+    }
+
+    // An opt-in notice is limited to a visible, interactive test. Merely showing
+    // or ignoring it cannot bring up a UAC prompt or authorize a process.
+    sealed class Notice : Form {
+        readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval=1000 };
+        readonly Stopwatch age = Stopwatch.StartNew();
+        protected override bool ShowWithoutActivation { get { return true; } }
+        protected override CreateParams CreateParams {
+            get {
+                var p=base.CreateParams;
+                p.ExStyle |= 0x08000000 | 0x80; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+                return p;
+            }
+        }
+        public Notice(string job) {
+            Text="RDP 测试";
+            FormBorderStyle=FormBorderStyle.FixedToolWindow;
+            ShowInTaskbar=false;
+            StartPosition=FormStartPosition.Manual;
+            ClientSize=new System.Drawing.Size(380,114);
+            var title=new Label {Text="测试桌面检测到新打开的应用", AutoSize=true, Left=14, Top=12};
+            var hint=new Label {Text="如需允许测试结束这些程序，请核对后逐项勾选。", AutoSize=true, Left=14, Top=37};
+            var open=new Button {Text="查看并授权…", Width=134, Height=30, Left=226, Top=70};
+            var dismiss=new Button {Text="忽略", Width=78, Height=30, Left=138, Top=70};
+            Controls.AddRange(new Control[] {title,hint,open,dismiss});
+            var area=Screen.PrimaryScreen.WorkingArea;
+            Location=new System.Drawing.Point(area.Right-Width-12,area.Bottom-Height-12);
+            TopMost=true;
+            open.Click += delegate {
+                timer.Stop();
+                Close();
+                ReviewSession.RequestReview(job);
+            };
+            dismiss.Click += delegate { Close(); };
+            timer.Tick += delegate {
+                if (age.Elapsed.TotalSeconds >= 25 || !Catalog.StillRunning(ReviewSession.Root,job) ||
+                    !ReviewSession.Active()) Close();
+            };
+            Shown += delegate { timer.Start(); };
+            FormClosed += delegate { timer.Dispose(); };
+        }
+    }
+
     sealed class Review : Form {
-        readonly int session = Process.GetCurrentProcess().SessionId;
-        readonly string sid = WindowsIdentity.GetCurrent().User.Value;
-        readonly TextBox key = new TextBox { Width=300, MaxLength=64, AccessibleName="任务 ID" };
-        readonly Button load = new Button { Text="读取任务", Width=100, Enabled=false };
-        readonly Button allow = new Button { Text="授权结束所选程序（10 分钟）", Width=235, Enabled=false };
-        const string Hint = "请先在左上方粘贴本次交互测试的 32 位任务 ID，再点击「读取任务」。";
-        readonly Label note = new Label { AutoSize=true, Text=Hint };
-        readonly CheckedListBox apps = new CheckedListBox { Dock=DockStyle.Fill, CheckOnClick=true, HorizontalScrollbar=true };
+        readonly Button reload = new Button {Text="刷新",Width=76,Height=30};
+        readonly Button allow = new Button {Text="授权结束所选程序",Width=180,Height=30,Enabled=false};
+        readonly Label note = new Label {Dock=DockStyle.Fill, TextAlign=System.Drawing.ContentAlignment.MiddleLeft};
+        readonly Label detail = new Label {Dock=DockStyle.Top,Height=44, AutoEllipsis=true};
+        readonly ListView apps = new ListView {Dock=DockStyle.Fill,View=View.Details,CheckBoxes=true,
+            FullRowSelect=true,MultiSelect=false,HideSelection=false,ShowItemToolTips=true,HeaderStyle=ColumnHeaderStyle.Nonclickable};
         readonly List<ExitPermit> pinned = new List<ExitPermit>();
         readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval=300 };
         readonly Stopwatch age = new Stopwatch();
         DateTime deadline;
 
-        bool Active() {
-            return session > 0 && session != TestSessionApi.ConsoleSessionId() &&
-                TestSessionApi.Sessions().Any(s => s.Id == session && s.UserSid == sid && s.Protocol == 2 &&
-                    s.State == 0 && String.IsNullOrEmpty(s.Error)) && TestSessionApi.InputDesktop() == "Default";
-        }
         internal static bool Within(TimeSpan elapsed, DateTime now, DateTime end) {
             return elapsed.TotalMinutes < 10 && now < end;
         }
-        bool Valid() { return Active() && Within(age.Elapsed,DateTime.UtcNow,deadline); }
+        bool Valid() { return ReviewSession.Active() && Within(age.Elapsed,DateTime.UtcNow,deadline); }
         void Revoke() {
             tick.Stop();
             foreach (var permit in pinned) permit.Dispose();
             pinned.Clear();
         }
-        internal static bool ValidKey(string value) {
-            Guid id;
-            return Guid.TryParseExact(value,"N",out id) && id != Guid.Empty && id.ToString("N") == value;
+        static string Context(Candidate item) {
+            return item.Title+"   ·   "+item.Started.ToLocalTime().ToString("MM-dd HH:mm:ss")+"   ·   "+item.Job.id;
         }
-        void ReadApps() {
-            apps.Items.Clear();
-            allow.Enabled=false;
+        void UpdateButtons() {
+            int count=apps.CheckedItems.Count;
+            allow.Enabled=count > 0;
+            allow.Text=count > 0 ? "授权结束所选程序 ("+count+")" : "授权结束所选程序";
+            reload.Enabled=count == 0;
+        }
+        void LoadApps() {
+            apps.BeginUpdate();
             try {
-                if (!ValidKey(key.Text)) { note.Text=Hint; return; }
-                if (!Active()) throw new InvalidDataException();
-                var start = Run.Read(key.Text,"started.json");
-                var job = Run.Read(key.Text,"activity.json");
-                if (!job.Matches(start,key.Text,sid,session)) throw new InvalidDataException();
-                foreach (var app in job.externalProcesses) {
-                    try { apps.Items.Add(new ExitPermit(job,app,sid),false); }
-                    catch { /* Unknown, protected, exited or inaccessible instances are never selectable. */ }
+                apps.Items.Clear();
+                detail.Text="选中一行查看完整路径和来源。只勾选本次测试启动的程序。";
+                var catalog=ReviewSession.Discover();
+                int active=0, leftover=0;
+                foreach (var item in catalog.Items) {
+                    try {
+                        using (var verified=new ExitPermit(item.Job,item.App,ReviewSession.Sid)) {
+                            var row=new ListViewItem(new [] {Path.GetFileName(verified.Image),item.App.pid.ToString(),
+                                item.Running ? "运行中" : "历史残留",item.Title,
+                                item.Started.ToLocalTime().ToString("MM-dd HH:mm"), verified.Image});
+                            row.Tag=item;
+                            row.ToolTipText=verified.Image+"\r\n"+Context(item);
+                            apps.Items.Add(row);
+                            if (item.Running) active++; else leftover++;
+                        }
+                    } catch { /* Never display unverified process instances. */ }
                 }
-                note.Text = "可选 " + apps.Items.Count + " 个。已退出、受保护或身份不明的程序不可选。";
-                allow.Enabled = apps.Items.Count > 0;
-            } catch (FileNotFoundException) { note.Text="未找到任务记录。请核对 ID，并确认测试程序已经启动。"; }
-            catch (DirectoryNotFoundException) { note.Text="找不到这个任务 ID 对应的目录。请核对 ID 和安装位置。"; }
-            catch { note.Text="无法核实任务、账号或测试会话。未授权。"; }
+                note.Text="当前任务 "+catalog.ActiveJobs+"    可选程序 "+active+"    历史残留 "+leftover+
+                    (catalog.Skipped>0 ? "    跳过异常记录 "+catalog.Skipped : "");
+                if (apps.Items.Count == 0) detail.Text="暂无可授权的应用。程序启动后点「刷新」。已退出、受保护或身份不明的实例不会列出。";
+            } catch {
+                apps.Items.Clear();
+                note.Text="无法读取本次登录的任务。请核对当前测试会话。";
+            } finally { apps.EndUpdate(); UpdateButtons(); }
         }
         void ArmChecked() {
-            if (apps.CheckedItems.Count == 0) { note.Text="请先核对完整路径并勾选本次允许结束的程序。"; return; }
+            if (apps.CheckedItems.Count == 0) return;
             try {
-                if (!Active()) throw new InvalidOperationException();
-                foreach (ExitPermit permit in apps.CheckedItems) {
+                var current=ReviewSession.Discover().Items.ToDictionary(x=>x.Identity);
+                foreach (ListViewItem row in apps.CheckedItems) {
+                    var shown=(Candidate)row.Tag;
+                    Candidate match;
+                    if (!current.TryGetValue(shown.Identity,out match) || match.Title != shown.Title ||
+                        match.Started != shown.Started || match.Job.workerPid != shown.Job.workerPid ||
+                        match.Job.rootPid != shown.Job.rootPid || match.Job.rootStartedAt != shown.Job.rootStartedAt)
+                        throw new InvalidOperationException();
+                    var permit=new ExitPermit(match.Job,match.App,ReviewSession.Sid);
                     pinned.Add(permit);
-                    permit.Arm();
+                    if (permit.Image != row.SubItems[5].Text) throw new InvalidOperationException();
                 }
-                key.Enabled=load.Enabled=allow.Enabled=apps.Enabled=false;
+                if (!ReviewSession.Active()) throw new InvalidOperationException();
+                foreach (var permit in pinned) permit.Arm();
+                reload.Enabled=allow.Enabled=apps.Enabled=false;
                 deadline=DateTime.UtcNow.AddMinutes(10);
                 age.Start();
-                note.Text="仅对已勾选实例有效，" + deadline.ToLocalTime().ToString("HH:mm:ss") + " 到期。关闭此窗口立即撤销。";
+                note.Text="已授权 "+pinned.Count+" 个实例    "+deadline.ToLocalTime().ToString("HH:mm:ss")+" 到期    关闭窗口立即撤销";
                 tick.Start();
-            } catch { Revoke(); note.Text="实例已变更或无法确认权限。请重新读取。"; }
+            } catch {
+                Revoke();
+                LoadApps();
+                note.Text="程序或任务已变化，或权限不足。请重新核对。";
+            }
         }
         void Poll() {
             try {
@@ -258,35 +460,63 @@ namespace RdpTest {
             } catch { Close(); }
         }
         Review() {
-            Text="RDP 测试 · 本次退出授权";
-            Width=840; Height=390; MinimumSize=new System.Drawing.Size(760,320);
-            var top = new FlowLayoutPanel { Dock=DockStyle.Top, AutoSize=true, Padding=new Padding(3) };
-            var label = new Label { Text="任务 ID", Width=57, Height=23, TextAlign=System.Drawing.ContentAlignment.MiddleLeft };
-            top.Controls.AddRange(new Control[] { label, key, load, allow, note });
-            top.SetFlowBreak(allow,true);
-            AcceptButton=load;
-            var warn = new Label { Dock=DockStyle.Bottom, Height=40,
-                Text="仅勾选本次测试启动的程序。此账号可在有效期内请求强制结束所选实例，可能丢失未保存的内容。\r\n不会结束同名的新进程或自动包含子进程。授权期间请保持本窗口打开。" };
-            Controls.AddRange(new Control[] {apps,top,warn});
-            key.TextChanged += delegate {
-                apps.Items.Clear();
-                allow.Enabled=false;
-                load.Enabled=ValidKey(key.Text);
-                note.Text=load.Enabled ? "点击「读取任务」核对本次测试的程序路径和 PID。" : Hint;
+            Text="RDP 测试 · 退出授权    会话 "+ReviewSession.Id;
+            Width=1020; Height=460; MinimumSize=new System.Drawing.Size(820,365);
+            StartPosition=FormStartPosition.CenterScreen;
+            Padding=new Padding(12);
+            var head=new Panel {Dock=DockStyle.Top,Height=46};
+            var actions=new FlowLayoutPanel {Dock=DockStyle.Right,Width=274};
+            actions.Controls.AddRange(new Control[] {reload,allow});
+            head.Controls.AddRange(new Control[] {note,actions});
+            var bottom=new Panel {Dock=DockStyle.Bottom,Height=110,Padding=new Padding(0,10,0,0)};
+            var warn = new Label {Dock=DockStyle.Bottom,Height=49,
+                Text="授权后，同账号程序可在 10 分钟内按原任务请求强制结束已选实例，可能丢失未保存的数据。\r\n每个实例仅限一次，不含同名新程序或未选中的子进程。关闭本窗口即撤销。"};
+            bottom.Controls.AddRange(new Control[] {detail,warn});
+            apps.Columns.Add("应用",170);
+            apps.Columns.Add("PID",70);
+            apps.Columns.Add("任务状态",88);
+            apps.Columns.Add("项目 / 用例",214);
+            apps.Columns.Add("任务开始",110);
+            apps.Columns.Add("完整路径",480);
+            apps.SelectedIndexChanged += delegate {
+                if (apps.SelectedItems.Count == 0) return;
+                var row=apps.SelectedItems[0];
+                detail.Text=row.SubItems[5].Text+"\r\n"+Context((Candidate)row.Tag);
             };
-            load.Click += delegate { ReadApps(); };
+            apps.ItemChecked += delegate { if (!age.IsRunning) UpdateButtons(); };
+            Controls.AddRange(new Control[] {apps,head,bottom});
+            Shown += delegate { LoadApps(); };
+            reload.Click += delegate { LoadApps(); };
             allow.Click += delegate { ArmChecked(); };
             tick.Tick += delegate { Poll(); };
             FormClosed += delegate { Revoke(); };
         }
         [STAThread]
         static int Main(string[] args) {
-            if (args.Length != 0 || !new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
-                return 1;
+            if (args.Length>1 || (args.Length==1 && args[0]!="--notice" && args[0]!="--review")) return 1;
             try {
+                if (!ReviewSession.Active()) return 1;
+                bool elevated=new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+                Application.EnableVisualStyles();
+                if (args.Length==1 && args[0]=="--notice") {
+                    // Only narrows the notice lifetime. No selection or authority
+                    // is carried over into the separate elevated process.
+                    string job=Environment.GetEnvironmentVariable("RDP_TEST_NOTICE_JOB");
+                    Environment.SetEnvironmentVariable("RDP_TEST_NOTICE_JOB",null);
+                    if (elevated || !ReviewSession.Discover().CanNotify(job)) return 1;
+                    using (var prompt=new Notice(job)) Application.Run(prompt);
+                    return 0;
+                }
+                if (!elevated) {
+                    if (args.Length != 0) return 1;
+                    if (ReviewSession.Discover().Items.Length == 0) {
+                        MessageBox.Show("当前测试桌面没有检测到仍在运行的外部应用。","RDP 测试");
+                        return 0;
+                    }
+                    return ReviewSession.RequestReview();
+                }
                 using (var form = new Review()) {
-                    if (!form.Active()) return 1;
                     try { Application.Run(form); }
                     finally { form.Revoke(); form.tick.Dispose(); }
                 }
