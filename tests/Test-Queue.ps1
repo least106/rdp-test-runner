@@ -17,7 +17,9 @@ function Start-ReceiptWait([string]$Id,[string]$Until='finished',[int]$Seconds=2
     $entry="$runner\skills\rdp-test-runner\scripts\Invoke-RdpTest.ps1"
     $base="$lab\wait-$Id-$Until-$Seconds"
     $tokens=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"{0}"' -f $entry),
-        '-InstallRoot',('"{0}"' -f $lab),'-Action','wait','-JobId',$Id,'-Until',$Until,'-WaitSeconds',$Seconds)
+        '-InstallRoot',('"{0}"' -f $lab),'-WaitSeconds',$Seconds)
+    if ($Until -eq 'recover') { $tokens+=@('-Action','recover') }
+    else { $tokens+=@('-Action','wait','-JobId',$Id,'-Until',$Until) }
     $child=Start-Process -FilePath $ps -ArgumentList $tokens -WindowStyle Hidden -PassThru -RedirectStandardOutput "$base.out" -RedirectStandardError "$base.err"
     # Windows PowerShell needs an open handle to read ExitCode after redirection.
     $null=$child.Handle
@@ -31,6 +33,7 @@ function Receive-Receipt($Observer,[int]$Code,[string]$State) {
     $err=[IO.File]::ReadAllText("$($Observer.base).err")
     Require ($p.ExitCode -eq $Code -and !$err) "Receipt exit $($p.ExitCode), expected $Code. $err $([IO.File]::ReadAllText("$($Observer.base).out"))"
     $reply=Read-RdpJson "$($Observer.base).out"
+    if ($State -eq 'batch') { return $reply }
     Require ($reply.id -ceq $Observer.id -and $reply.state -ceq $State) "Unexpected receipt for $($Observer.id)."
     $reply
 }
@@ -55,7 +58,7 @@ try {
     foreach ($file in 'Common.ps1','Session.ps1','rdp-test.ps1','Queue.ps1','Register-Project.ps1','JobProcess.cs') {
         [IO.File]::WriteAllText("$lab\$file",[IO.File]::ReadAllText("$runner\$file").Replace('Local\RdpTestRunner.QueueActive',"Local\$leaf.active"))
     }
-    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.13.0")] public class CheckVersion { public static void Main() {} }' -OutputAssembly "$lab\RdpCleanup.exe" -OutputType WindowsApplication
+    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.14.0")] public class CheckVersion { public static void Main() {} }' -OutputAssembly "$lab\RdpCleanup.exe" -OutputType WindowsApplication
     [IO.File]::WriteAllText("$lab\AutoDesktop.ps1",@'
 function Get-RdpExecutionIdentity { [pscustomobject]@{Session=1;UserSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value} }
 function Enter-RdpLifecycle {
@@ -277,15 +280,20 @@ function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
 
     # Use the real reminder waiter against the synthetic scheduler. A late
     # submission must be able to run before either observer receives a question.
-    function New-TestOffer {
+    function New-TestOffer([string]$Project='demo') {
         $key=[guid]::NewGuid().ToString('N')
         $offerKey=[guid]::NewGuid().ToString('N')
         $folder="$lab\state\jobs\$key"
         [void][IO.Directory]::CreateDirectory($folder)
         $rootJob=Read-RdpJson "$inbox\$id.json"
         $rootJob.id=$key
+        $rootJob.project=$Project
         $result=Read-RdpJson "$dir\result.json"
         $result.id=$key
+        $result.project=$Project
+        if ($Project -eq 'other') {
+            $rootJob.confirmCleanup.description=$result.confirmCleanup.description='Sample '+[char]0x4E2D+[char]0x6587
+        }
         $result.activity.id=$key
         $result.exitReview.offerId=$offerKey
         $result.exitReview.offeredAt=[DateTime]::UtcNow.AddMinutes(-10).ToString('o')
@@ -336,6 +344,84 @@ function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
     Invoke-TestCli $args2 1 '*already consumed*'
     Require ($resolved.exitReview.state -ceq 'declined' -and $resolved.exitReview.reviewJobId -ceq $asked.exitReview.offerId) 'Reminder did not bind the reply.'
     'PASS new 5-minute choice after a long queue dispatches only once on explicit reply'
+
+    # An active per-ID listener has priority. Simulate an interrupted chat by
+    # ending only this test's local waiting client, never a queue worker.
+    $x=New-TestOffer
+    $lock=[IO.File]::Open("$lab\external.lock",'Open','ReadWrite','None')
+    $original=Start-ReceiptWait $x reminder 30
+    . "$runner\Queue.ps1"
+    $name='Local\RdpTestRunner.Reminder.'+(Get-RdpIntent @($inbox.ToUpperInvariant(),$x))
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $existing=$null
+        if ([Threading.Mutex]::TryOpenExisting($name,[ref]$existing)) { $existing.Dispose();break }
+        Require ($watch.Elapsed.TotalSeconds -lt 5) 'Original listener did not claim the reminder.'
+        Start-Sleep -Milliseconds 80
+    }
+    $quiet=Invoke-TestCli @('recover','--wait','5')
+    Require ($quiet.ownedElsewhere -eq 1 -and !$quiet.reminderIssued -and !$quiet.items.Count) 'A scan displaced the original waiter.'
+    $original.process.Kill()
+    Require ($original.process.WaitForExit(3000)) 'Test listener still alive.'
+    $timed=Invoke-TestCli @('recover','--wait','1') 3
+    Require ($timed.waitExpired -and !$timed.reminderIssued -and !(Test-Path "$inbox\$x.reminder.json")) 'Recovery timeout consumed the notice.'
+    'PASS original listener wins, interruption releases ownership, a short recovery timeout preserves the deadline'
+
+    $y=New-TestOffer 'other'
+    foreach ($bad in 'owner','origin','cancel','manual','failed','reply','late','corrupt','description') {
+        $z=New-TestOffer
+        $rPath="$lab\state\jobs\$z\result.json"
+        $badJob=Read-RdpJson $rPath
+        switch ($bad) {
+            owner { $badJob.submitterSid='S-1-5-18' }
+            origin { $badJob.originSessionId=4 }
+            cancel { [IO.File]::WriteAllText("$inbox\$z.cancel",'cancel') }
+            manual { $badJob.interactive=$false }
+            failed { $badJob.state='testFailed';$badJob.exitCode=1 }
+            reply { Write-RdpJson "$inbox\$z.reply.json" @{} }
+            late { $badJob.exitReview.offeredAt=[datetime]::UtcNow.AddHours(-2).ToString('o') }
+            corrupt { [IO.File]::WriteAllText("$inbox\$z.choice.json",'{') }
+            description { $badJob.confirmCleanup.description='Unbound description' }
+        }
+        Write-RdpJson $rPath $badJob -Replace
+    }
+    $preview=Invoke-TestCli @('recover','--wait','0')
+    Require ($preview.pendingCount -eq 2 -and !$preview.items.Count -and !$preview.reminderIssued -and
+        !(Test-Path "$inbox\$x.reminder.json") -and !(Test-Path "$inbox\$y.reminder.json")) 'Discovery disclosed or consumed a choice.'
+    $null=Invoke-TestCli @('recover','--wait','7201') 1 '*Expected recover*'
+    $null=Invoke-TestCli @('recover','--wait','2','--choice','showUac') 1 '*Expected recover*'
+    'PASS read-only count skips damaged, foreign, cancelled, manual, failed, replied and invalid records'
+
+    $one=Start-ReceiptWait 'one' recover 25
+    $two=Start-ReceiptWait 'two' recover 25
+    $after=[guid]::NewGuid().ToString('N')
+    $queued=Submit-Probe $after
+    Require ($queued.position -eq 1 -and $queued.state -eq 'queued') 'Recovery occupied a FIFO position.'
+    $lock.Dispose();$lock=$null
+    Wait-ForFile "$lab\state\jobs\$after\result.json"
+    $batches=@((Receive-Receipt $one 0 batch),(Receive-Receipt $two 0 batch))
+    $winner=@($batches|Where-Object reminderIssued)
+    Require ($winner.Count -eq 1 -and $winner[0].count -eq 2 -and $winner[0].items.Count -eq 2 -and
+        $winner[0].items.id -contains $x -and $winner[0].items.id -contains $y -and
+        $winner[0].items.project -contains 'other' -and $winner[0].items.project -contains 'demo') 'Split or repeated handoff.'
+    foreach ($item in $winner[0].items) {
+        $expected=if ($item.id -ceq $y) { 'Sample '+[char]0x4E2D+[char]0x6587 } else { 'Blank test app' }
+        Require ($item.offerId -cne $item.originalOfferId -and $item.description -ceq $expected -and
+            !$item.jobDirectory -and !$item.userSid -and !(Test-Path "$inbox\$($item.offerId).json") -and
+            !(Test-Path "$inbox\$($item.offerId).turn.json") -and
+            ([DateTimeOffset]::Parse($item.offeredAt).UtcDateTime-[IO.File]::GetCreationTimeUtc("$lab\state\jobs\$after\result.json")).TotalSeconds -ge 2.9) 'Bad notice or premature dispatch.'
+    }
+    foreach ($client in $one,$two) {
+        Require ([IO.File]::ReadAllText("$($client.base).out") -cnotmatch '[^\x00-\x7F]') 'Recovery receipt depends on the local code page.'
+    }
+    'PASS redirected recovery preserves non-ASCII purpose across console code pages'
+    $item=$winner[0].items[0]
+    $kept=Invoke-TestCli @('review',$item.id,'--offer',$item.offerId,'--choice','keep')
+    $noMore=Invoke-TestCli @('recover','--wait','4')
+    $direct=Invoke-TestCli @('remind',$winner[0].items[1].id,'--wait','1')
+    Require ($kept.exitReview.state -ceq 'kept' -and !$noMore.reminderIssued -and !$noMore.pendingCount -and
+        !$direct.reminderIssued -and !$direct.reviewPending) 'Kept or unanswered items reissued.'
+    'PASS two chats yield one cross-project batch after FIFO, distinct choices and no replay on silence'
 
     $key=New-TestOffer
     [IO.File]::WriteAllText("$lab\gone",$key)

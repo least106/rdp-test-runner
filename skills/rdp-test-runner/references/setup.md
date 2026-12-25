@@ -66,9 +66,9 @@ Set-Location (Join-Path $env:LOCALAPPDATA 'RdpTestRunner')
 
 ### 升级执行器
 
-等所有任务结束、自动桌面释放，关闭退出授权窗口并备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，默认保留原计划任务、项目和历史结果。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.12 升级。
+等所有任务结束、自动桌面释放，关闭退出授权窗口并备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，默认保留原计划任务、项目和历史结果。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.13 升级。
 
-**v0.2.13 升级要点**　先升级执行器，再替换 Skill 并开启新对话。新版 Skill 会拒绝用旧执行器处理 `-ConfirmCleanup` 和退出选择。仅替换 Skill 无法移除旧执行器的提示窗口。
+**v0.2.14 升级要点**　先升级执行器，再替换 Skill 并开启新对话。新版 Skill 会拒绝用旧执行器处理 `-ConfirmCleanup`、退出选择和跨对话恢复。仅替换 Skill 无法移除旧执行器的提示窗口。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -76,7 +76,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpDesktop.exe','RdpCleanup.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.2.13.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.2.14.0') { throw "Unexpected version of $name" }
 }
 & .\scripts\Invoke-RdpTest.ps1 -Action desktop -InstallRoot $runner
 ~~~
@@ -124,7 +124,7 @@ if ($reply.exitReview.reviewJobId -ceq $offer -and $offer) {
 
 #### 队列空闲后补问一次
 
-v0.2.13 中，首次选择现在显示时如果有其他项目运行、排队或持有共享锁，命令返回 4，原测试结果不变。此时仅记录 `exitReview.state=busy` 和 `reminderPending=true`。旧选择已失效。用原任务 ID 在当前对话中启动一次等待。
+v0.2.14 中，首次选择现在显示时如果有其他项目运行、排队或持有共享锁，命令返回 4，原测试结果不变。此时仅记录 `exitReview.state=busy` 和 `reminderPending=true`。旧选择已失效。用原任务 ID 在当前对话中启动一次等待。
 
 ~~~powershell
 $notice = & $entry -Action wait -JobId $id -Until reminder | ConvertFrom-Json
@@ -135,10 +135,19 @@ if ($notice.reminderIssued -and $notice.reviewPending -and $notice.exitReview.re
 ~~~
 
 - 等待使用临时文件监听，结合计划任务和共享锁检查。其他项目照常进入 FIFO。等待本身不占队列位置、不保留桌面、不启动退出助手。队列连续空闲 3 秒后才核对账号、登录、登记、原程序及创建时间。只有一个等待方能收到新提问。工作桌面无法直接查询管理员进程时，仅用本机 CIM 核对该实例的进程号、会话、映像名和创建时间。实际退出前仍由专用 RDP 中的助手复核完整路径、文件哈希和进程句柄。
-- 最长自首次忙碌等 2 小时。`-WaitSeconds` 可缩短当前调用，0 只查询，等待超时返回 3。关闭对话后不会自动新开对话。用 `status` 查询原 ID，如果仍有 `reminderPending=true`，可以恢复等待。原生命令为 `remind ID --wait SECONDS`。
+- 最长自首次忙碌等 2 小时。`-WaitSeconds` 可缩短当前调用，0 只查询，等待超时返回 3。关闭对话后不会自动新开对话。下次使用 Skill 时可以自动接管尚未发出的提醒。原生命令为 `remind ID --wait SECONDS`。
 - 新编号有效 5 分钟。只在补问得到明确答复后按上文提交新选择。再次忙碌、无回复、保留、拒绝、目标已退出或无法确认时，不再补问或重试。已经显示的 Windows UAC 仍需本人处理。正常测试有优先权，已经发起的 UAC 处理期间，后来提交的测试需等桌面安全交接。
 
-已发起的退出授权最长 60 秒，过期后不能再结束程序。已出现的 Windows 弹窗由系统控制。若仍显示，请本人点「否」收起。执行器核对本次助手的进程句柄和同一会话的桌面状态，最多再等 90 秒交接。`exitReview.handoff` 和 `handoffWaitMs` 记录结果。这个等待只适用于已经发起的退出请求。
+#### 跨对话恢复
+
+v0.2.14 在新对话首次使用 Skill 时后台执行一次 `& $entry -Action recover`。它检查当前账号、当前 Windows 调度会话在同一安装中的各项目，只接管首次明确选择显示、却因桌面忙碌而被跳过的未发提醒。无需任务 ID。不会扫描聊天历史，也不会创建计划任务或后台服务。
+
+- **原监听者优先**。按 ID 等待与自动恢复共用每个任务的 Windows 互斥量。等待进程结束或被中断时系统自动释放。原进程仍在时，其他恢复调用跳过该项。没有可接管项时立即返回。最初的两小时期限不会重置。
+- **每条最多发一次**。同一批次只用一个文件监听器。在空闲且目标复核通过后，先写入一次性回执再交给调用者。仅在本次返回 `reminderIssued=true` 时处理 `items`。若回执写入后对话中断，可能来不及看到问题，后续也不会重发。测试失败、未回答首次提问、已选择保留、已补问、过期或无法确认时保持安静。
+- **一次汇总，逐项选择**。每项带原任务 `id`、项目、用例、RDP 会话、程序名、PID、创建时间、用途、原编号和新编号。按原 ID 查询并核对。用一次多项提问分别确认，每项都要本人重新明确选择。用该项的 `id` 和全新 `offerId` 提交选择。恢复本身不会派发退出任务或请求 UAC。
+- 原生命令为 `recover --wait SECONDS`。Skill 默认最多等 7200 秒。恢复回执使用 JSON Unicode 转义保留非 ASCII 文本，按 JSON 解析后读取用途。用 `& $entry -Action recover -WaitSeconds 0` 只读检查 `pendingCount`，其中可包含其他对话正在等待或尚未复核进程的记录，不能据此提问。等待到期返回 3。不要阻塞本项目提交，不要在每个测试后重复扫描。
+
+已发起的退出授权最长 60 秒，过期后不能再结束程序。助手正常返回时，`exitReview.helperExitCode` 和 `claimAgeMs` 记录返回码及该次授权已过去的毫秒数。若助手返回 5 且已达 60 秒，结果记为 `expired`。只有 `exited` 加上实例退出记录才能确认结束。已出现的 Windows 弹窗由系统控制。若仍显示，请本人点「否」收起。执行器核对本次助手的进程句柄和同一会话的桌面状态，最多再等 90 秒交接。`exitReview.handoff` 和 `handoffWaitMs` 记录结果。这个等待只适用于已经发起的退出请求。
 
 ### 本次退出授权
 
@@ -211,6 +220,15 @@ let receipt
 try { receipt = JSON.parse(output) } catch {}
 const state = receipt?.id === id ? receipt.state : "unverified"
 notify({id, state, exitCode: task.exit_code, waitExpired: receipt?.waitExpired === true, reminderIssued: receipt?.reminderIssued === true})
+text(output)
+~~~
+
+后台恢复时，沿用示例的进程等待方式，删除两行 ID 准备和校验，将命令中的 `-Action wait -JobId ' + id + '` 换成 `-Action recover`。将最后三行改为以下内容，只在有新提醒时唤醒当前对话。
+
+~~~javascript
+if (task.exit_code === 0 && receipt?.reminderIssued && receipt.items?.length) {
+  notify({reminderIssued: true, count: receipt.items.length})
+}
 text(output)
 ~~~
 

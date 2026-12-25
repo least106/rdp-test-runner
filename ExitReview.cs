@@ -19,7 +19,7 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: AssemblyVersion("0.2.13.0")]
+[assembly: AssemblyVersion("0.2.14.0")]
 namespace RdpTest {
     [DataContract]
     sealed class Seen {

@@ -61,8 +61,8 @@ function Write-RdpIntakeStatus($Record,$Inbox) {
 
 try {
     $command = $args[0]
-    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel','stop','review','remind','drain') {
-        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] | status ID | cancel ID | stop ID | remind ID --wait SECONDS | review ID --offer ID --choice keep|showUac'
+    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel','stop','review','remind','recover','drain') {
+        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] | status ID | cancel ID | stop ID | remind ID --wait SECONDS | recover --wait SECONDS | review ID --offer ID --choice keep|showUac'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -116,6 +116,17 @@ try {
         Invoke-RdpCoordinator $config $identity $inbox
         exit 0
     }
+    if ($command -eq 'recover') {
+        if ($args.Count -ne 3 -or $args[1] -cne '--wait' -or $args[2] -cnotmatch '\A[0-9]{1,4}\z' -or
+            [int]$args[2] -gt 7200) { throw 'Expected recover --wait SECONDS (0-7200).' }
+        $batch=Receive-RdpReminders $config $identity $inbox ([int]$args[2])
+        # Redirected Windows PowerShell can encode stdout using an OEM code
+        # page. Keep recovery JSON portable even for non-ASCII app purposes.
+        $json=ConvertTo-Json -InputObject $batch -Depth 10
+        [regex]::Replace($json,'[^\x00-\x7F]',{ param($m) '\u{0:x4}' -f [int][char]$m.Value })
+        if ($batch.waitExpired) { exit 3 }
+        exit 0
+    }
     if ($command -eq 'remind') {
         if ($args.Count -ne 4 -or $args[1] -cnotmatch '\A[0-9a-f]{32}\z' -or $args[2] -cne '--wait' -or
             $args[3] -cnotmatch '\A[0-9]{1,5}\z' -or [int]$args[3] -gt 86400) { throw 'Expected remind ID --wait SECONDS' }
@@ -126,7 +137,11 @@ try {
         $status=Get-RdpStatus $config $request $inbox $identity.UserSid
         Add-RdpCleanupStatus $status $request
         if (!$status.PSObject.Properties['reviewPending']) { throw 'The test has no completed exit offer.' }
-        $issued=Wait-RdpReminder $config $identity $inbox $request $status ([int]$args[3])
+        $issued=$null
+        if ($status.reminderPending -and [int]$args[3]) {
+            $batch=Receive-RdpReminders $config $identity $inbox ([int]$args[3]) $id
+            if ($batch.reminderIssued) { $issued=$batch.items[0].offerId }
+        }
         $status=Get-RdpStatus $config $request $inbox $identity.UserSid
         Add-RdpCleanupStatus $status $request
         $status.reviewPending=[bool]($issued -and $status.exitReview.reminded -and

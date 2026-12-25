@@ -150,11 +150,13 @@ exit 0
     Require (($reply.tokens -join ' ') -ceq "resume $id --session $remote --wait 12") 'Resume selection changed.'
     $confirmArgs=$run+@('-Mode','interactive','-SessionId',"$remote",'-ConfirmCleanup','Sample.exe','-CleanupDescription','My test window')
     $detail=Call-Entry $confirmArgs 1
-    Require ($detail -like '*Update the runner to v0.2.13*') 'Missing helper accepted.'
+    Require ($detail -like '*Update the runner to v0.2.14*') 'Missing helper accepted.'
     $helper="$runner\RdpCleanup.exe"
-    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.12.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
+    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.13.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
     $detail=Call-Entry $confirmArgs 1
-    Require ($detail -like '*Update the runner to v0.2.13*') 'A helper with automatic consent prompts was accepted.'
+    Require ($detail -like '*Update the runner to v0.2.14*') 'An old helper was accepted.'
+    $detail=Call-Entry @('-Action','recover') 1
+    Require ($detail -like '*Update the runner to v0.2.14*') 'Recovery reached an old installation.'
     [IO.File]::Delete($helper)
     . "$kit\scripts\runner\AutoDesktop.ps1"
     New-RdpDesktopBinary $helper -ExitReview
@@ -165,6 +167,17 @@ exit 0
     $reply=Call-Entry $confirmArgs 0|ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "run --project example --suite smoke --mode interactive --cleanup confirm --cleanup-app Sample.exe --cleanup-description My test window --session $remote --wait 0") 'Confirmation fields dropped.'
     $offer=[guid]::NewGuid().ToString('N')
+    $recover=@('-Action','recover')
+    $reply=Call-Entry $recover 0 |ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq 'recover --wait 7200') 'Recovery default changed.'
+    $reply=Call-Entry ($recover+@('-WaitSeconds','0')) 0 |ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq 'recover --wait 0') 'Read-only recovery became a wait.'
+    $null=Call-Entry ($recover+@('-WaitSeconds','7201')) 1
+    $null=Call-Entry ($recover+@('-JobId',$id)) 1
+    $null=Call-Entry ($recover+@('-SessionId',"$remote")) 1
+    $null=Call-Entry ($recover+@('-Choice','showUac','-OfferId',$offer)) 1
+    $null=Call-Entry ($recover+@('-Project','demo','-Suite','check')) 1
+    'PASS recovery has a bounded wait and accepts neither target selectors nor permission'
     $idle=@('-Action','wait','-JobId',$id,'-Until','reminder','-WaitSeconds','30')
     $reply=Call-Entry $idle 0 |ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "remind $id --wait 30") 'Reminder must only wait on the original ID.'

@@ -8,7 +8,7 @@
 
 ## 使用前
 
-- **v0.2.13 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
+- **v0.2.14 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
 - 每台电脑只需配置一次最低权限的按需计划任务。无需常驻服务。使用外部 RDP 时需指定专用测试连接。系统无法自动登录时，可选择[一次性本地配置或手动连接](skills/rdp-test-runner/references/setup.md#windows-要求额外登录时)。
 - 只登记可信的静音测试程序。桌面分离不会隔离同一账号的文件权限或音频设备。不同信任级别的项目应使用独立账号和安装目录。
 
@@ -36,7 +36,7 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 
 ## 2. 每台电脑配置一次执行器
 
-下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。从 v0.2.12 等旧版升级时，先将 ZIP 解压到新目录，按说明[升级执行器](skills/rdp-test-runner/references/setup.md#升级执行器)，再替换 Skill。核对 `RdpDesktop.exe` 和 `RdpCleanup.exe` 的版本均为 `0.2.13.0`。无需重复注册计划任务。
+下面使用同一账号的两个会话。操作者需要有权在指定位置新建目录和注册任务。从 v0.2.13 等旧版升级时，先将 ZIP 解压到新目录，按说明[升级执行器](skills/rdp-test-runner/references/setup.md#升级执行器)，再替换 Skill。核对 `RdpDesktop.exe` 和 `RdpCleanup.exe` 的版本均为 `0.2.14.0`。无需重复注册计划任务。
 
 ~~~powershell
 $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
@@ -207,6 +207,8 @@ Skill 提交默认立即返回任务 ID。保存这个 ID，在同一提交账�
 ### 手动启动的程序和退出授权
 
 可选的[一次确认](skills/rdp-test-runner/references/setup.md#一次确认)适用于单独登记、仅用于测试的管理员窗口程序。AI 说明程序用途，执行器在同账号可见 RDP 内复核项目、套件、路径、哈希、进程创建时间与会话。用例通过后，原任务结束，其他项目可继续运行。Codex 在提问中说明用途、文件名、PID 和退出风险。RDP 内没有说明窗口或倒计时。不回答或选择保留均不会请求 UAC。只有本人在 5 分钟内明确选择现在显示，Skill 才提交一次显示请求。如果首次显示请求遇到其他项目占用，Skill 在原对话中用 `-Action wait -JobId $id -Until reminder` 等待。最多等 2 小时，不占队列。连续空闲 3 秒且目标仍匹配时，Codex 补问一次。新选择 5 分钟内有效，必须重新明确选择。再次忙碌就结束流程。Windows 仍由本人确认，接受 `RdpCleanup.exe` 的 UAC 会强制结束匹配实例，可能丢失未保存内容。应用启动时的 UAC 另行处理。
+
+**跨对话恢复**　下次使用 Skill 时，Codex 在后台运行一次 [`-Action recover`](skills/rdp-test-runner/references/setup.md#跨对话恢复)。原等待进程仍在时，新对话跳过该项。进程退出后，新对话可以接管原期限内尚未发出的空闲提醒，无需手动查找任务 ID。多个项目的提醒合并返回，每项单独确认。已经发出的问题不会重发。没有常驻服务，恢复不占测试队列，也不会自动请求 UAC。
 
 登记时给 `Register-Project.ps1` 添加 `-CleanupSuite observe -CleanupApp TestWindow.exe`。提交交互任务时带 `-ConfirmCleanup TestWindow.exe -CleanupDescription '本次验证设置窗口的专用样例'`。程序须位于原清单所在目录。不要登记日常使用的程序。调用方需检查 `exitReview.state` 和残留记录。身份不明或存在冲突时保留手动勾选流程。
 

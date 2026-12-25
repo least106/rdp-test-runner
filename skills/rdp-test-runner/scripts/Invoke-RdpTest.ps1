@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','wait','cancel','stop','review')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','wait','cancel','stop','review','recover')][string]$Action,
     [string]$InstallRoot = $env:RDP_TEST_RUNNER_HOME,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Project,
     [ValidateNotNullOrEmpty()][string]$Manifest,
@@ -163,6 +163,12 @@ try {
         if ($ExistingOnly) { $options += @('--desktop','existing') }
         elseif (!$SessionId -and !$Mode) { $options += @('--desktop','managed') }
         $options += @('--wait',"$WaitSeconds")
+    } elseif ($Action -eq 'recover') {
+        if (!$PSBoundParameters.ContainsKey('WaitSeconds')) { $WaitSeconds = 7200 }
+        if ($ExistingOnly -or $PSBoundParameters.ContainsKey('SessionId') -or $WaitSeconds -gt 7200) {
+            throw 'Recover accepts only a local wait of 0 to 7200 seconds, without a desktop selection.'
+        }
+        $options += @('--wait',"$WaitSeconds")
     } elseif ($Action -eq 'wait') {
         if ($ExistingOnly -or $SessionId) { throw 'Wait does not select a desktop.' }
         if (!$PSBoundParameters.ContainsKey('WaitSeconds')) { $WaitSeconds = 86400 }
@@ -176,10 +182,10 @@ try {
         throw 'No configured local runner. Check -InstallRoot or RDP_TEST_RUNNER_HOME and references/setup.md.'
     }
     # Never direct a chat-only workflow at an installation with a desktop preview.
-    if ($ConfirmCleanup -or $PromptForCleanup -or $Action -eq 'review' -or $Until -eq 'reminder') {
+    if ($ConfirmCleanup -or $PromptForCleanup -or $Action -in 'review','recover' -or $Until -eq 'reminder') {
         $helper=Join-Path $InstallRoot 'RdpCleanup.exe'
-        if (![IO.File]::Exists($helper) -or [Reflection.AssemblyName]::GetAssemblyName($helper).Version -lt [version]'0.2.13.0') {
-            throw 'Update the runner to v0.2.13 or later for chat-based exit review.'
+        if (![IO.File]::Exists($helper) -or [Reflection.AssemblyName]::GetAssemblyName($helper).Version -lt [version]'0.2.14.0') {
+            throw 'Update the runner to v0.2.14 or later for chat-based exit review.'
         }
     }
     $cli = Join-Path $InstallRoot 'rdp-test.ps1'

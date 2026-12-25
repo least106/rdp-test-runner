@@ -443,7 +443,7 @@ function Read-RdpCleanup($Status,$Request,$Identity,[string]$Inbox,[switch]$Stop
 }
 
 # An offer is a short-lived reference to a completed test, never an exit permit.
-function Test-RdpExitOffer($Job,$Source,[string]$Sid,[int]$Origin,[string]$OfferId) {
+function Test-RdpExitBinding($Job,$Source,[string]$Sid,[int]$Origin,[string]$OfferId) {
     $r=$Job.exitReview
     if ($OfferId -cnotmatch '\A[a-f0-9]{32}\z' -or $OfferId -eq ('0'*32) -or $OfferId -ceq $Job.id -or
         $r.state -cne 'awaitingChoice' -or $r.offerId -cne $OfferId -or $Job.state -cne 'passed' -or
@@ -454,7 +454,12 @@ function Test-RdpExitOffer($Job,$Source,[string]$Sid,[int]$Origin,[string]$Offer
         $r.pid -le 4 -or $r.created -cnotmatch '\A[0-9]{16,19}\z' -or !$r.logon -or
         $Job.confirmCleanup.registration -cne $Source.confirmCleanup.registration -or
         $Job.confirmCleanup.description -cne $Source.confirmCleanup.description) { return $false }
-    $age=[DateTimeOffset]::UtcNow-[DateTimeOffset]::Parse($r.offeredAt)
+    return $true
+}
+
+function Test-RdpExitOffer($Job,$Source,[string]$Sid,[int]$Origin,[string]$OfferId) {
+    if (!(Test-RdpExitBinding $Job $Source $Sid $Origin $OfferId)) { return $false }
+    $age=[DateTimeOffset]::UtcNow-[DateTimeOffset]::Parse($Job.exitReview.offeredAt)
     return $age.TotalSeconds -ge 0 -and $age.TotalSeconds -lt 300
 }
 

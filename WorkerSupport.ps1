@@ -419,6 +419,21 @@ function New-RdpExitOffer($Context) {
     return $review
 }
 
+function Get-RdpReviewOutcome([int]$Code,[TimeSpan]$Age) {
+    switch ($Code) {
+        0 { 'exited' }
+        1223 { 'declined' }
+        3 { 'expired' }
+        4 { 'unconfirmed' }
+        5 {
+            # Consent may return after the helper's 60-second claim expired.
+            # Never suggest another attempt for the same late selection.
+            if ($Age.TotalSeconds -ge 60) { 'expired' } else { 'manualReview' }
+        }
+        default { 'unavailable' }
+    }
+}
+
 function Invoke-RdpExitConfirmation($Context) {
     $request=$Context.Request
     $inbox=Join-Path $Context.Config.stateRoot "inbox\$($Context.SubmitterSid)"
@@ -444,7 +459,7 @@ function Invoke-RdpExitConfirmation($Context) {
     $null=Assert-RdpRunReady $Context
     $start=[Diagnostics.ProcessStartInfo]::new()
     $start.FileName=Join-Path $PSScriptRoot 'RdpCleanup.exe'
-    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.13.0') {
+    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.14.0') {
         throw 'Update the exit helper before requesting review.'
     }
     $start.WorkingDirectory=$PSScriptRoot
@@ -464,14 +479,10 @@ function Invoke-RdpExitConfirmation($Context) {
             if ($timer.Elapsed.TotalSeconds -ge 65) { $review.state='expired';break }
         }
         if ($review.state -notin 'expired','cancelled') {
-            $review.state=switch ($child.ExitCode) {
-                0 {'exited'}
-                1223 {'declined'}
-                3 {'expired'}
-                4 {'unconfirmed'}
-                5 {'manualReview'}
-                default {'unavailable'}
-            }
+            $age=$child.ExitTime.ToUniversalTime()-[IO.File]::GetCreationTimeUtc($path)
+            $review.helperExitCode=$child.ExitCode
+            $review.claimAgeMs=[long]$age.TotalMilliseconds
+            $review.state=Get-RdpReviewOutcome $child.ExitCode $age
         }
         if ($review.state -eq 'exited' -and (Get-RdpAppState $job.exitReview $job.session) -notin 'exited','replaced') {
             $review.state='unconfirmed'

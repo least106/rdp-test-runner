@@ -183,6 +183,17 @@ exit 0
         Require ($script:reviews -eq 1 -and $null -eq $r.processExitCode -and !$r.activity -and
             $r.exitReview.state -eq 'declined' -and $r.exitReview.handoff -eq 'ready') 'Review reran the test or lost a decline.'
     }
+    Check 'a late consent refusal is expired, without rewriting successful or declined outcomes' {
+        $early=[timespan]::FromMilliseconds(59999)
+        $edge=[timespan]::FromSeconds(60)
+        $late=[timespan]::FromMilliseconds(63270)
+        Require ((Get-RdpReviewOutcome 5 $early) -ceq 'manualReview' -and
+            (Get-RdpReviewOutcome 5 $edge) -ceq 'expired' -and
+            (Get-RdpReviewOutcome 5 $late) -ceq 'expired') 'Ambiguous or late helper outcome.'
+        Require ((Get-RdpReviewOutcome 0 $late) -ceq 'exited' -and
+            (Get-RdpReviewOutcome 1223 $late) -ceq 'declined' -and
+            (Get-RdpReviewOutcome 4 $late) -ceq 'unconfirmed') 'A different Windows outcome was lost.'
+    }
     Check 'Default is insufficient while this review helper still waits for consent' {
         $script:helperReads=0
         $script:helperDisposed=$false
