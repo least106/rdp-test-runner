@@ -6,7 +6,14 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\AutoDesktop.ps1"
 . "$PSScriptRoot\Queue.ps1"
 
-function Write-RdpReply($Value) { ConvertTo-Json -InputObject $Value -Depth 10 }
+function Write-RdpReply($Value) {
+    $json=ConvertTo-Json -InputObject $Value -Depth 10
+    if ($Value.reminderClaimed -or $Value.exitReview) {
+        # Windows PowerShell can redirect text through an OEM code page.
+        return [regex]::Replace($json,'[^\x00-\x7F]',{ param($m) '\u{0:x4}' -f [int][char]$m.Value })
+    }
+    return $json
+}
 
 function Add-RdpCleanupStatus($Status,$Request,[switch]$Stop) {
     if (!$Stop -and !$Status.activity.interactive) { return }
@@ -16,9 +23,15 @@ function Add-RdpCleanupStatus($Status,$Request,[switch]$Stop) {
         $Status | Add-Member -MemberType NoteProperty -Name cleanup -Value $cleanup
         # A later application exit must not erase an expired or kept choice.
         $pendingReply=$Status.exitReview.reminded -and $Status.exitReview.state -ceq 'awaitingChoice'
-        if (($Status.reviewPending -or $Status.reminderPending -or $pendingReply) -and @($cleanup.apps | Where-Object {
-            $_.pid -eq $Status.exitReview.pid -and $_.created -ceq $Status.exitReview.created -and
-            ($_.exitObservedAt -or $_.approved) }).Count) {
+        $observed=$false
+        if ($Status.reviewPending -or $Status.reminderPending -or $pendingReply) {
+            foreach ($target in Get-RdpExitInstances $Status.exitReview) {
+                if (@($cleanup.apps | Where-Object {
+                    $_.pid -eq $target.pid -and $_.created -ceq $target.created -and
+                    ($_.exitObservedAt -or $_.approved) }).Count) { $observed=$true;break }
+            }
+        }
+        if ($observed) {
             $Status.reviewPending=$false
             $Status.reminderPending=$false
             $Status.exitReview.state='unavailable'
@@ -61,8 +74,8 @@ function Write-RdpIntakeStatus($Record,$Inbox) {
 
 try {
     $command = $args[0]
-    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel','stop','review','remind','recover','drain') {
-        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] | status ID | cancel ID | stop ID | remind ID --wait SECONDS | recover --wait SECONDS | review ID --offer ID --choice keep|showUac'
+    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel','stop','review','remind','recover','delivered','drain') {
+        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] | status ID | cancel ID | stop ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac [--batch ID]'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -120,11 +133,13 @@ try {
         if ($args.Count -ne 3 -or $args[1] -cne '--wait' -or $args[2] -cnotmatch '\A[0-9]{1,4}\z' -or
             [int]$args[2] -gt 7200) { throw 'Expected recover --wait SECONDS (0-7200).' }
         $batch=Receive-RdpReminders $config $identity $inbox ([int]$args[2])
-        # Redirected Windows PowerShell can encode stdout using an OEM code
-        # page. Keep recovery JSON portable even for non-ASCII app purposes.
-        $json=ConvertTo-Json -InputObject $batch -Depth 10
-        [regex]::Replace($json,'[^\x00-\x7F]',{ param($m) '\u{0:x4}' -f [int][char]$m.Value })
+        Write-RdpReply $batch
         if ($batch.waitExpired) { exit 3 }
+        exit 0
+    }
+    if ($command -eq 'delivered') {
+        if ($args.Count -ne 4 -or $args[2] -cne '--offer') { throw 'Expected delivered ID --offer ID.' }
+        Write-RdpReply (Confirm-RdpReminderDelivery $config $identity $inbox $args[1] $args[3])
         exit 0
     }
     if ($command -eq 'remind') {
@@ -137,17 +152,18 @@ try {
         $status=Get-RdpStatus $config $request $inbox $identity.UserSid
         Add-RdpCleanupStatus $status $request
         if (!$status.PSObject.Properties['reviewPending']) { throw 'The test has no completed exit offer.' }
-        $issued=$null
+        $batch=$null
         if ($status.reminderPending -and [int]$args[3]) {
             $batch=Receive-RdpReminders $config $identity $inbox ([int]$args[3]) $id
-            if ($batch.reminderIssued) { $issued=$batch.items[0].offerId }
         }
         $status=Get-RdpStatus $config $request $inbox $identity.UserSid
         Add-RdpCleanupStatus $status $request
-        $status.reviewPending=[bool]($issued -and $status.exitReview.reminded -and
-            $status.exitReview.offerId -ceq $issued -and $status.exitReview.state -ceq 'awaitingChoice')
-        $status | Add-Member NoteProperty reminderIssued $status.reviewPending
-        if ($status.reminderPending -and [int]$args[3]) {
+        $status.reviewPending=$false
+        $status | Add-Member NoteProperty reminderIssued $false
+        $claimed=[bool]($batch.reminderClaimed -and $status.reminderPending)
+        $status | Add-Member NoteProperty reminderClaimed $claimed
+        if ($claimed) { $status | Add-Member NoteProperty reminderClaim $batch.items[0] }
+        if (!$claimed -and $status.reminderPending -and [int]$args[3] -and !$batch.ownedElsewhere) {
             $status | Add-Member NoteProperty waitExpired $true
             Write-RdpReply $status
             exit 3
@@ -156,11 +172,12 @@ try {
         exit 0
     }
     if ($command -eq 'review') {
-        if ($args.Count -ne 6 -or $args[2] -cne '--offer' -or $args[4] -cne '--choice') {
+        if ($args.Count -notin 6,8 -or $args[2] -cne '--offer' -or $args[4] -cne '--choice' -or
+            ($args.Count -eq 8 -and ($args[6] -cne '--batch' -or $args[7] -cnotmatch '\A[a-f0-9]{32}\z'))) {
             throw 'Expected review ID --offer ID --choice keep|showUac'
         }
         $id=$args[1]
-        Submit-RdpReviewChoice $config $identity $inbox $id $args[3] $args[5]
+        Submit-RdpReviewChoice $config $identity $inbox $id $args[3] $args[5] $args[7]
         $request=Read-RdpJson "$inbox\$id.json"
         $status=Get-RdpStatus $config $request $inbox $identity.UserSid
         Add-RdpCleanupStatus $status $request

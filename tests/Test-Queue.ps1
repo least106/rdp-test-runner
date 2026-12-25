@@ -58,7 +58,7 @@ try {
     foreach ($file in 'Common.ps1','Session.ps1','rdp-test.ps1','Queue.ps1','Register-Project.ps1','JobProcess.cs') {
         [IO.File]::WriteAllText("$lab\$file",[IO.File]::ReadAllText("$runner\$file").Replace('Local\RdpTestRunner.QueueActive',"Local\$leaf.active"))
     }
-    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.14.0")] public class CheckVersion { public static void Main() {} }' -OutputAssembly "$lab\RdpCleanup.exe" -OutputType WindowsApplication
+    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.15.0")] public class CheckVersion { public static void Main() {} }' -OutputAssembly "$lab\RdpCleanup.exe" -OutputType WindowsApplication
     [IO.File]::WriteAllText("$lab\AutoDesktop.ps1",@'
 function Get-RdpExecutionIdentity { [pscustomobject]@{Session=1;UserSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value} }
 function Enter-RdpLifecycle {
@@ -319,26 +319,49 @@ function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
     Wait-ForFile "$lab\state\jobs\$fast\result.json"
     $last=[IO.File]::GetCreationTimeUtc("$lab\state\jobs\$fast\result.json")
     $replies=@((Receive-Receipt $firstWait 0 passed),(Receive-Receipt $otherWait 0 passed))
-    $fresh=@($replies|Where-Object reminderIssued)
+    $fresh=@($replies|Where-Object reminderClaimed)
     $again=Invoke-TestCli @('remind',$busyId,'--wait','1')
-    $new=$fresh[0].exitReview.offerId
-    $issuedAt=[DateTimeOffset]::Parse($fresh[0].exitReview.offeredAt).UtcDateTime
-    Require ($fresh.Count -eq 1 -and $new -and $new -cne $busyOffer -and $fresh[0].reviewPending -and
-        ($issuedAt-$last).TotalSeconds -ge 2.9 -and !$again.reminderIssued -and !$again.reviewPending -and
+    $new=$fresh[0].reminderClaim.offerId
+    $issuedAt=[DateTimeOffset]::Parse($fresh[0].reminderClaim.claimedAt).UtcDateTime
+    Require ($fresh.Count -eq 1 -and $new -and $new -cne $busyOffer -and !$fresh[0].reviewPending -and !$fresh[0].reminderIssued -and
+        ($issuedAt-$last).TotalSeconds -ge 2.9 -and !$again.reminderClaimed -and !(Test-Path "$inbox\$busyId.reminder.json") -and !$again.reviewPending -and
         !(Test-Path "$inbox\$new.json") -and !(Test-Path "$inbox\$new.turn.json")) 'Duplicate reminder, early wake or unsolicited dispatch.'
     'PASS racing waiters, quick intervening test, reattach after timeout, no turn or UAC on notification'
+    $null=Invoke-TestCli @('review',$busyId,'--offer',$new,'--choice','showUac') 1 '*already consumed*'
+    $null=Invoke-TestCli @('delivered',$busyId,'--offer',$busyOffer) 1 '*mismatched*'
+    $delivery=Invoke-TestCli @('delivered',$busyId,'--offer',$new)
+    $duplicate=Invoke-TestCli @('delivered',$busyId,'--offer',$new)
+    Require ($delivery.delivered -and $delivery.offerId -ceq $new -and $delivery.offeredAt -ceq $duplicate.offeredAt -and
+        !(Test-Path "$inbox\$new.json")) 'Delivery retried, changed the deadline or launched a job.'
+    'PASS a claim is not a delivery, an undelivered claim cannot authorize review, delivery is idempotent'
     Invoke-TestCli @('review',$busyId,'--offer',$busyOffer,'--choice','showUac') 1 '*already consumed*'
     $lock=[IO.File]::Open("$lab\external.lock",'Open','ReadWrite','None')
     $lost=Invoke-TestCli @('review',$busyId,'--offer',$new,'--choice','showUac') 4
     $lock.Dispose();$lock=$null
     $ended=Invoke-TestCli @('remind',$busyId,'--wait','5')
-    Require ($lost.exitReview.state -ceq 'busy' -and !$lost.reminderPending -and !$ended.reminderIssued -and
+    Require ($lost.exitReview.state -ceq 'busy' -and !$lost.reminderPending -and !$ended.reminderClaimed -and
         !(Test-Path "$inbox\$new.json")) 'Second conflict repeated the reminder or queued consent.'
     'PASS second busy response is final and the first selection cannot be replayed'
 
     $key=New-TestOffer
     $asked=Invoke-TestCli @('remind',$key,'--wait','15')
-    Require ($asked.reminderIssued -and $asked.exitReview.reminded -and !$asked.reminderPending) 'Earlier 5-minute offer did not renew.'
+    Require ($asked.reminderClaimed -and !$asked.reviewPending -and $asked.reminderPending) 'Missing original claim.'
+    $abandoned=$asked.reminderClaim.offerId
+    $short=Invoke-TestCli @('recover','--wait','1') 3
+    Require ($short.waitExpired -and !$short.reminderClaimed) 'Unexpired claim was stolen.'
+    $claim=Read-RdpJson "$inbox\$key.reminder-claim.json"
+    $claim.claimedAt=[DateTimeOffset]::UtcNow.AddSeconds(-61).ToString('o')
+    Write-RdpJson "$inbox\$key.reminder-claim.json" $claim -Replace
+    $null=Invoke-TestCli @('delivered',$key,'--offer',$abandoned) 1 '*stale*'
+    $recovery=Invoke-TestCli @('recover','--wait','15')
+    $latest=$recovery.items[0].offerId
+    Require ($recovery.count -eq 1 -and $recovery.reminderClaimed -and $latest -cne $abandoned) 'Claim did not transfer.'
+    $null=Invoke-TestCli @('delivered',$key,'--offer',$abandoned) 1 '*stale*'
+    $null=Invoke-TestCli @('delivered',$key,'--offer',$latest)
+    $asked=Invoke-TestCli @('status',$key)
+    Require ($asked.exitReview.reminded -and $asked.exitReview.offerId -ceq $latest -and !$asked.reminderPending) 'No delivery.'
+    $null=Invoke-TestCli @('review',$key,'--offer',$abandoned,'--choice','showUac') 1 '*already consumed*'
+    'PASS claim expiry transfers an unasked reminder to another client and fences off all stale replies'
     $args2=@('review',$key,'--offer',$asked.exitReview.offerId,'--choice','showUac')
     $resolved=Invoke-TestCli $args2
     Invoke-TestCli $args2 1 '*already consumed*'
@@ -360,11 +383,11 @@ function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
         Start-Sleep -Milliseconds 80
     }
     $quiet=Invoke-TestCli @('recover','--wait','5')
-    Require ($quiet.ownedElsewhere -eq 1 -and !$quiet.reminderIssued -and !$quiet.items.Count) 'A scan displaced the original waiter.'
+    Require ($quiet.ownedElsewhere -eq 1 -and !$quiet.reminderClaimed -and !$quiet.items.Count) 'A scan displaced the original waiter.'
     $original.process.Kill()
     Require ($original.process.WaitForExit(3000)) 'Test listener still alive.'
     $timed=Invoke-TestCli @('recover','--wait','1') 3
-    Require ($timed.waitExpired -and !$timed.reminderIssued -and !(Test-Path "$inbox\$x.reminder.json")) 'Recovery timeout consumed the notice.'
+    Require ($timed.waitExpired -and !$timed.reminderClaimed -and !(Test-Path "$inbox\$x.reminder.json")) 'Recovery timeout consumed the notice.'
     'PASS original listener wins, interruption releases ownership, a short recovery timeout preserves the deadline'
 
     $y=New-TestOffer 'other'
@@ -386,7 +409,7 @@ function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
         Write-RdpJson $rPath $badJob -Replace
     }
     $preview=Invoke-TestCli @('recover','--wait','0')
-    Require ($preview.pendingCount -eq 2 -and !$preview.items.Count -and !$preview.reminderIssued -and
+    Require ($preview.pendingCount -eq 2 -and !$preview.items.Count -and !$preview.reminderClaimed -and
         !(Test-Path "$inbox\$x.reminder.json") -and !(Test-Path "$inbox\$y.reminder.json")) 'Discovery disclosed or consumed a choice.'
     $null=Invoke-TestCli @('recover','--wait','7201') 1 '*Expected recover*'
     $null=Invoke-TestCli @('recover','--wait','2','--choice','showUac') 1 '*Expected recover*'
@@ -400,7 +423,7 @@ function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
     $lock.Dispose();$lock=$null
     Wait-ForFile "$lab\state\jobs\$after\result.json"
     $batches=@((Receive-Receipt $one 0 batch),(Receive-Receipt $two 0 batch))
-    $winner=@($batches|Where-Object reminderIssued)
+    $winner=@($batches|Where-Object reminderClaimed)
     Require ($winner.Count -eq 1 -and $winner[0].count -eq 2 -and $winner[0].items.Count -eq 2 -and
         $winner[0].items.id -contains $x -and $winner[0].items.id -contains $y -and
         $winner[0].items.project -contains 'other' -and $winner[0].items.project -contains 'demo') 'Split or repeated handoff.'
@@ -409,30 +432,62 @@ function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
         Require ($item.offerId -cne $item.originalOfferId -and $item.description -ceq $expected -and
             !$item.jobDirectory -and !$item.userSid -and !(Test-Path "$inbox\$($item.offerId).json") -and
             !(Test-Path "$inbox\$($item.offerId).turn.json") -and
-            ([DateTimeOffset]::Parse($item.offeredAt).UtcDateTime-[IO.File]::GetCreationTimeUtc("$lab\state\jobs\$after\result.json")).TotalSeconds -ge 2.9) 'Bad notice or premature dispatch.'
+            ([DateTimeOffset]::Parse($item.claimedAt).UtcDateTime-[IO.File]::GetCreationTimeUtc("$lab\state\jobs\$after\result.json")).TotalSeconds -ge 2.9) 'Bad notice or premature dispatch.'
     }
     foreach ($client in $one,$two) {
         Require ([IO.File]::ReadAllText("$($client.base).out") -cnotmatch '[^\x00-\x7F]') 'Recovery receipt depends on the local code page.'
     }
     'PASS redirected recovery preserves non-ASCII purpose across console code pages'
+    foreach ($claimed in $winner[0].items) {
+        $null=Invoke-TestCli @('delivered',$claimed.id,'--offer',$claimed.offerId)
+    }
     $item=$winner[0].items[0]
     $kept=Invoke-TestCli @('review',$item.id,'--offer',$item.offerId,'--choice','keep')
     $noMore=Invoke-TestCli @('recover','--wait','4')
     $direct=Invoke-TestCli @('remind',$winner[0].items[1].id,'--wait','1')
-    Require ($kept.exitReview.state -ceq 'kept' -and !$noMore.reminderIssued -and !$noMore.pendingCount -and
-        !$direct.reminderIssued -and !$direct.reviewPending) 'Kept or unanswered items reissued.'
+    Require ($kept.exitReview.state -ceq 'kept' -and !$noMore.reminderClaimed -and !$noMore.pendingCount -and
+        !$direct.reminderClaimed -and !$direct.reviewPending) 'Kept or unanswered items reissued.'
     'PASS two chats yield one cross-project batch after FIFO, distinct choices and no replay on silence'
+
+    $key=New-TestOffer
+    $batchId=[guid]::NewGuid().ToString('N')
+    $original=Read-RdpJson "$inbox\$key.choice.json"
+    $original | Add-Member NoteProperty batchId $batchId
+    Write-RdpJson "$inbox\$key.choice.json" $original -Replace
+    $path="$lab\state\jobs\$key\result.json"
+    $job=Read-RdpJson $path
+    $members=@(foreach ($number in 321,456) {
+        [pscustomobject]@{pid=$number;created="134426520970845$number";image='Sample.exe';state='present'}
+    })
+    $job.activity.externalProcesses=$members
+    $job.exitReview.PSObject.Properties.Remove('pid')
+    $job.exitReview.PSObject.Properties.Remove('created')
+    $job.exitReview | Add-Member NoteProperty batchId $batchId
+    $job.exitReview | Add-Member NoteProperty instances $members
+    Write-RdpJson $path $job -Replace
+    $batch=Invoke-TestCli @('recover','--wait','12')
+    $item=$batch.items[0]
+    Require ($batch.reminderClaimed -and $item.batchId -ceq $batchId -and
+        ($item.instances.pid -join ',') -ceq '321,456' -and !$item.pid) 'Recovery silently selected one target.'
+    $null=Invoke-TestCli @('delivered',$key,'--offer',$item.offerId)
+    $args2=@('review',$key,'--offer',$item.offerId,'--choice','showUac')
+    $null=Invoke-TestCli $args2 1 '*exact batch*'
+    $null=Invoke-TestCli ($args2+@('--batch',$key)) 1 '*exact batch*'
+    Require (!(Test-Path "$inbox\$key.reply.json") -and !(Test-Path "$inbox\$($item.offerId).json")) 'Mismatched batch dispatched.'
+    $resolved=Invoke-TestCli ($args2+@('--batch',$batchId))
+    Require ($resolved.exitReview.state -ceq 'declined' -and $resolved.exitReview.reviewJobId -ceq $item.offerId) 'Batch did not dispatch exactly one review.'
+    'PASS explicit batch identity required for the complete recovered set, no implicit single-instance escalation'
 
     $key=New-TestOffer
     [IO.File]::WriteAllText("$lab\gone",$key)
     $gone=Invoke-TestCli @('remind',$key,'--wait','15')
-    Require (!$gone.reminderIssued -and !$gone.reminderPending -and $gone.exitReview.state -ceq 'unavailable') 'Stale target received a prompt.'
+    Require (!$gone.reminderClaimed -and !$gone.reminderPending -and $gone.exitReview.state -ceq 'unavailable') 'Stale target received a prompt.'
     $key=New-TestOffer
     $note=Read-RdpJson "$inbox\$key.choice.json"
     $note.remind=$false
     Write-RdpJson "$inbox\$key.choice.json" $note -Replace
     $legacy=Invoke-TestCli @('remind',$key,'--wait','2')
-    Require (!$legacy.reminderIssued -and !$legacy.reminderPending -and !(Test-Path "$inbox\$key.reminder.json")) 'Old busy history replayed.'
+    Require (!$legacy.reminderClaimed -and !$legacy.reminderPending -and !(Test-Path "$inbox\$key.reminder.json")) 'Old busy history replayed.'
     $note.remind=$true
     $note.chosenAt=[DateTime]::UtcNow.AddHours(-3).ToString('o')
     $past=Read-RdpJson "$lab\state\jobs\$key\result.json"
@@ -440,7 +495,7 @@ function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
     Write-RdpJson "$lab\state\jobs\$key\result.json" $past -Replace
     Write-RdpJson "$inbox\$key.choice.json" $note -Replace
     $stale=Invoke-TestCli @('remind',$key,'--wait','5')
-    Require ($stale.exitReview.state -ceq 'expired' -and !$stale.reminderIssued) 'Expired reminder revived.'
+    Require ($stale.exitReview.state -ceq 'expired' -and !$stale.reminderClaimed) 'Expired reminder revived.'
     'PASS missing instance, legacy busy and expired reminders stay silent'
 
     # Simulate a late exit observed after an unanswered reminder expired.

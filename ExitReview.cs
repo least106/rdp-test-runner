@@ -19,7 +19,7 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: AssemblyVersion("0.2.14.0")]
+[assembly: AssemblyVersion("0.2.15.0")]
 namespace RdpTest {
     [DataContract]
     sealed class Seen {
@@ -53,6 +53,7 @@ namespace RdpTest {
         [DataMember] public string choice { get; set; }
         [DataMember] public string chosenAt { get; set; }
         [DataMember] public bool remind { get; set; }
+        [DataMember] public string batchId { get; set; }
     }
     [DataContract]
     sealed class IdleReminder {
@@ -60,6 +61,8 @@ namespace RdpTest {
         [DataMember] public string state { get; set; }
         [DataMember] public string original { get; set; }
         [DataMember] public string busyAt { get; set; }
+        [DataMember] public string claimedAt { get; set; }
+        [DataMember] public string batchId { get; set; }
         [DataMember] public string offerId { get; set; }
         [DataMember] public string offeredAt { get; set; }
     }
@@ -69,6 +72,8 @@ namespace RdpTest {
         [DataMember] public string offerId { get; set; }
         [DataMember] public string offeredAt { get; set; }
         [DataMember] public string logon { get; set; }
+        [DataMember] public string batchId { get; set; }
+        [DataMember] public Seen[] instances { get; set; }
         [DataMember] public string created { get; set; }
         [DataMember] public string image { get; set; }
         [DataMember] public int pid { get; set; }
@@ -319,10 +324,13 @@ namespace RdpTest {
             handle = Activity.OpenProcess(0x1000 | 0x100000 | 1,false,pid);
             if (Verify(handle) != Image) throw new UnauthorizedAccessException();
         }
-        public int FinishCompanion(Func<bool> current) {
+        public void PinCompanion() {
             Pin();
-            if (!Elevated() || !current() || Verify(handle)!=Image) return 5;
-            return TerminateProcess(handle,125) && WaitForSingleObject(handle,1500)==0 ? 0 : 4;
+            if (!Elevated()) throw new UnauthorizedAccessException();
+        }
+        public bool FinishCompanion(Func<bool> current) {
+            if (Verify(handle)!=Image || !Elevated() || !current()) return false;
+            return TerminateProcess(handle,125) && WaitForSingleObject(handle,1500)==0;
         }
         public void Arm() {
             // Never open a terminate handle until the operator checked this exact instance.
@@ -401,8 +409,9 @@ namespace RdpTest {
     // The description is a label, never authority. For the one-confirmation
     // path, derive the target from the deployment record and original live job.
     sealed class ExitConfirmation {
-        public Candidate Item;
+        public Candidate[] Items;
         public string Purpose, Image, Digest;
+        DateTime issued;
         static readonly StringComparison IgnoreCase=StringComparison.OrdinalIgnoreCase;
         static string Hash(Stream stream) {
             using (var sha=SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","");
@@ -428,8 +437,9 @@ namespace RdpTest {
                 review.session!=session || review.userSid!=sid || review.submitterSid!=sid ||
                 !review.interactive || review.managed!=false || review.state!="running" || review.workerPid<=0) return null;
             var dir=Run.Child(jobs,id);
-            var item=catalog.Items.Where(x=>x.Job.id==id).SingleOrDefault();
-            if (item==null || item.Running || Catalog.StillRunning(root,id)) return null;
+            var items=catalog.Items.Where(x=>x.Job.id==id).OrderBy(x=>x.App.pid).ToArray();
+            if (items.Length<1 || items.Length>16 || items.Any(x=>x.Running) || Catalog.StillRunning(root,id)) return null;
+            var item=items[0];
             var start=Run.Read(dir,"started.json");
             var source=Run.Read(dir,"result.json");
             var offer=source.exitReview;
@@ -444,10 +454,22 @@ namespace RdpTest {
                 review.snapshot!=start.snapshot || review.project!=start.project || review.suite!=start.suite ||
                 source.snapshot!=start.snapshot || source.project!=start.project || source.suite!=start.suite ||
                 offer==null || !Catalog.ValidKey(offer.offerId) || offer.offerId==id || offer.state!="awaitingChoice" ||
-                offer.logon!=logon.ToString(CultureInfo.InvariantCulture) || offer.pid!=app.pid ||
-                offer.created!=app.created || offer.image!=app.image ||
-                choice.id!=id || choice.offerId!=offer.offerId ||
+                offer.logon!=logon.ToString(CultureInfo.InvariantCulture) || offer.image!=app.image ||
+                choice.id!=id || choice.offerId!=offer.offerId || choice.batchId!=offer.batchId ||
                 File.Exists(Path.Combine(inbox,reviewId+".cancel"))) return null;
+            if (items.Length==1) {
+                if (offer.instances!=null || offer.batchId!=null || offer.pid!=app.pid || offer.created!=app.created) return null;
+            } else {
+                if (!Catalog.ValidKey(offer.batchId) || offer.batchId==id || offer.batchId==reviewId || offer.batchId==offer.offerId ||
+                    offer.pid!=0 || offer.created!=null || offer.instances==null || offer.instances.Length!=items.Length) return null;
+                for (int i=0;i<items.Length;i++) {
+                    var expected=offer.instances[i];
+                    var row=items[i];
+                    if (row.Job!=job || expected==null || expected.pid!=row.App.pid || expected.created!=row.App.created ||
+                        expected.image!=app.image || row.App.image!=app.image || expected.state!="present" ||
+                        (i>0 && row.App.pid<=items[i-1].App.pid)) return null;
+                }
+            }
             var offered=Catalog.Utc(offer.offeredAt);
             if (offered<Catalog.Utc(job.rootExitedAt)) return null;
             string binding=offer.offerId;
@@ -458,14 +480,19 @@ namespace RdpTest {
                 var busy=Catalog.Utc(choice.chosenAt);
                 if (busy<offered || (busy-offered).TotalSeconds>=300) return null;
                 var note=Run.ReadRecord<IdleReminder>(inbox,id+".reminder.json");
-                if (note.id!=id || note.state!="issued" || note.original!=offer.offerId ||
+                if (note.id!=id || note.batchId!=offer.batchId || note.original!=offer.offerId ||
                     note.offerId!=reviewId || note.busyAt!=choice.chosenAt) return null;
                 offered=Catalog.Utc(note.offeredAt);
+                if (note.state=="delivered") {
+                    var claimed=Catalog.Utc(note.claimedAt);
+                    if ((claimed-busy).TotalSeconds<3 || offered<claimed || (offered-claimed).TotalSeconds>=60) return null;
+                    binding+="\n"+note.claimedAt;
+                } else if (note.state!="issued" || note.claimedAt!=null || offer.batchId!=null) return null;
                 if ((offered-busy).TotalSeconds<3 || (offered-busy).TotalSeconds>=7200) return null;
                 binding+="\n"+note.busyAt+"\n"+note.offeredAt;
                 choice=Run.ReadRecord<ExitChoice>(inbox,id+".reply.json");
             }
-            if (choice.id!=id || choice.offerId!=reviewId || choice.choice!="showUac" || choice.remind) return null;
+            if (choice.id!=id || choice.offerId!=reviewId || choice.batchId!=offer.batchId || choice.choice!="showUac" || choice.remind) return null;
             var chosen=Catalog.Utc(choice.chosenAt);
             var issued=File.GetCreationTimeUtc(Run.Child(reviewDir,"finish.claim"));
             if (chosen<offered || (chosen-offered).TotalSeconds>=300 || issued<chosen ||
@@ -474,10 +501,10 @@ namespace RdpTest {
                 !job.Matches(start,id,sid,session) || start.started==null || Catalog.Utc(start.started)!=item.Started ||
                 item.Started.ToFileTimeUtc()<logon || start.project+" / "+start.suite!=item.Title ||
                 job.rootExitCode!=0 || String.IsNullOrEmpty(job.rootExitedAt) || !String.IsNullOrEmpty(job.observationError) ||
-                job.externalProcesses.Any(x=>x==null || (x.state!="exited" && x.state!="replaced" && x!=app)) ||
-                job.externalProcesses.Count(x=>String.Equals(x.image,app.image,IgnoreCase))!=1 ||
+                job.externalProcesses.Any(x=>x==null || (x.state!="exited" && x.state!="replaced" && !items.Any(row=>row.App==x))) ||
+                job.externalProcesses.Count(x=>String.Equals(x.image,app.image,IgnoreCase))!=items.Length ||
                 !Regex.IsMatch(app.image??"", @"\A[A-Za-z0-9][A-Za-z0-9_-]{0,62}\.exe\z") || request.image!=app.image ||
-                Catalog.Utc(app.observedAt)>Catalog.Utc(job.rootExitedAt) ||
+                items.Any(row=>Catalog.Utc(row.App.observedAt)>Catalog.Utc(job.rootExitedAt)) ||
                 File.Exists(Path.Combine(root,"state","inbox",sid,id+".cancel"))) return null;
             var elapsed=DateTime.UtcNow-issued;
             if (elapsed<TimeSpan.Zero || elapsed.TotalSeconds>=60) return null;
@@ -488,34 +515,35 @@ namespace RdpTest {
                 !Regex.IsMatch(reg.snapshot??"",@"\A[a-f0-9]{64}\z") || reg.snapshot!=start.snapshot ||
                 !Regex.IsMatch(target.sha256??"",@"\A[A-F0-9]{64}\z") ||
                 !String.Equals(reg.snapshotRoot,Path.Combine(root,"snapshots",request.registration),IgnoreCase)) return null;
-            string image;
-            using(var handle=Activity.OpenProcess(0x1000,false,app.pid)) {
-                if (handle.IsInvalid || Activity.Start(handle).ToString(CultureInfo.InvariantCulture)!=app.created ||
-                    !Activity.SameSession(app.pid,session)) return null;
-                image=Activity.Image(handle);
+            string image=Path.Combine(reg.sourceRoot,app.image);
+            if (!ExitPermit.AllowedPath(image,null,null) || new DriveInfo(image.Substring(0,1)).DriveType!=DriveType.Fixed) return null;
+            foreach (var row in items) {
+                using(var handle=Activity.OpenProcess(0x1000,false,row.App.pid)) {
+                    if (handle.IsInvalid || Activity.Start(handle).ToString(CultureInfo.InvariantCulture)!=row.App.created ||
+                        !Activity.SameSession(row.App.pid,session) || !String.Equals(Activity.Image(handle),image,IgnoreCase)) return null;
+                }
             }
-            if (!ExitPermit.AllowedPath(image,null,null) ||
-                !String.Equals(image,Path.Combine(reg.sourceRoot,app.image),IgnoreCase) ||
-                new DriveInfo(image.Substring(0,1)).DriveType!=DriveType.Fixed) return null;
             var info=FileVersionInfo.GetVersionInfo(image);
             if (!ExitPermit.AllowedPath(image,info.OriginalFilename,info.CompanyName) ||
                 FileHash(Run.Child(reg.sourceRoot,app.image))!=target.sha256 ||
                 FileHash(Run.Child(Run.Child(Run.Child(root,"snapshots"),request.registration),app.image))!=target.sha256) return null;
             // Bind both sides of the Windows consent dialog to exactly what was shown.
-            var bytes=Encoding.UTF8.GetBytes(String.Join("\n",new [] {id,reviewId,binding,choice.chosenAt,item.Instance,item.Title,image,
+            var bytes=Encoding.UTF8.GetBytes(String.Join("\n",new [] {id,reviewId,binding,choice.chosenAt,offer.batchId,
+                String.Join(",",items.Select(x=>x.Instance)),item.Title,image,
                 start.started,start.snapshot,job.rootStartedAt,job.rootPid.ToString(),job.workerPid.ToString(),
                 request.registration,request.description,target.sha256,issued.Ticks.ToString(),logon.ToString()}));
             using(var data=new MemoryStream(bytes))
-                return new ExitConfirmation {Item=item,Purpose=request.description,Image=image,Digest=Hash(data)};
+                return new ExitConfirmation {Items=items,Purpose=request.description,Image=image,Digest=Hash(data),issued=issued};
         }
         static ExitConfirmation Current(string id) {
             var catalog=ReviewSession.Discover();
             var match=Match(ReviewSession.Root,id,ReviewSession.Sid,ReviewSession.Id,ReviewSession.Logon,catalog);
-            if (match==null || Activity.Approved(match.Item.Job.id,ReviewSession.Id,match.Item.App.pid,match.Item.App.created))
+            if (match==null || match.Items.Any(row=>Activity.Approved(row.Job.id,ReviewSession.Id,row.App.pid,row.App.created)))
                 throw new InvalidOperationException();
             var visible=Activity.Visible();
-            if (!visible.Contains(match.Item.App.pid) || visible.Any(pid=>pid!=match.Item.App.pid &&
-                String.Equals(Activity.Inspect(pid,ReviewSession.Id).ElementAtOrDefault(2),match.Item.App.image,IgnoreCase)))
+            var ids=new HashSet<int>(match.Items.Select(x=>x.App.pid));
+            if (ids.Any(pid=>!visible.Contains(pid)) || visible.Any(pid=>!ids.Contains(pid) &&
+                String.Equals(Activity.Inspect(pid,ReviewSession.Id).ElementAtOrDefault(2),match.Items[0].App.image,IgnoreCase)))
                 throw new InvalidOperationException();
             return match;
         }
@@ -534,17 +562,40 @@ namespace RdpTest {
                 return e.NativeErrorCode==1223 ? 1223 : 5;
             } catch { return 5; }
         }
+        bool StillAuthorized(string id) {
+            if (!ReviewSession.Active()) return false;
+            var state=Run.Child(ReviewSession.Root,"state");
+            var inbox=Run.Child(Run.Child(state,"inbox"),ReviewSession.Sid);
+            var dir=Run.Child(Run.Child(state,"jobs"),id);
+            if (File.Exists(Path.Combine(inbox,id+".cancel")) || File.Exists(Path.Combine(inbox,Items[0].Job.id+".cancel")) ||
+                !Catalog.StillRunning(ReviewSession.Root,id) || !Catalog.Locked(dir,"finish.claim") ||
+                File.GetCreationTimeUtc(Run.Child(dir,"finish.claim"))!=issued) return false;
+            var age=DateTime.UtcNow-issued;
+            return age>=TimeSpan.Zero && age.TotalSeconds<60;
+        }
         public static int Confirm(string id,string digest) {
+            var permits=new List<ExitPermit>();
+            int completed=0;
             try {
                 var match=Current(id);
                 if (match.Digest!=digest) return 5;
-                using(var permit=new ExitPermit(match.Item.Job,match.Item.App,ReviewSession.Sid)) {
-                    if (permit.Image!=match.Image) return 5;
-                    return permit.FinishCompanion(delegate {
-                        return Current(id).Digest==digest && ReviewSession.Active();
-                    });
+                // Pin and check the entire frozen set before touching any member.
+                // Never resolve another process once the first instance exits.
+                foreach (var row in match.Items) {
+                    var permit=new ExitPermit(row.Job,row.App,ReviewSession.Sid);
+                    permits.Add(permit);
+                    if (!String.Equals(permit.Image,match.Image,IgnoreCase)) return 5;
+                    permit.PinCompanion();
                 }
-            } catch { return 5; }
+                if (Current(id).Digest!=digest) return 5;
+                for (int i=0;i<permits.Count;i++) {
+                    if (!permits[i].FinishCompanion(delegate { return match.StillAuthorized(id); }))
+                        return completed==0 ? 4 : 0x10000 | completed;
+                    completed|=1<<i;
+                }
+                return 0;
+            } catch { return completed==0 ? 5 : 0x10000 | completed; }
+            finally { foreach (var permit in permits) permit.Dispose(); }
         }
     }
 

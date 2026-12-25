@@ -194,6 +194,23 @@ exit 0
             (Get-RdpReviewOutcome 1223 $late) -ceq 'declined' -and
             (Get-RdpReviewOutcome 4 $late) -ceq 'unconfirmed') 'A different Windows outcome was lost.'
     }
+    Check 'batch outcomes require an individual exit observation and a matching helper bit' {
+        $targets=@(foreach ($number in 11,12,13) {
+            [pscustomobject]@{pid=$number;created="1344265209708452$number";image='Demo.exe'}
+        })
+        $frozen=[pscustomobject]@{instances=$targets;batchId=[guid]::NewGuid().ToString('N')}
+        function Get-RdpAppState($x,$s) { if ($x.pid -eq 13) { 'present' } else { 'exited' } }
+        $result=[ordered]@{state='unavailable';helperExitCode=65537}
+        Set-RdpInstanceOutcomes $result $frozen 3
+        Require ($result.state -ceq 'partial' -and $result.batchId -ceq $frozen.batchId -and
+            ($result.instances.state -join ',') -ceq 'exited,unconfirmed,unconfirmed') 'Partial acknowledgement leaked to another instance.'
+        $result=[ordered]@{state='exited';helperExitCode=0}
+        Set-RdpInstanceOutcomes $result $frozen 3
+        Require (($result.instances.state -join ',') -ceq 'exited,exited,unconfirmed' -and $result.state -ceq 'partial') 'Live target marked exited.'
+        $result=[ordered]@{state='declined';helperExitCode=1223}
+        Set-RdpInstanceOutcomes $result $frozen 3
+        Require (($result.instances.state -join ',') -ceq 'declined,declined,declined') 'Decline lost.'
+    }
     Check 'Default is insufficient while this review helper still waits for consent' {
         $script:helperReads=0
         $script:helperDisposed=$false

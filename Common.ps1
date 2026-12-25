@@ -400,7 +400,10 @@ function Read-RdpCleanup($Status,$Request,$Identity,[string]$Inbox,[switch]$Stop
         $row = [ordered]@{pid=$app.pid;created=$app.created;image=$app.image;state=$app.state;approved=$false
             exitObservedAt=$app.exitObservedAt;lastRequestAt=$prior.lastRequestAt;response=$prior.response}
         $review=$Status.exitReview
-        if ($review.state -ceq 'exited' -and $review.pid -eq $app.pid -and $review.created -ceq $app.created -and
+        $outcome=if ($review.instances) {
+            $review.instances | Where-Object { $_.pid -eq $app.pid -and $_.created -ceq $app.created } | Select-Object -First 1
+        } else { $review }
+        if ($outcome.state -ceq 'exited' -and $outcome.pid -eq $app.pid -and $outcome.created -ceq $app.created -and
             $review.image -ceq $app.image -and $review.finished -and $review.requestedAt) {
             $row.lastRequestAt=$review.requestedAt
             $row.response='acknowledged'
@@ -442,6 +445,34 @@ function Read-RdpCleanup($Status,$Request,$Identity,[string]$Inbox,[switch]$Stop
     return [pscustomobject]$cleanup
 }
 
+function Get-RdpExitInstances($Offer) {
+    if ($Offer.instances) { return $Offer.instances }
+    if ($Offer.pid) { return $Offer }
+}
+
+# A batch is bound to the complete, ordered set originally seen by one worker.
+# Single offers retain the pre-v0.2.15 shape.
+function Test-RdpExitInstances($Job) {
+    $r=$Job.exitReview
+    if (!$r.PSObject.Properties['instances']) {
+        return !$r.batchId -and (Test-IsolatedInteger $r.pid) -and $r.pid -gt 4 -and $r.created -cmatch '\A[0-9]{16,19}\z'
+    }
+    if ($r.instances -isnot [array] -or $r.instances.Count -lt 2 -or $r.instances.Count -gt 16 -or
+        $r.pid -or $r.created -or $r.batchId -cnotmatch '\A[a-f0-9]{32}\z' -or
+        $r.batchId -in ('0'*32),$Job.id,$r.offerId -or $Job.activity.observationError) { return $false }
+    $live=@($Job.activity.externalProcesses | Where-Object state -notin 'exited','replaced' | Sort-Object pid)
+    if ($live.Count -ne $r.instances.Count -or @($Job.activity.externalProcesses | Where-Object image -eq $r.image).Count -ne $live.Count) { return $false }
+    $last=4
+    for ($i=0;$i -lt $live.Count;$i++) {
+        $x=$r.instances[$i]
+        if (!(Test-IsolatedInteger $x.pid) -or $x.pid -le $last -or $x.created -cnotmatch '\A[0-9]{16,19}\z' -or
+            $x.pid -ne $live[$i].pid -or $x.created -cne $live[$i].created -or $live[$i].state -cne 'present' -or
+            $x.image -cne $r.image -or $live[$i].image -cne $r.image) { return $false }
+        $last=$x.pid
+    }
+    return $true
+}
+
 # An offer is a short-lived reference to a completed test, never an exit permit.
 function Test-RdpExitBinding($Job,$Source,[string]$Sid,[int]$Origin,[string]$OfferId) {
     $r=$Job.exitReview
@@ -451,7 +482,7 @@ function Test-RdpExitBinding($Job,$Source,[string]$Sid,[int]$Origin,[string]$Off
         !$Job.interactive -or $Job.managed -or !$Source.interactive -or $Source.managed -or
         $Job.userSid -cne $Sid -or $Job.submitterSid -cne $Sid -or $Job.originSessionId -ne $Origin -or
         $Job.session -eq $Origin -or $r.image -cne $Source.confirmCleanup.image -or
-        $r.pid -le 4 -or $r.created -cnotmatch '\A[0-9]{16,19}\z' -or !$r.logon -or
+        !(Test-RdpExitInstances $Job) -or !$r.logon -or
         $Job.confirmCleanup.registration -cne $Source.confirmCleanup.registration -or
         $Job.confirmCleanup.description -cne $Source.confirmCleanup.description) { return $false }
     return $true
@@ -471,7 +502,7 @@ function Read-RdpExitChoice($Job,$Inbox) {
     $path="$Inbox\$id.choice.json"
     if (![IO.File]::Exists($path)) { return }
     $first=Read-RdpJson $path
-    if ($first.id -cne $id -or $first.offerId -cne $r.offerId -or
+    if ($first.id -cne $id -or $first.offerId -cne $r.offerId -or [string]$first.batchId -cne [string]$r.batchId -or
         $r.offerId -cnotmatch '\A[a-f0-9]{32}\z') { throw 'Mismatched exit decision.' }
     if ($first.choice -cne 'busy' -or $first.remind -isnot [bool] -or !$first.remind) { return $first }
 
@@ -488,7 +519,15 @@ function Read-RdpExitChoice($Job,$Inbox) {
         if ($note.error) { $r | Add-Member NoteProperty error $note.error }
         return [pscustomobject]@{choice='unavailable'}
     }
-    if ($note.state -cne 'issued' -or $note.offerId -cnotmatch '\A[a-f0-9]{32}\z' -or
+    if ($note.state -ceq 'delivered') {
+        $claimed=[DateTimeOffset]::Parse($note.claimedAt)
+        $lease=([DateTimeOffset]::Parse($note.offeredAt)-$claimed).TotalSeconds
+        if (($claimed-$busyAt).TotalSeconds -lt 3 -or $lease -lt 0 -or $lease -ge 60 -or
+            [string]$note.batchId -cne [string]$r.batchId) { throw 'Invalid reminder delivery.' }
+    } elseif ($note.state -cne 'issued' -or $r.batchId -or $note.claimedAt) {
+        throw 'Unknown reminder format.'
+    }
+    if ($note.offerId -cnotmatch '\A[a-f0-9]{32}\z' -or
         $note.offerId -in $id,$r.offerId,('0'*32)) { throw 'Invalid reminder ID.' }
     $r.offerId=$note.offerId
     $r.offeredAt=$note.offeredAt
@@ -496,7 +535,8 @@ function Read-RdpExitChoice($Job,$Inbox) {
     $reply="$Inbox\$id.reply.json"
     if (![IO.File]::Exists($reply)) { return }
     $decision=Read-RdpJson $reply
-    if ($decision.id -cne $id -or $decision.offerId -cne $r.offerId -or $decision.remind) {
+    if ($decision.id -cne $id -or $decision.offerId -cne $r.offerId -or $decision.remind -or
+        [string]$decision.batchId -cne [string]$r.batchId) {
         throw 'Mismatched reminder reply.'
     }
     return $decision

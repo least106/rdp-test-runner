@@ -398,18 +398,30 @@ function New-RdpExitOffer($Context) {
     if (!$a -or $a.observationError -or !$a.rootExitedAt -or $a.rootExitCode -ne 0) { return $review }
     $live=@($a.externalProcesses|Where-Object state -notin 'exited','replaced')
     if (!$live.Count) { $review.state='nothingToClose'; return $review }
-    if ($live.Count -ne 1 -or $live[0].state -cne 'present' -or $live[0].image -cne $review.image -or
-        @($a.externalProcesses|Where-Object image -eq $review.image).Count -ne 1) { return $review }
-    $review.pid=$live[0].pid
-    $review.created=$live[0].created
+    if ($live.Count -gt 16 -or @($live | Where-Object { $_.state -cne 'present' -or $_.image -cne $review.image }).Count -or
+        @($a.externalProcesses|Where-Object image -eq $review.image).Count -ne $live.Count) { return $review }
     if (!$result.interactive -or $result.managed -or $Context.Identity.Elevated -or
         $Context.Identity.Session -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or
         $Context.SubmitterSid -ne $Context.Identity.UserSid) { return $review }
     $null=Assert-RdpLiveDesktop $Context.Request $Context.JobId $Context.Identity $Context.SubmitterSid
     $target=$Context.Bound.CleanupTarget
-    if (!$target.path -or ![RdpTest.Activity]::MatchesImage($review.pid,$a.session,$review.created,$target.path) -or
-        [RdpTest.Activity]::Visible() -notcontains $review.pid -or (Get-FileHash -LiteralPath $target.path).Hash -cne $target.sha256) {
-        return $review
+    if (!$target.path -or (Get-FileHash -LiteralPath $target.path).Hash -cne $target.sha256) { return $review }
+    $visible=[RdpTest.Activity]::Visible()
+    $last=4
+    $instances=@()
+    foreach ($app in $live | Sort-Object pid) {
+        if ($app.pid -le $last -or $visible -notcontains $app.pid -or
+            ![RdpTest.Activity]::MatchesImage($app.pid,$a.session,$app.created,$target.path) -or
+            [RdpTest.Activity]::Approved($a.id,$a.session,$app.pid,$app.created)) { return $review }
+        $last=$app.pid
+        $instances+=[pscustomobject]@{pid=$app.pid;created=$app.created;image=$app.image;state='present'}
+    }
+    if ($instances.Count -eq 1) {
+        $review.pid=$instances[0].pid
+        $review.created=$instances[0].created
+    } else {
+        $review.instances=$instances
+        $review.batchId=[guid]::NewGuid().ToString('N')
     }
     $review.state='awaitingChoice'
     $review.offerId=[guid]::NewGuid().ToString('N')
@@ -431,6 +443,36 @@ function Get-RdpReviewOutcome([int]$Code,[TimeSpan]$Age) {
             if ($Age.TotalSeconds -ge 60) { 'expired' } else { 'manualReview' }
         }
         default { 'unavailable' }
+    }
+}
+
+# The elevated helper returns zero on full success or a tagged 16-bit
+# completion mask on partial failure. No elevated file output or IPC service.
+function Set-RdpInstanceOutcomes($Review,$Offer,[int]$Session) {
+    $instances=@(Get-RdpExitInstances $Offer)
+    $bits=0
+    if ($Review.state -eq 'exited') { $bits=(1 -shl $instances.Count)-1 }
+    elseif ($instances.Count -gt 1 -and $Review.helperExitCode -gt 65536 -and
+        $Review.helperExitCode -lt (65536+(1 -shl $instances.Count)-1)) {
+        $bits=$Review.helperExitCode -band 65535
+        $Review.state='partial'
+    }
+    $confirmed=0
+    $outcomes=@(for ($i=0;$i -lt $instances.Count;$i++) {
+        $x=$instances[$i]
+        $state=$Review.state
+        if ($bits -band (1 -shl $i)) {
+            $state='unconfirmed'
+            if ((Get-RdpAppState $x $Session) -in 'exited','replaced') { $state='exited';$confirmed++ }
+        } elseif ($state -eq 'partial') { $state='unconfirmed' }
+        [pscustomobject]@{pid=$x.pid;created=$x.created;image=$x.image;state=$state}
+    })
+    if ($bits -and $confirmed -ne $instances.Count) {
+        $Review.state=if ($confirmed) { 'partial' } else { 'unconfirmed' }
+    }
+    if ($instances.Count -gt 1) {
+        $Review.batchId=$Offer.batchId
+        $Review.instances=$outcomes
     }
 }
 
@@ -459,7 +501,7 @@ function Invoke-RdpExitConfirmation($Context) {
     $null=Assert-RdpRunReady $Context
     $start=[Diagnostics.ProcessStartInfo]::new()
     $start.FileName=Join-Path $PSScriptRoot 'RdpCleanup.exe'
-    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.14.0') {
+    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.15.0') {
         throw 'Update the exit helper before requesting review.'
     }
     $start.WorkingDirectory=$PSScriptRoot
@@ -484,9 +526,7 @@ function Invoke-RdpExitConfirmation($Context) {
             $review.claimAgeMs=[long]$age.TotalMilliseconds
             $review.state=Get-RdpReviewOutcome $child.ExitCode $age
         }
-        if ($review.state -eq 'exited' -and (Get-RdpAppState $job.exitReview $job.session) -notin 'exited','replaced') {
-            $review.state='unconfirmed'
-        }
+        Set-RdpInstanceOutcomes $review $job.exitReview $job.session
     } finally { $lease.Dispose() }
     $review.finished=[DateTime]::UtcNow.ToString('o')
     return $review

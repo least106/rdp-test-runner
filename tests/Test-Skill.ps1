@@ -150,13 +150,13 @@ exit 0
     Require (($reply.tokens -join ' ') -ceq "resume $id --session $remote --wait 12") 'Resume selection changed.'
     $confirmArgs=$run+@('-Mode','interactive','-SessionId',"$remote",'-ConfirmCleanup','Sample.exe','-CleanupDescription','My test window')
     $detail=Call-Entry $confirmArgs 1
-    Require ($detail -like '*Update the runner to v0.2.14*') 'Missing helper accepted.'
+    Require ($detail -like '*Update the runner to v0.2.15*') 'Missing helper accepted.'
     $helper="$runner\RdpCleanup.exe"
-    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.13.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
+    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.14.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
     $detail=Call-Entry $confirmArgs 1
-    Require ($detail -like '*Update the runner to v0.2.14*') 'An old helper was accepted.'
+    Require ($detail -like '*Update the runner to v0.2.15*') 'An old helper was accepted.'
     $detail=Call-Entry @('-Action','recover') 1
-    Require ($detail -like '*Update the runner to v0.2.14*') 'Recovery reached an old installation.'
+    Require ($detail -like '*Update the runner to v0.2.15*') 'Recovery reached an old installation.'
     [IO.File]::Delete($helper)
     . "$kit\scripts\runner\AutoDesktop.ps1"
     New-RdpDesktopBinary $helper -ExitReview
@@ -185,6 +185,18 @@ exit 0
     $null=Call-Entry ($idle+@('-SessionId',"$remote")) 1
     'PASS reminder wait is separate from review and cannot pass a decision or select a desktop'
     $review=@('-Action','review','-JobId',$id,'-OfferId',$offer)
+    $ack=@('-Action','delivered','-JobId',$id,'-OfferId',$offer)
+    $reply=Call-Entry $ack 0|ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "delivered $id --offer $offer") 'Mismatched delivery.'
+    $null=Call-Entry ($ack+@('-Choice','showUac')) 1
+    $null=Call-Entry ($ack+@('-SessionId',"$remote")) 1
+    $null=Call-Entry ($ack+@('-BatchId',$offer)) 1
+    $null=Call-Entry @('-Action','delivered','-JobId',$id) 1
+    $batch=[guid]::NewGuid().ToString('N')
+    $reply=Call-Entry ($review+@('-Choice','showUac','-BatchId',$batch)) 0|ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "review $id --offer $offer --choice showUac --batch $batch") 'Batch changed.'
+    $null=Call-Entry ($review+@('-Choice','keep','-BatchId',$batch)) 1
+    'PASS delivery accepts only claim references while batch review requires an explicit show decision'
     $null=Call-Entry $review 1
     $null=Call-Entry ($review+@('-Choice','yes')) 1
     $null=Call-Entry ($review+@('-Choice','showUac','-SessionId',"$remote")) 1

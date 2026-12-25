@@ -241,6 +241,19 @@ namespace RdpTest {
             Write-RdpJson "$inbox\$key.reply.json" $reply -Replace
             $newDigest=Get-Match
             Require ($newDigest -cmatch '^[A-F0-9]{64}$' -and $newDigest -cne $digest) 'Fresh idle reminder lost its binding.'
+            $note.state='claimed'
+            Write-RdpJson "$inbox\$key.reminder.json" $note -Replace
+            Require (!(Get-Match)) 'Unacknowledged claim permitted UAC.'
+            $note.state='delivered'
+            $note.claimedAt=$note.offeredAt
+            Write-RdpJson "$inbox\$key.reminder.json" $note -Replace
+            Require ((Get-Match) -cmatch '^[A-F0-9]{64}$') 'Valid delivery rejected.'
+            $note.claimedAt=$issued.AddSeconds(-60).ToString('o')
+            Write-RdpJson "$inbox\$key.reminder.json" $note -Replace
+            Require (!(Get-Match)) 'Late delivery accepted.'
+            $note.claimedAt=$note.offeredAt
+            Write-RdpJson "$inbox\$key.reminder.json" $note -Replace
+            'PASS confirmation helper independently rejects an unacknowledged or invalid reminder claim'
             $busy.remind=$false
             Write-RdpJson "$inbox\$key.choice.json" $busy -Replace
             Require (!(Get-Match)) 'Old busy record reused.'
@@ -267,6 +280,51 @@ namespace RdpTest {
             Require (!(Get-Match)) 'Ambiguous instance accepted.'
             $a.externalProcesses=@($a.externalProcesses[0])
             Write-RdpJson "$active\activity.json" $a -Replace
+            # Both ordinary fixtures must have unambiguous provenance. Matching
+            # exercises verification only and never launches UAC or terminates.
+            $oldActivity=Read-RdpJson "$done\activity.json"
+            $additional=$oldActivity.externalProcesses[0]
+            $additional | Add-Member NoteProperty image 'SilentFixture.exe'
+            $additional | Add-Member NoteProperty observedAt $a.observedAt
+            $a.externalProcesses+=@($additional)
+            $single=$outcome.exitReview
+            $batchId=[guid]::NewGuid().ToString('N')
+            $sorted=@($a.externalProcesses|Sort-Object pid)
+            $outcome.exitReview=@{state='awaitingChoice';offerId=$offer;offeredAt=$issued.ToString('o');image='SilentFixture.exe'
+                logon=[string]$logon;batchId=$batchId;instances=$sorted}
+            $choice.batchId=$batchId
+            Write-RdpJson "$inbox\$key.choice.json" $choice -Replace
+            Write-RdpJson "$active\result.json" $outcome -Replace
+            Write-RdpJson "$active\activity.json" $a -Replace
+            Require (!(Get-Match)) 'Cross-job ambiguity was accepted.'
+            $oldActivity.externalProcesses=@()
+            Write-RdpJson "$done\activity.json" $oldActivity -Replace
+            $multiDigest=Get-Match
+            Require ($multiDigest -cmatch '^[A-F0-9]{64}$' -and $multiDigest -cne $digest) 'Missing batch match.'
+            $choice.batchId=$key
+            Write-RdpJson "$inbox\$key.choice.json" $choice -Replace
+            Require (!(Get-Match)) 'Different batch accepted.'
+            $choice.batchId=$batchId
+            Write-RdpJson "$inbox\$key.choice.json" $choice -Replace
+            $outcome.exitReview.instances=@($sorted[0],$sorted[0])
+            Write-RdpJson "$active\result.json" $outcome -Replace
+            Require (!(Get-Match)) 'Duplicate target accepted.'
+            $outcome.exitReview.instances=@($sorted[1],$sorted[0])
+            Write-RdpJson "$active\result.json" $outcome -Replace
+            Require (!(Get-Match)) 'Reordered outcome mask accepted.'
+            $outcome.exitReview.instances=$sorted
+            Write-RdpJson "$active\result.json" $outcome -Replace
+            Require ((Get-Match) -ceq $multiDigest) 'Stable batch binding lost.'
+            $a.externalProcesses=@($a.externalProcesses[0])
+            Write-RdpJson "$active\activity.json" $a -Replace
+            Require (!(Get-Match)) 'A smaller live set silently changed a batch.'
+            $oldActivity.externalProcesses=@($additional)
+            Write-RdpJson "$done\activity.json" $oldActivity -Replace
+            $outcome.exitReview=$single
+            $choice.Remove('batchId')
+            Write-RdpJson "$inbox\$key.choice.json" $choice -Replace
+            Write-RdpJson "$active\result.json" $outcome -Replace
+            'PASS batch matches only a fixed ordered set of distinct live instances belonging to one test'
             $reg.sourceRoot=$folder
             Write-RdpJson "$lab\registry\test.json" $reg -Replace
             Require (!(Get-Match)) 'Matched by name and hash despite a different path.'
