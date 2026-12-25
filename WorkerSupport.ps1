@@ -426,7 +426,7 @@ function Invoke-RdpExitConfirmation($Context) {
     $source=Read-RdpJson "$inbox\$original.json"
     if ($source.id -cne $original) { throw 'Mismatched original request.' }
     $job=Get-RdpStatus $Context.Config $source $inbox $Context.SubmitterSid
-    $decision=Read-RdpJson "$inbox\$original.choice.json"
+    $decision=Read-RdpExitChoice $job $inbox
     $age=[DateTimeOffset]::UtcNow-[DateTimeOffset]::Parse($decision.chosenAt)
     if (!(Test-RdpExitOffer $job $source $Context.SubmitterSid $request.originSessionId $Context.JobId) -or
         $decision.id -cne $original -or $decision.offerId -cne $Context.JobId -or $decision.choice -cne 'showUac' -or
@@ -444,7 +444,7 @@ function Invoke-RdpExitConfirmation($Context) {
     $null=Assert-RdpRunReady $Context
     $start=[Diagnostics.ProcessStartInfo]::new()
     $start.FileName=Join-Path $PSScriptRoot 'RdpCleanup.exe'
-    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.12.0') {
+    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.13.0') {
         throw 'Update the exit helper before requesting review.'
     }
     $start.WorkingDirectory=$PSScriptRoot

@@ -281,6 +281,99 @@ function Add-RdpSubmission($Config,$Identity,$Inbox,$Request,$Task) {
     [Console]::Error.WriteLine("Job $($turn.id) -> session $($Request.targetSessionId), FIFO $($turns.Count+1)")
 }
 
+# Work outside the lifecycle lock. A reminder cannot launch an application.
+function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
+    $r=$Job.exitReview
+    $target=Select-IsolatedTestSession -Sessions @(Get-IsolatedTestSessions) -OriginSessionId $Identity.Session -ConsoleSessionId (Get-IsolatedConsoleSessionId) -SessionId $Job.session -User $Identity.UserSid
+    $hostInfo=Get-RdpLiveHost (Get-RdpHostPath $Config $Identity)
+    if ($hostInfo.session -eq $Job.session -or $target.Account -ne $Job.account -or
+        [string][RdpTest.TestSessionApi]::LogonTime($Job.session) -cne $r.logon) { return $false }
+
+    $suite=Resolve-RdpSuite $Config $Job.project $Job.suite $Identity.UserSid $Source.overrides
+    $app=$suite.CleanupTarget
+    if (!$app -or $suite.Snapshot -cne $Job.snapshot -or $app.registration -cne $Job.confirmCleanup.registration -or
+        $app.image -cne $r.image -or (Get-FileHash -LiteralPath $app.path).Hash -cne $app.sha256) { return $false }
+
+    Initialize-RdpActivity
+    if ([RdpTest.Activity]::Approved($Job.id,$Job.session,$r.pid,$r.created)) { return $false }
+    $state=Get-RdpAppState $r $Job.session
+    if ($state -eq 'present') { return [RdpTest.Activity]::MatchesImage($r.pid,$Job.session,$r.created,$app.path) }
+    if ($state -ne 'unknown') { return $false }
+    # An elevated app in another session may deny a query handle. CIM timestamps
+    # have microsecond precision. This read is only for the chat notification.
+    # The RDP helper checks the exact FILETIME and pinned handle before consent.
+    $proc=Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = '+[int]$r.pid) -Property ProcessId,SessionId,Name,CreationDate -OperationTimeoutSec 5
+    return $proc -and $proc.SessionId -eq $Job.session -and $proc.Name -ceq $r.image -and
+        $proc.CreationDate -and [Math]::Abs($proc.CreationDate.ToFileTimeUtc()-[long]$r.created) -lt 10
+}
+
+# The sole wait is owned by the calling conversation. Never add a turn, run a
+# task or retain the lifecycle mutex while listening or validating the target.
+function Wait-RdpReminder($Config,$Identity,$Inbox,$Source,$Job,[int]$Seconds) {
+    $id=$Source.id
+    $r=$Job.exitReview
+    $path="$Inbox\$id.reminder.json"
+    if (!$Seconds -or !$Job.reminderPending -or $Identity.Elevated -or $Identity.UserSid -cne $Config.targetSid) { return }
+    $first=Read-RdpJson "$Inbox\$id.choice.json"
+    $busyAt=[DateTimeOffset]::Parse($first.chosenAt)
+    if ($first.id -cne $id -or $first.choice -cne 'busy' -or $first.offerId -cne $r.offerId -or
+        $first.remind -isnot [bool] -or !$first.remind -or $Job.project -cne $Source.project -or
+        $Job.suite -cne $Source.suite -or $Job.snapshot -cne $Source.snapshot -or
+        $Job.originSessionId -ne $Identity.Session -or $Job.session -eq $Identity.Session) { return }
+    $task=Get-RdpTask $Config
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $quiet=[Diagnostics.Stopwatch]::new()
+    $events='RdpIdle.'+[guid]::NewGuid().ToString('N')
+    $watch=[IO.FileSystemWatcher]::new($Inbox,'*.turn.json')
+    try {
+        # Turn files are atomically renamed into place. Even a test that starts
+        # and finishes between two lock checks resets the quiet interval.
+        $null=Register-ObjectEvent -InputObject $watch -EventName Renamed -SourceIdentifier $events
+        $watch.EnableRaisingEvents=$true
+        while ($timer.Elapsed.TotalSeconds -lt $Seconds) {
+            $age=([DateTimeOffset]::UtcNow-$busyAt).TotalSeconds
+            if ($age -lt 0 -or $age -ge 7200 -or [IO.File]::Exists($path) -or [IO.File]::Exists("$Inbox\$id.cancel")) { return }
+            $ready=$quiet.Elapsed.TotalSeconds -ge 3
+            if ($ready) {
+                $failure=$null
+                try { $valid=Test-RdpReminderTarget $Config $Identity $Job $Source }
+                catch {
+                    $valid=$false
+                    $failure=$_.Exception.GetBaseException().Message
+                }
+                $task=Get-RdpTask $Config
+            }
+            $gate=Enter-RdpLifecycle 0
+            if (!$gate) { $quiet.Reset() }
+            else {
+                try {
+                    $changed=Get-Event -SourceIdentifier $events -ErrorAction SilentlyContinue
+                    if ($changed) { Remove-Event -SourceIdentifier $events }
+                    if ($changed -or !(Test-RdpDispatchAvailable $Config $task) -or @(Get-RdpTurns $Config $Identity $Inbox).Count) {
+                        $quiet.Reset()
+                    } elseif (!$quiet.IsRunning) { $quiet.Start() }
+                    elseif ($ready) {
+                        $now=[DateTimeOffset]::UtcNow
+                        if ([IO.File]::Exists($path) -or [IO.File]::Exists("$Inbox\$id.cancel") -or
+                            $timer.Elapsed.TotalSeconds -ge $Seconds -or ($now-$busyAt).TotalSeconds -ge 7200) { return }
+                        $note=@{id=$id;original=$r.offerId;busyAt=$first.chosenAt;offeredAt=$now.ToString('o');state='unavailable'}
+                        if ($valid) { $note.state='issued';$note.offerId=[guid]::NewGuid().ToString('N') }
+                        elseif ($failure) { $note.error=$failure }
+                        Write-RdpJson $path $note
+                        return $note.offerId
+                    }
+                } finally { Exit-RdpLifecycle $gate }
+            }
+            $change=Wait-Event -SourceIdentifier $events -Timeout 1
+            if ($change) { $quiet.Reset(); Remove-Event -SourceIdentifier $events }
+        }
+    } finally {
+        Unregister-Event -SourceIdentifier $events -ErrorAction SilentlyContinue
+        $watch.Dispose()
+        Remove-Event -SourceIdentifier $events -ErrorAction SilentlyContinue
+    }
+}
+
 function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice) {
     if ($Identity.Elevated -or $Identity.UserSid -cne $Config.targetSid -or $Choice -cnotin 'keep','showUac' -or
         $Id -cnotmatch '\A[a-f0-9]{32}\z' -or $OfferId -cnotmatch '\A[a-f0-9]{32}\z') {
@@ -291,8 +384,10 @@ function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice) {
         $source=Read-RdpJson "$Inbox\$Id.json"
         if ($source.id -cne $Id) { throw 'Request identity mismatch.' }
         $job=Get-RdpStatus $Config $source $Inbox $Identity.UserSid
-        $file="$Inbox\$Id.choice.json"
-        if ([IO.File]::Exists($file) -or [IO.File]::Exists("$Inbox\$Id.cancel") -or
+        $decision=Read-RdpExitChoice $job $Inbox
+        $repeat=$job.exitReview.reminded -eq $true
+        $file=if ($repeat) { "$Inbox\$Id.reply.json" } else { "$Inbox\$Id.choice.json" }
+        if ($decision -or [IO.File]::Exists($file) -or [IO.File]::Exists("$Inbox\$Id.cancel") -or
             !(Test-RdpExitOffer $job $source $Identity.UserSid $Identity.Session $OfferId)) {
             throw 'Exit choice expired, mismatched or already consumed. Check the original status.'
         }
@@ -303,7 +398,8 @@ function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice) {
             }
         }
         # Consume before dispatch, even if the desktop changes or dispatch fails.
-        Write-RdpJson $file @{id=$Id;offerId=$OfferId;choice=$Choice;chosenAt=[DateTime]::UtcNow.ToString('o')}
+        Write-RdpJson $file @{id=$Id;offerId=$OfferId;choice=$Choice;chosenAt=[DateTime]::UtcNow.ToString('o')
+            remind=($Choice -ceq 'busy' -and !$repeat)}
         if ($Choice -cne 'showUac') { return }
         foreach ($suffix in 'json','turn.json','queue-end.json','intake.json','cancel') {
             if ([IO.File]::Exists("$Inbox\$OfferId.$suffix")) { throw 'Reserved review ID.' }

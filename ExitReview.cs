@@ -19,7 +19,7 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: AssemblyVersion("0.2.12.0")]
+[assembly: AssemblyVersion("0.2.13.0")]
 namespace RdpTest {
     [DataContract]
     sealed class Seen {
@@ -52,6 +52,16 @@ namespace RdpTest {
         [DataMember] public string offerId { get; set; }
         [DataMember] public string choice { get; set; }
         [DataMember] public string chosenAt { get; set; }
+        [DataMember] public bool remind { get; set; }
+    }
+    [DataContract]
+    sealed class IdleReminder {
+        [DataMember] public string id { get; set; }
+        [DataMember] public string state { get; set; }
+        [DataMember] public string original { get; set; }
+        [DataMember] public string busyAt { get; set; }
+        [DataMember] public string offerId { get; set; }
+        [DataMember] public string offeredAt { get; set; }
     }
     [DataContract]
     sealed class ExitOffer {
@@ -433,16 +443,33 @@ namespace RdpTest {
                 source.originSessionId!=start.originSessionId || review.originSessionId!=start.originSessionId ||
                 review.snapshot!=start.snapshot || review.project!=start.project || review.suite!=start.suite ||
                 source.snapshot!=start.snapshot || source.project!=start.project || source.suite!=start.suite ||
-                offer==null || offer.offerId!=reviewId || offer.state!="awaitingChoice" ||
+                offer==null || !Catalog.ValidKey(offer.offerId) || offer.offerId==id || offer.state!="awaitingChoice" ||
                 offer.logon!=logon.ToString(CultureInfo.InvariantCulture) || offer.pid!=app.pid ||
                 offer.created!=app.created || offer.image!=app.image ||
-                choice.id!=id || choice.offerId!=reviewId || choice.choice!="showUac" ||
+                choice.id!=id || choice.offerId!=offer.offerId ||
                 File.Exists(Path.Combine(inbox,reviewId+".cancel"))) return null;
             var offered=Catalog.Utc(offer.offeredAt);
+            if (offered<Catalog.Utc(job.rootExitedAt)) return null;
+            string binding=offer.offerId;
+            if (offer.offerId!=reviewId) {
+                // A busy choice only permits one new question. It can never
+                // stand in for a fresh reply to that exact question.
+                if (choice.choice!="busy" || !choice.remind) return null;
+                var busy=Catalog.Utc(choice.chosenAt);
+                if (busy<offered || (busy-offered).TotalSeconds>=300) return null;
+                var note=Run.ReadRecord<IdleReminder>(inbox,id+".reminder.json");
+                if (note.id!=id || note.state!="issued" || note.original!=offer.offerId ||
+                    note.offerId!=reviewId || note.busyAt!=choice.chosenAt) return null;
+                offered=Catalog.Utc(note.offeredAt);
+                if ((offered-busy).TotalSeconds<3 || (offered-busy).TotalSeconds>=7200) return null;
+                binding+="\n"+note.busyAt+"\n"+note.offeredAt;
+                choice=Run.ReadRecord<ExitChoice>(inbox,id+".reply.json");
+            }
+            if (choice.id!=id || choice.offerId!=reviewId || choice.choice!="showUac" || choice.remind) return null;
             var chosen=Catalog.Utc(choice.chosenAt);
             var issued=File.GetCreationTimeUtc(Run.Child(reviewDir,"finish.claim"));
             if (chosen<offered || (chosen-offered).TotalSeconds>=300 || issued<chosen ||
-                (issued-chosen).TotalSeconds>=15 || offered<Catalog.Utc(job.rootExitedAt)) return null;
+                (issued-chosen).TotalSeconds>=15) return null;
             if (request==null || !Catalog.ValidKey(request.registration) || !SafeText(request.description) ||
                 !job.Matches(start,id,sid,session) || start.started==null || Catalog.Utc(start.started)!=item.Started ||
                 item.Started.ToFileTimeUtc()<logon || start.project+" / "+start.suite!=item.Title ||
@@ -475,7 +502,7 @@ namespace RdpTest {
                 FileHash(Run.Child(reg.sourceRoot,app.image))!=target.sha256 ||
                 FileHash(Run.Child(Run.Child(Run.Child(root,"snapshots"),request.registration),app.image))!=target.sha256) return null;
             // Bind both sides of the Windows consent dialog to exactly what was shown.
-            var bytes=Encoding.UTF8.GetBytes(String.Join("\n",new [] {id,reviewId,choice.chosenAt,item.Instance,item.Title,image,
+            var bytes=Encoding.UTF8.GetBytes(String.Join("\n",new [] {id,reviewId,binding,choice.chosenAt,item.Instance,item.Title,image,
                 start.started,start.snapshot,job.rootStartedAt,job.rootPid.ToString(),job.workerPid.ToString(),
                 request.registration,request.description,target.sha256,issued.Ticks.ToString(),logon.ToString()}));
             using(var data=new MemoryStream(bytes))

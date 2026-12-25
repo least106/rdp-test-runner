@@ -17,7 +17,7 @@ param(
     [ValidateRange(1,2147483647)][int]$SessionId,
     [ValidatePattern('\A[0-9a-f]{32}\z')][string]$RequestId,
     [ValidateRange(0,86400)][int]$WaitSeconds = 0,
-    [ValidateSet('started','review','finished')][string]$Until = 'finished',
+    [ValidateSet('started','review','reminder','finished')][string]$Until = 'finished',
     [ValidatePattern('\A[0-9a-f]{32}\z')][string]$JobId
 )
 $ErrorActionPreference = 'Stop'
@@ -176,13 +176,17 @@ try {
         throw 'No configured local runner. Check -InstallRoot or RDP_TEST_RUNNER_HOME and references/setup.md.'
     }
     # Never direct a chat-only workflow at an installation with a desktop preview.
-    if ($ConfirmCleanup -or $PromptForCleanup -or $Action -eq 'review') {
+    if ($ConfirmCleanup -or $PromptForCleanup -or $Action -eq 'review' -or $Until -eq 'reminder') {
         $helper=Join-Path $InstallRoot 'RdpCleanup.exe'
-        if (![IO.File]::Exists($helper) -or [Reflection.AssemblyName]::GetAssemblyName($helper).Version -lt [version]'0.2.12.0') {
-            throw 'Update the runner to v0.2.12 or later for chat-based exit review.'
+        if (![IO.File]::Exists($helper) -or [Reflection.AssemblyName]::GetAssemblyName($helper).Version -lt [version]'0.2.13.0') {
+            throw 'Update the runner to v0.2.13 or later for chat-based exit review.'
         }
     }
     $cli = Join-Path $InstallRoot 'rdp-test.ps1'
+    if ($Action -eq 'wait' -and $Until -eq 'reminder') {
+        & $cli remind $JobId --wait "$WaitSeconds"
+        exit $LASTEXITCODE
+    }
     if ($Action -eq 'wait') { Wait-RdpReceipt }
     else {
         & $cli @options

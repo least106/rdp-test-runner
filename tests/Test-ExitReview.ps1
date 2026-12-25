@@ -203,6 +203,8 @@ namespace RdpTest {
         Write-RdpJson "$inbox\$key.choice.json" $choice
         function Get-Match { [RdpTest.GuardFixture]::Match($lab,$session,$logon,$offer) }
         $activeClaim=[IO.File]::Open("$review\claimed",'CreateNew','Write','None')
+        # Leave room for a genuine three-second quiet interval in the reminder fixture.
+        Start-Sleep -Milliseconds 3100
         $lease=[IO.File]::Open("$review\finish.claim",'CreateNew','Write','None')
         try {
             Require (!(Get-Match)) 'Keep opened consent.'
@@ -223,6 +225,38 @@ namespace RdpTest {
             Write-RdpJson "$active\result.json" $outcome -Replace
             $digest=Get-Match
             Require ($digest -cmatch '^[A-F0-9]{64}$') 'Dedicated registered sample not recognized.'
+            # Bind a second question to the original busy choice, never to a
+            # previous consent, another job, or an expired/replayed selection.
+            $initial=[guid]::NewGuid().ToString('N')
+            $outcome.exitReview.offerId=$initial
+            Write-RdpJson "$active\result.json" $outcome -Replace
+            $busy=@{id=$key;offerId=$initial;choice='busy';remind=$true;chosenAt=$issued.ToString('o')}
+            Write-RdpJson "$inbox\$key.choice.json" $busy -Replace
+            $note=@{id=$key;original=$initial;state='issued';offerId=$offer;busyAt=$busy.chosenAt;offeredAt=$issued.AddSeconds(3).ToString('o')}
+            Write-RdpJson "$inbox\$key.reminder.json" $note
+            $reply=@{id=$key;offerId=$offer;choice='keep';chosenAt=$note.offeredAt}
+            Write-RdpJson "$inbox\$key.reply.json" $reply
+            Require (!(Get-Match)) 'Keep on a reminder requested UAC.'
+            $reply.choice='showUac'
+            Write-RdpJson "$inbox\$key.reply.json" $reply -Replace
+            $newDigest=Get-Match
+            Require ($newDigest -cmatch '^[A-F0-9]{64}$' -and $newDigest -cne $digest) 'Fresh idle reminder lost its binding.'
+            $busy.remind=$false
+            Write-RdpJson "$inbox\$key.choice.json" $busy -Replace
+            Require (!(Get-Match)) 'Old busy record reused.'
+            $busy.remind=$true
+            Write-RdpJson "$inbox\$key.choice.json" $busy -Replace
+            $note.offeredAt=$issued.AddSeconds(2).ToString('o')
+            Write-RdpJson "$inbox\$key.reminder.json" $note -Replace
+            Require (!(Get-Match)) 'Quiet interval ignored.'
+            $note.offeredAt=$reply.chosenAt
+            $note.original=$offer
+            Write-RdpJson "$inbox\$key.reminder.json" $note -Replace
+            Require (!(Get-Match)) 'Mismatched reminder accepted.'
+            $outcome.exitReview.offerId=$offer
+            Write-RdpJson "$active\result.json" $outcome -Replace
+            Write-RdpJson "$inbox\$key.choice.json" $choice -Replace
+            'PASS helper revalidates the busy decision, idle interval and distinct one-use reply'
             $start.confirmCleanup.description='Changed after preview'
             Write-RdpJson "$active\started.json" $start -Replace
             Require ((Get-Match) -cne $digest) 'Unbound purpose.'

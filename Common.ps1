@@ -458,25 +458,72 @@ function Test-RdpExitOffer($Job,$Source,[string]$Sid,[int]$Origin,[string]$Offer
     return $age.TotalSeconds -ge 0 -and $age.TotalSeconds -lt 300
 }
 
+# Return the effective decision, projecting a single idle reminder onto the
+# in-memory offer only. Original results and both choices are write-once.
+function Read-RdpExitChoice($Job,$Inbox) {
+    $r=$Job.exitReview
+    $id=$Job.id
+    $path="$Inbox\$id.choice.json"
+    if (![IO.File]::Exists($path)) { return }
+    $first=Read-RdpJson $path
+    if ($first.id -cne $id -or $first.offerId -cne $r.offerId -or
+        $r.offerId -cnotmatch '\A[a-f0-9]{32}\z') { throw 'Mismatched exit decision.' }
+    if ($first.choice -cne 'busy' -or $first.remind -isnot [bool] -or !$first.remind) { return $first }
+
+    $busyAt=[DateTimeOffset]::Parse($first.chosenAt)
+    $delay=($busyAt-[DateTimeOffset]::Parse($r.offeredAt)).TotalSeconds
+    if ($delay -lt 0 -or $delay -ge 300) { throw 'Invalid initial choice time.' }
+    $notePath="$Inbox\$id.reminder.json"
+    if (![IO.File]::Exists($notePath)) { return $first }
+    $note=Read-RdpJson $notePath
+    $age=([DateTimeOffset]::Parse($note.offeredAt)-$busyAt).TotalSeconds
+    if ($note.id -cne $id -or $note.original -cne $r.offerId -or $note.busyAt -cne $first.chosenAt -or
+        $age -lt 3 -or $age -ge 7200) { throw 'Invalid reminder binding.' }
+    if ($note.state -ceq 'unavailable') {
+        if ($note.error) { $r | Add-Member NoteProperty error $note.error }
+        return [pscustomobject]@{choice='unavailable'}
+    }
+    if ($note.state -cne 'issued' -or $note.offerId -cnotmatch '\A[a-f0-9]{32}\z' -or
+        $note.offerId -in $id,$r.offerId,('0'*32)) { throw 'Invalid reminder ID.' }
+    $r.offerId=$note.offerId
+    $r.offeredAt=$note.offeredAt
+    $r | Add-Member NoteProperty reminded $true
+    $reply="$Inbox\$id.reply.json"
+    if (![IO.File]::Exists($reply)) { return }
+    $decision=Read-RdpJson $reply
+    if ($decision.id -cne $id -or $decision.offerId -cne $r.offerId -or $decision.remind) {
+        throw 'Mismatched reminder reply.'
+    }
+    return $decision
+}
+
 # Project the one-use choice and its optional second receipt onto status. Never
 # rewrite the original test result or launch anything from a receipt lookup.
 function Update-RdpReviewStatus($Config,$Identity,$Inbox,$Status,$Request) {
     $r=$Status.exitReview
     if ($r.state -cne 'awaitingChoice') { return }
-    $file="$Inbox\$($Status.id).choice.json"
     $Status | Add-Member NoteProperty reviewPending $false -Force
-    if (![IO.File]::Exists($file)) {
-        if ($Status.originSessionId -ne $Identity.Session -or $Identity.Elevated) { return }
+    $Status | Add-Member NoteProperty reminderPending $false -Force
+    $decision=Read-RdpExitChoice $Status $Inbox
+    $owner=$Status.originSessionId -eq $Identity.Session -and !$Identity.Elevated -and
+        $Identity.UserSid -ceq $Status.submitterSid -and $Identity.UserSid -ceq $Status.userSid
+    if (!$decision) {
+        if (!$owner) { return }
         if (!(Test-RdpExitOffer $Status $Request $Identity.UserSid $Identity.Session $r.offerId)) {
             $r.state='expired'
-        } else { $Status.reviewPending=$true }
+        } elseif (!$r.reminded) { $Status.reviewPending=$true }
         return
     }
-    $decision=Read-RdpJson $file
-    if ($decision.id -cne $Status.id -or $decision.offerId -cne $r.offerId -or
-        $r.offerId -cnotmatch '\A[a-f0-9]{32}\z') { throw 'Mismatched exit decision.' }
+    if ($decision.choice -ceq 'busy') {
+        $r.state='busy'
+        if ($owner -and $decision.remind -is [bool] -and $decision.remind -and !$r.reminded) {
+            $age=([DateTimeOffset]::UtcNow-[DateTimeOffset]::Parse($decision.chosenAt)).TotalSeconds
+            if ($age -lt 0 -or $age -ge 7200) { $r.state='expired' }
+            elseif (![IO.File]::Exists("$Inbox\$($Status.id).cancel")) { $Status.reminderPending=$true }
+        }
+        return
+    }
     if ($decision.choice -ceq 'keep') { $r.state='kept'; return }
-    if ($decision.choice -ceq 'busy') { $r.state='busy'; return }
     $r.state='unavailable'
     $path="$Inbox\$($r.offerId).json"
     if ($decision.choice -cne 'showUac' -or ![IO.File]::Exists($path)) { return }
@@ -486,7 +533,11 @@ function Update-RdpReviewStatus($Config,$Identity,$Inbox,$Status,$Request) {
     }
     $next=Get-RdpStatus $Config $follow $Inbox $Identity.UserSid
     $r | Add-Member NoteProperty reviewJobId $follow.id
-    if ($null -eq $next.exitCode) { $r.state='requested'; return }
+    if ($null -eq $next.exitCode) {
+        $r.PSObject.Properties.Remove('uacRequested')
+        $r.state='requested'
+        return
+    }
     if ($next.exitReview -and $next.reviewOf -ceq $Status.id) { $Status.exitReview=$next.exitReview }
 }
 

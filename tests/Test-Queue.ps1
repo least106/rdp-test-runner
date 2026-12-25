@@ -55,6 +55,7 @@ try {
     foreach ($file in 'Common.ps1','Session.ps1','rdp-test.ps1','Queue.ps1','Register-Project.ps1','JobProcess.cs') {
         [IO.File]::WriteAllText("$lab\$file",[IO.File]::ReadAllText("$runner\$file").Replace('Local\RdpTestRunner.QueueActive',"Local\$leaf.active"))
     }
+    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.13.0")] public class CheckVersion { public static void Main() {} }' -OutputAssembly "$lab\RdpCleanup.exe" -OutputType WindowsApplication
     [IO.File]::WriteAllText("$lab\AutoDesktop.ps1",@'
 function Get-RdpExecutionIdentity { [pscustomobject]@{Session=1;UserSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value} }
 function Enter-RdpLifecycle {
@@ -221,6 +222,12 @@ function Get-RdpTask {
     Require ($failure.reason -eq 'queueTimeout' -and !(Test-Path "$inbox\$expired.json")) 'Queue timeout was not terminal.'
     'PASS abandoned or expired reservations fail without dispatch or replay'
 
+    # Stub only WTS / process checks for the no-desktop fixture.
+    [IO.File]::AppendAllText("$lab\Queue.ps1",[Environment]::NewLine+@'
+function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
+    return ![IO.File]::Exists("$PSScriptRoot\gone")
+}
+'@)
     foreach ($case in 'expired','keep','busy','showUac') {
         $id=[guid]::NewGuid().ToString('N')
         $offer=[guid]::NewGuid().ToString('N')
@@ -250,7 +257,9 @@ function Get-RdpTask {
             $held=[IO.File]::Open("$lab\external.lock",'Open','ReadWrite','None')
             try { $reply=Invoke-TestCli ($choice+'showUac') 4 }
             finally { $held.Dispose() }
-            Require ($reply.exitReview.state -eq 'busy' -and !(Test-Path "$inbox\$offer.turn.json")) 'Busy review was queued.'
+            $busyId=$id
+            $busyOffer=$offer
+            Require ($reply.reminderPending -and $reply.exitReview.state -eq 'busy' -and !(Test-Path "$inbox\$offer.turn.json")) 'Busy review was queued.'
         } elseif ($case -eq 'keep') {
             $reply=Invoke-TestCli ($choice+'keep')
             Require ($reply.exitReview.state -eq 'kept') 'Keep was lost.'
@@ -265,6 +274,135 @@ function Get-RdpTask {
             $hash -ceq (Get-FileHash "$dir\result.json").Hash) 'Review changed the test result or dispatched unexpectedly.'
     }
     'PASS ignored, expired, kept, busy, explicit, wrong and replayed exit choices with immutable test results'
+
+    # Use the real reminder waiter against the synthetic scheduler. A late
+    # submission must be able to run before either observer receives a question.
+    function New-TestOffer {
+        $key=[guid]::NewGuid().ToString('N')
+        $offerKey=[guid]::NewGuid().ToString('N')
+        $folder="$lab\state\jobs\$key"
+        [void][IO.Directory]::CreateDirectory($folder)
+        $rootJob=Read-RdpJson "$inbox\$id.json"
+        $rootJob.id=$key
+        $result=Read-RdpJson "$dir\result.json"
+        $result.id=$key
+        $result.activity.id=$key
+        $result.exitReview.offerId=$offerKey
+        $result.exitReview.offeredAt=[DateTime]::UtcNow.AddMinutes(-10).ToString('o')
+        Write-RdpJson "$inbox\$key.json" $rootJob
+        Write-RdpJson "$folder\result.json" $result
+        Write-RdpJson "$inbox\$key.choice.json" @{id=$key;offerId=$offerKey;choice='busy';remind=$true
+            chosenAt=[DateTime]::UtcNow.AddMinutes(-9).ToString('o')}
+        return $key
+    }
+    $lock=[IO.File]::Open("$lab\external.lock",'Open','ReadWrite','None')
+    $firstWait=Start-ReceiptWait $busyId reminder 34
+    $otherWait=Start-ReceiptWait $busyId reminder 35
+    $stopped=Receive-Receipt (Start-ReceiptWait $busyId reminder 1) 3 passed
+    Require ($stopped.reminderPending -and $stopped.waitExpired -and !(Test-Path "$inbox\$busyId.reminder.json")) 'Timeout consumed reminder.'
+    $probeId=[guid]::NewGuid().ToString('N')
+    $probe=Submit-Probe $probeId
+    Require ($probe.position -eq 1 -and $probe.state -eq 'queued') 'Idle waiter reserved a turn.'
+    $lock.Dispose();$lock=$null
+    Wait-ForFile "$lab\state\jobs\$probeId\result.json"
+    Start-Sleep -Milliseconds 1150
+    $fast=[guid]::NewGuid().ToString('N')
+    $null=Submit-Probe $fast
+    Wait-ForFile "$lab\state\jobs\$fast\result.json"
+    $last=[IO.File]::GetCreationTimeUtc("$lab\state\jobs\$fast\result.json")
+    $replies=@((Receive-Receipt $firstWait 0 passed),(Receive-Receipt $otherWait 0 passed))
+    $fresh=@($replies|Where-Object reminderIssued)
+    $again=Invoke-TestCli @('remind',$busyId,'--wait','1')
+    $new=$fresh[0].exitReview.offerId
+    $issuedAt=[DateTimeOffset]::Parse($fresh[0].exitReview.offeredAt).UtcDateTime
+    Require ($fresh.Count -eq 1 -and $new -and $new -cne $busyOffer -and $fresh[0].reviewPending -and
+        ($issuedAt-$last).TotalSeconds -ge 2.9 -and !$again.reminderIssued -and !$again.reviewPending -and
+        !(Test-Path "$inbox\$new.json") -and !(Test-Path "$inbox\$new.turn.json")) 'Duplicate reminder, early wake or unsolicited dispatch.'
+    'PASS racing waiters, quick intervening test, reattach after timeout, no turn or UAC on notification'
+    Invoke-TestCli @('review',$busyId,'--offer',$busyOffer,'--choice','showUac') 1 '*already consumed*'
+    $lock=[IO.File]::Open("$lab\external.lock",'Open','ReadWrite','None')
+    $lost=Invoke-TestCli @('review',$busyId,'--offer',$new,'--choice','showUac') 4
+    $lock.Dispose();$lock=$null
+    $ended=Invoke-TestCli @('remind',$busyId,'--wait','5')
+    Require ($lost.exitReview.state -ceq 'busy' -and !$lost.reminderPending -and !$ended.reminderIssued -and
+        !(Test-Path "$inbox\$new.json")) 'Second conflict repeated the reminder or queued consent.'
+    'PASS second busy response is final and the first selection cannot be replayed'
+
+    $key=New-TestOffer
+    $asked=Invoke-TestCli @('remind',$key,'--wait','15')
+    Require ($asked.reminderIssued -and $asked.exitReview.reminded -and !$asked.reminderPending) 'Earlier 5-minute offer did not renew.'
+    $args2=@('review',$key,'--offer',$asked.exitReview.offerId,'--choice','showUac')
+    $resolved=Invoke-TestCli $args2
+    Invoke-TestCli $args2 1 '*already consumed*'
+    Require ($resolved.exitReview.state -ceq 'declined' -and $resolved.exitReview.reviewJobId -ceq $asked.exitReview.offerId) 'Reminder did not bind the reply.'
+    'PASS new 5-minute choice after a long queue dispatches only once on explicit reply'
+
+    $key=New-TestOffer
+    [IO.File]::WriteAllText("$lab\gone",$key)
+    $gone=Invoke-TestCli @('remind',$key,'--wait','15')
+    Require (!$gone.reminderIssued -and !$gone.reminderPending -and $gone.exitReview.state -ceq 'unavailable') 'Stale target received a prompt.'
+    $key=New-TestOffer
+    $note=Read-RdpJson "$inbox\$key.choice.json"
+    $note.remind=$false
+    Write-RdpJson "$inbox\$key.choice.json" $note -Replace
+    $legacy=Invoke-TestCli @('remind',$key,'--wait','2')
+    Require (!$legacy.reminderIssued -and !$legacy.reminderPending -and !(Test-Path "$inbox\$key.reminder.json")) 'Old busy history replayed.'
+    $note.remind=$true
+    $note.chosenAt=[DateTime]::UtcNow.AddHours(-3).ToString('o')
+    $past=Read-RdpJson "$lab\state\jobs\$key\result.json"
+    $past.exitReview.offeredAt=$note.chosenAt
+    Write-RdpJson "$lab\state\jobs\$key\result.json" $past -Replace
+    Write-RdpJson "$inbox\$key.choice.json" $note -Replace
+    $stale=Invoke-TestCli @('remind',$key,'--wait','5')
+    Require ($stale.exitReview.state -ceq 'expired' -and !$stale.reminderIssued) 'Expired reminder revived.'
+    'PASS missing instance, legacy busy and expired reminders stay silent'
+
+    # Simulate a late exit observed after an unanswered reminder expired.
+    $key=New-TestOffer
+    $initial=Read-RdpJson "$inbox\$key.choice.json"
+    $secondId=[guid]::NewGuid().ToString('N')
+    Write-RdpJson "$inbox\$key.reminder.json" @{state='issued';id=$key;original=$initial.offerId;offerId=$secondId
+        busyAt=$initial.chosenAt;offeredAt=[datetime]::UtcNow.AddMinutes(-6).ToString('o')}
+    [IO.File]::AppendAllText("$lab\Queue.ps1",[Environment]::NewLine+@'
+function Get-RdpCleanup($Status,$Request,$Identity,$Inbox,[switch]$Stop) {
+    $app=$Status.exitReview
+    return @{remaining=0;apps=@(@{pid=$app.pid;created=$app.created;exitObservedAt=[datetime]::UtcNow.ToString('o')})}
+}
+'@)
+    $late=Invoke-TestCli @('status',$key)
+    Require ($late.exitReview.state -ceq 'expired' -and $late.cleanup.apps[0].exitObservedAt -and !$late.reviewPending) 'Late exit erased reminder expiry.'
+    'PASS the original expired choice and a later program exit remain separate'
+
+    # Exercise the actual reminder predicate independently of foreground UI.
+    # Simulate access denied on the submitting session, then vary one binding.
+    & {
+        Add-Type -TypeDefinition 'namespace RdpTest { public static class TestSessionApi { public static long LogonTime(int n) { return 1234567; } } }'
+        function Select-IsolatedTestSession { [pscustomobject]@{Account='lab\test'} }
+        function Get-RdpLiveHost { return $null }
+        function Get-RdpAppState { return 'unknown' }
+        function Resolve-RdpSuite { return $bound }
+        function Get-CimInstance { return $observed }
+        $source=Read-RdpJson "$inbox\$busyId.json"
+        $job=Read-RdpJson "$lab\state\jobs\$busyId\result.json"
+        $target=$job.exitReview
+        $bound=@{Snapshot=$job.snapshot;CleanupTarget=@{image=$target.image;registration=$source.confirmCleanup.registration
+            path="$lab\RdpCleanup.exe";sha256=(Get-FileHash "$lab\RdpCleanup.exe").Hash}}
+        $observed=@{SessionId=3;Name=$target.image;CreationDate=[datetime]::FromFileTimeUtc([long]$target.created-6)}
+        Require (Test-RdpReminderTarget $null $identity $job $source) 'CIM microsecond truncation rejected.'
+        $observed.CreationDate=$observed.CreationDate.AddSeconds(1)
+        Require (!(Test-RdpReminderTarget $null $identity $job $source)) 'PID reuse accepted.'
+        $observed.CreationDate=[datetime]::FromFileTimeUtc([long]$target.created)
+        $observed.SessionId=4
+        Require (!(Test-RdpReminderTarget $null $identity $job $source)) 'A different session received a reminder.'
+        $observed.SessionId=3
+        $bound.CleanupTarget.sha256='A'*64
+        Require (!(Test-RdpReminderTarget $null $identity $job $source)) 'Changed companion accepted.'
+        $bound.CleanupTarget.sha256=(Get-FileHash "$lab\RdpCleanup.exe").Hash
+        $target.logon='1234568'
+        Require (!(Test-RdpReminderTarget $null $identity $job $source)) 'A new logon reused the offer.'
+    }
+    'PASS reminder target identity, timestamp precision, file drift, PID reuse and logon changes'
+
 } finally {
     if ($lock) { $lock.Dispose() }
     foreach ($child in $observers) {

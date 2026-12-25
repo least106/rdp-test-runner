@@ -14,10 +14,13 @@ function Add-RdpCleanupStatus($Status,$Request,[switch]$Stop) {
     try {
         $cleanup = Get-RdpCleanup $Status $Request $identity $inbox -Stop:$Stop
         $Status | Add-Member -MemberType NoteProperty -Name cleanup -Value $cleanup
-        if ($Status.reviewPending -and @($cleanup.apps | Where-Object {
+        # A later application exit must not erase an expired or kept choice.
+        $pendingReply=$Status.exitReview.reminded -and $Status.exitReview.state -ceq 'awaitingChoice'
+        if (($Status.reviewPending -or $Status.reminderPending -or $pendingReply) -and @($cleanup.apps | Where-Object {
             $_.pid -eq $Status.exitReview.pid -and $_.created -ceq $Status.exitReview.created -and
             ($_.exitObservedAt -or $_.approved) }).Count) {
             $Status.reviewPending=$false
+            $Status.reminderPending=$false
             $Status.exitReview.state='unavailable'
         }
     } catch {
@@ -58,8 +61,8 @@ function Write-RdpIntakeStatus($Record,$Inbox) {
 
 try {
     $command = $args[0]
-    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel','stop','review','drain') {
-        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] | status ID | cancel ID | stop ID | review ID --offer ID --choice keep|showUac'
+    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel','stop','review','remind','drain') {
+        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--cleanup prompt|confirm --cleanup-app NAME --cleanup-description PURPOSE] | status ID | cancel ID | stop ID | remind ID --wait SECONDS | review ID --offer ID --choice keep|showUac'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -111,6 +114,30 @@ try {
     if ($command -eq 'drain') {
         if ($args.Count -ne 1) { throw 'Unexpected coordinator arguments.' }
         Invoke-RdpCoordinator $config $identity $inbox
+        exit 0
+    }
+    if ($command -eq 'remind') {
+        if ($args.Count -ne 4 -or $args[1] -cnotmatch '\A[0-9a-f]{32}\z' -or $args[2] -cne '--wait' -or
+            $args[3] -cnotmatch '\A[0-9]{1,5}\z' -or [int]$args[3] -gt 86400) { throw 'Expected remind ID --wait SECONDS' }
+        $id=$args[1]
+        $request=Read-RdpJson "$inbox\$id.json"
+        if ($request.id -cne $id -or $identity.Elevated -or $request.originSessionId -ne $identity.Session -or
+            $request.targetUserSid -cne $identity.UserSid -or !$request.confirmCleanup) { throw 'Use the original limited dispatcher and test ID.' }
+        $status=Get-RdpStatus $config $request $inbox $identity.UserSid
+        Add-RdpCleanupStatus $status $request
+        if (!$status.PSObject.Properties['reviewPending']) { throw 'The test has no completed exit offer.' }
+        $issued=Wait-RdpReminder $config $identity $inbox $request $status ([int]$args[3])
+        $status=Get-RdpStatus $config $request $inbox $identity.UserSid
+        Add-RdpCleanupStatus $status $request
+        $status.reviewPending=[bool]($issued -and $status.exitReview.reminded -and
+            $status.exitReview.offerId -ceq $issued -and $status.exitReview.state -ceq 'awaitingChoice')
+        $status | Add-Member NoteProperty reminderIssued $status.reviewPending
+        if ($status.reminderPending -and [int]$args[3]) {
+            $status | Add-Member NoteProperty waitExpired $true
+            Write-RdpReply $status
+            exit 3
+        }
+        Write-RdpReply $status
         exit 0
     }
     if ($command -eq 'review') {

@@ -11,7 +11,7 @@ using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("0.2.12.0")]
+[assembly: AssemblyVersion("0.2.13.0")]
 
 namespace RdpTest {
     [DataContract]

@@ -150,11 +150,11 @@ exit 0
     Require (($reply.tokens -join ' ') -ceq "resume $id --session $remote --wait 12") 'Resume selection changed.'
     $confirmArgs=$run+@('-Mode','interactive','-SessionId',"$remote",'-ConfirmCleanup','Sample.exe','-CleanupDescription','My test window')
     $detail=Call-Entry $confirmArgs 1
-    Require ($detail -like '*Update the runner to v0.2.12*') 'Missing helper accepted.'
+    Require ($detail -like '*Update the runner to v0.2.13*') 'Missing helper accepted.'
     $helper="$runner\RdpCleanup.exe"
-    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.11.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
+    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.12.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
     $detail=Call-Entry $confirmArgs 1
-    Require ($detail -like '*Update the runner to v0.2.12*') 'A helper with automatic consent prompts was accepted.'
+    Require ($detail -like '*Update the runner to v0.2.13*') 'A helper with automatic consent prompts was accepted.'
     [IO.File]::Delete($helper)
     . "$kit\scripts\runner\AutoDesktop.ps1"
     New-RdpDesktopBinary $helper -ExitReview
@@ -165,6 +165,12 @@ exit 0
     $reply=Call-Entry $confirmArgs 0|ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "run --project example --suite smoke --mode interactive --cleanup confirm --cleanup-app Sample.exe --cleanup-description My test window --session $remote --wait 0") 'Confirmation fields dropped.'
     $offer=[guid]::NewGuid().ToString('N')
+    $idle=@('-Action','wait','-JobId',$id,'-Until','reminder','-WaitSeconds','30')
+    $reply=Call-Entry $idle 0 |ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "remind $id --wait 30") 'Reminder must only wait on the original ID.'
+    $null=Call-Entry ($idle+@('-Choice','showUac','-OfferId',$offer)) 1
+    $null=Call-Entry ($idle+@('-SessionId',"$remote")) 1
+    'PASS reminder wait is separate from review and cannot pass a decision or select a desktop'
     $review=@('-Action','review','-JobId',$id,'-OfferId',$offer)
     $null=Call-Entry $review 1
     $null=Call-Entry ($review+@('-Choice','yes')) 1

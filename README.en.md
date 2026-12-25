@@ -8,7 +8,7 @@ Run Windows GUI tests in another active RDP session **on the same machine**. Kee
 
 ## Requirements
 
-**v0.2.12** can create an isolated desktop on demand from the local console. Use Windows PowerShell 5.1, the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
+**v0.2.13** can create an isolated desktop on demand from the local console. Use Windows PowerShell 5.1, the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
 
 Only register trusted test programs. Sessions separate desktop input. Accounts can still share files and audio hardware, so configure silent playback in the suite and use different accounts for different trust levels.
 
@@ -57,7 +57,7 @@ Expect `passed` and exit code 0 for the probe. A new project list is empty. If s
 - Installation builds a small local .NET Framework viewer on a non-input Win32 desktop. `desktop` reports its `viewerPid` and `shell`. Windows may ignore the per-connection start program. With `system`, Explorer and its startup apps may still run. Even with `minimal`, scheduled logon tasks can fire. Test programs run in a separate RDP session.
 - After the last job, a managed child logs off after about 60 seconds of inactivity. Use `-Action release` for early cleanup. Keep unsaved work out of that desktop. Existing external sessions are left connected. Their clients control pointer synchronization.
 - If single sign-on fails with error 2055 or login times out, check the local policy. If permitted, use **Control Panel → Credential Manager → Windows Credentials → Add a generic credential**. Enter `rdp-test-runner/localhost` as the address, the exact output of `whoami` as the username, and the Windows account password in that local dialog. A PIN will not work. The local child viewer uses this optional entry only for the current account. Other software running as the same user may read a generic credential. Delete the entry in Credential Manager to revoke it. Never put secrets into chats, command lines, manifests or logs.
-- To upgrade from a stock v0.1.0 or v0.2.0–v0.2.11 installation, wait for jobs and the managed desktop to finish, extract the ZIP into a fresh directory and run `& "$kit\scripts\runner\Update-Runner.ps1" -InstallRoot $runner` from the new kit. Check that the assembly version of both `RdpDesktop.exe` and `RdpCleanup.exe` is `0.2.12.0`. The new Skill refuses `-ConfirmCleanup` with an older helper. By default the upgrade keeps your existing scheduled action, configuration and snapshots. Move the old Skill outside the skills directory before installing the new one.
+- To upgrade from a stock v0.1.0 or v0.2.0–v0.2.12 installation, wait for jobs and the managed desktop to finish, extract the ZIP into a fresh directory and run `& "$kit\scripts\runner\Update-Runner.ps1" -InstallRoot $runner` from the new kit. Check that the assembly version of both `RdpDesktop.exe` and `RdpCleanup.exe` is `0.2.13.0`. The new Skill refuses `-ConfirmCleanup` with an older helper. By default the upgrade keeps your existing scheduled action, configuration and snapshots. Move the old Skill outside the skills directory before installing the new one.
 
 Each worker serializes access to the test desktop across installations. To coordinate with another tool using exclusive file locking, pass its existing local `.lock` file to `-SharedLockFile` during installation. The worker opens it read-only and exclusively for the job. A missing or inaccessible file blocks execution.
 
@@ -154,7 +154,13 @@ Check `cleanupTarget` with `inspect`. Add `-ConfirmCleanup TestWindow.exe -Clean
 
 After a passing test the runner releases the queue immediately. Codex asks once in chat, with the session, file, PID, purpose and risk of losing unsaved work. The RDP has no preview or countdown. Ignoring the question or choosing to keep the app leaves it running without requesting UAC. The choice expires after five minutes.
 
-Only an explicit choice to see Windows UAC now should trigger `-Action review -JobId $id -OfferId $offer -Choice showUac`. The runner skips busy desktops and never queues a prompt for later. The CLI cannot authenticate chat replies. Only use it in a trusted local environment. Windows consent for `RdpCleanup.exe` still requires the operator. Approval permits one forced exit after rechecking the job, account, logon, path, hashes and process instance. Unsaved work may be lost. The request expires after 60 seconds. Choose **No** if the Windows prompt is still visible. Never retry. Startup UAC remains separate. Use manual review for ambiguous apps.
+Only an explicit choice to see Windows UAC now should trigger `-Action review -JobId $id -OfferId $offer -Choice showUac`. If the desktop is busy, no consent request is queued. The runner records a pending reminder. The CLI cannot authenticate chat replies. Only use it in a trusted local environment. Windows consent for `RdpCleanup.exe` still requires the operator. Approval permits one forced exit after rechecking the job, account, logon, path, hashes and process instance. Unsaved work may be lost. The request expires after 60 seconds. Choose **No** if the Windows prompt is still visible. Never retry. Startup UAC remains separate. Use manual review for ambiguous apps.
+
+### One idle reminder
+
+If the first explicit show request returns code 4, `busy` and `reminderPending=true`, use `& $entry -Action wait -JobId $id -Until reminder` in the original chat. The listener occupies no queue slot. It watches for up to two hours and checks the original instance after three quiet seconds. Only one listener receives `reminderIssued=true`. Confirm the application and session again and ask once with the fresh `exitReview.offerId`. The new choice lasts five minutes. Silence, keeping the app, a second conflict or an ambiguous instance ends the flow without UAC.
+
+Closing the chat cannot start a new conversation. Resume an outstanding wait by its original job ID. Status lookups never send a reminder. Once Windows consent is open, subsequent tests still wait for a safe desktop handoff.
 
 ### Manual review
 
