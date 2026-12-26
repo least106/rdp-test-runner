@@ -77,6 +77,27 @@ Skill 提交默认立即返回任务 ID。保存这个 ID，在同一提交账�
 
 [暂停、恢复与交接保护](../skills/rdp-test-runner/references/setup.md#测试桌面交接保护) · [多项目排队](../skills/rdp-test-runner/references/setup.md#多项目排队) · [接收完成通知](../skills/rdp-test-runner/references/setup.md#把结果送回当前对话) · [接入已有调度器](../skills/rdp-test-runner/references/setup.md#接入已有调度器)
 
+### 静默估时
+
+`queue` 的每一项和提交、查询时返回的未完成任务可包含 `estimate`。工具不会因排队太久打断你、调整顺序或切换到工作桌面。
+
+- `wait.typicalSeconds` 和 `wait.slowSeconds` 分别累加前面各项的中位数和偏慢耗时。后者是偏慢情形的参考值。两者都不包含额外的桌面创建和交接开销。
+- `execution` 单独估算当前用例的时长，返回 `samples`、`scope`、`medianSeconds` 与 `p80Seconds`。已开始时只选取总耗时大于 `elapsedSeconds` 的样本，估算剩余时间。
+- 按项目、用例和运行模式选取近期记录，优先使用相同快照。相同快照少于 3 条时参考同用例其他构建（`scope=suite`）。旧入口从升级后开始累计位置占用时间。
+- 可比样本少于 3 条、等待人工操作或交接受阻时，对应数值为空，`reason` 说明原因。估算不改变超时或授权期限。
+
+### 预测紧急程度
+
+提交或查询时可给出这次工作的依赖和期限。例如发布要等本次检查通过，且有明确的交付时间。
+
+~~~powershell
+& $entry -Action status -JobId $id -Impact blocking -NeededBy '2030-05-01T16:00:00+08:00'
+~~~
+
+`run`、`probe`、`resume`、`status` 都支持这两项。独立的例行检查可用 `-Impact background`。期限要带秒和时区。不确定时可省略任一项。原生命令行对应 `--impact` 和 `--needed-by`。参数只用于当次回复，不保存或传给程序。
+
+`estimate.urgency` 的 `level` 与 `reason` 表示判断和依据。`high` 表示已到期或按典型耗时将用尽时间。`elevated` 表示偏慢情况下可能赶不上、可能触及排队上限，或结果阻塞下一步。时间充足时为 `normal`，后台例行任务为 `low`。缺少判断依据时为 `unknown`。`slackSeconds` 与 `slowSlackSeconds` 给出两种情形下的时间余量。即使显示紧急，任务仍在原位置静默排队，权限和超时均不改变。
+
 ## 原生命令行
 
 ~~~powershell

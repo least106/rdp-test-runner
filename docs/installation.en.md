@@ -1,10 +1,10 @@
-# Installation and upgrades
+# Install or upgrade Background UI Runner
 
-[Home](../README.en.md) · [中文](installation.md) · [Download ZIP and SHA-256](https://github.com/least106/rdp-test-runner/releases/latest)
+[Home](../README.en.md) · [中文](installation.md) · [Download ZIP and SHA-256](https://github.com/least106/windows-background-ui-runner/releases/latest)
 
 ## Requirements
 
-For [exit questions across chats](security.en.md#recovery-across-chats), update both the runner and the Skill to v0.3.7. Add `-TrackDelivery` to new interactive cleanup runs. Existing manifests remain valid and previous jobs do not generate new first questions.
+For [exit questions across chats](security.en.md#recovery-across-chats), update both the runner and the Skill to v0.3.7 or later. Add `-TrackDelivery` to new interactive cleanup runs. Existing manifests remain valid and previous jobs do not generate new first questions.
 
 Use [PowerShell 7.6 or later in the 7.x series](https://learn.microsoft.com/en-us/powershell/scripting/install/install-powershell-on-windows) for Windows. Install the 64-bit version for all users in `%ProgramFiles%\PowerShell\7`. Windows PowerShell 5.1 is optional. The Windows .NET Framework compiler builds the local helpers without an SDK or package download.
 
@@ -16,7 +16,9 @@ Only register trusted test programs. Sessions separate desktop input. Accounts c
 
 ## Install the portable Skill
 
-Download the ZIP and checksum linked above. Open PowerShell in the download directory. For a new installation, run the entire block. For an existing installation, run only the first three lines to verify the download, then [upgrade](#upgrade).
+Download `rdp-test-runner.zip` and `rdp-test-runner.zip.sha256` from the release linked above. The installation folder is still named `rdp-test-runner`, so existing `$rdp-test-runner` calls work without changes.
+
+Open PowerShell in the download directory. For a new installation, run the entire block. For an existing installation, run only the first three lines to verify the download, then [upgrade](#upgrade).
 
 ~~~powershell
 $zip = Join-Path $PWD 'rdp-test-runner.zip'
@@ -89,7 +91,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.7.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.8.0') { throw "Unexpected version of $name" }
 }
 ~~~
 

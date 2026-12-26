@@ -1,16 +1,18 @@
-# rdp-test-runner
+# Background UI Runner
 
-Run Windows GUI tests in a separate RDP session on the same PC. Tests can click, drag and switch windows while you keep typing on your desktop. Projects and runner upgrades share one queue. If no suitable session is available, the worker stops and reports why.
+Run Windows GUI tests in the background. Routine tests run on a separate desktop on the same PC. They can click, drag and switch windows without moving your pointer or taking focus away from your work.
 
-[Download and checksum](https://github.com/least106/rdp-test-runner/releases/latest) · [Upgrade](docs/installation.en.md#upgrade) · [中文](README.md) · [MIT](LICENSE)
+[Download and checksum](https://github.com/least106/windows-background-ui-runner/releases/latest) · [Upgrade](docs/installation.en.md#upgrade) · [中文](README.md) · [MIT](LICENSE)
 
 ## Use with Codex
 
-After registering a project, try this request.
+After registering a project, call `$rdp-test-runner` in Codex.
 
 > Use $rdp-test-runner to run smoke for this project on the isolated desktop. Queue it if busy. Report the job ID, result and location of any failure screenshots.
 
-On supported machines the runner can create a desktop on demand, reuse it across jobs and sign out after [a configurable idle period](docs/installation.en.md#idle-timeout) (60 seconds by default). You can also specify your own dedicated RDP connection. The runner leaves that connection open.
+On supported machines the runner can create a desktop on demand, reuse it across jobs and sign out after [a configurable idle period](docs/installation.en.md#idle-timeout) (60 seconds by default). You can also use an existing dedicated Remote Desktop (RDP) connection. The runner leaves that connection open.
+
+Tests from all projects and runner upgrades share one queue. If no suitable desktop is available, the runner stops and reports why.
 
 ## Get started
 
@@ -35,7 +37,7 @@ A wait timeout leaves the job active. Keep its ID and [check the original job](d
 
 ## Limits
 
-Run only trusted, silent tests. Sessions under one account share file permissions and use the same GPU and audio devices. Administrator operations require personal Windows UAC consent. A prompt on the work desktop interrupts input and requires an explicit choice.
+Run only trusted, silent tests. Sessions under one account share file permissions and use the same GPU and audio devices. You must approve administrator operations yourself through Windows User Account Control (UAC). If you choose to show the prompt on your work desktop, it briefly interrupts your input.
 
 | Task | Guide |
 | --- | --- |

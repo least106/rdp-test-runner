@@ -77,6 +77,9 @@ exit 0
         @('-Action','wait','-JobId',('a'*32),'-Until','queued'),
         @('-Action','status','-JobId',('a'*32),'-Until','started'),
         @('-Action','projects','-WaitSeconds','2'),
+        @('-Action','queue','-Impact','blocking'),
+        @('-Action','cancel','-JobId',('a'*32),'-NeededBy','2030-01-01T12:00:00Z'),
+        @('-Action','review','-JobId',('a'*32),'-Impact','background'),
         @('-Action','release','-ExistingOnly'),
         @('-Action','desktop','-SessionId','7'),
         ($run + @('-Mode','auto','-SessionId',"$($here+1)")),
@@ -137,6 +140,9 @@ exit 0
     $id = [guid]::NewGuid().ToString('N')
     $reply = Call-Entry @('-Action','status','-JobId',$id) 17 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "status $id") 'Status ID changed.'
+    $reply=ConvertFrom-RdpJson (Call-Entry @('-Action','status','-JobId',$id,'-Impact','Blocking','-NeededBy','2030-01-01T12:00:00+08:00') 17)
+    Require (($reply.tokens -join ' ') -ceq "status $id --impact blocking --needed-by 2030-01-01T12:00:00+08:00") 'Status hints'
+    'PASS timing hints reach a specific job but never a queue mutation or cleanup decision'
     $invalid = Call-Entry @('-Action','wait','-JobId',$id) 1
     Require ($invalid -like '*Unexpected status ID*') 'An unbound reply was treated as a notification.'
     $reply = Call-Entry @('-Action','stop','-JobId',$id) 0 | ConvertFrom-Json

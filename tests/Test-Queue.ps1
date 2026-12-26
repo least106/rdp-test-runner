@@ -114,11 +114,29 @@ function Get-RdpTask {
     $again=Submit-Probe $a
     Require ($first.state -ceq 'queued' -and !$first.dispatched -and $first.id -ceq $a -and $again.id -ceq $a) 'No stable queued ID.'
     Invoke-TestCli @('probe','--session','4','--request-id',$a,'--wait','0') 1 '*different submission*'
-    $second=Submit-Probe $b
+    $second=Invoke-TestCli @('probe','--session','3','--request-id',$b,'--wait','0','--impact','blocking')
+    Require ($second.estimate.urgency.level -ceq 'elevated' -and $second.estimate.urgency.reason -ceq 'blockingNextStep') 'Impact hint missing'
     $third=Invoke-TestCli @('probe','--session','3','--request-id',$c,'--wait','1') 3
     $list=Invoke-TestCli @('queue')
     Require ($third.waitExpired -and $list.count -eq 3 -and $second.position -eq 2 -and
         ($list.items.id -join ',') -ceq "$a,$b,$c" -and ![IO.File]::Exists("$lab\order.txt")) 'Conflicting or reordered requests.'
+    $eta=Invoke-TestCli @('status',$b)
+    Require ($first.estimate.wait.reason -ceq 'dispatchPending' -and $second.estimate.ahead -eq 1 -and
+        $third.estimate.ahead -eq 2 -and $list.items[1].estimate.execution.reason -ceq 'insufficientHistory' -and
+        $eta.estimate.ahead -eq 1 -and $null -eq $eta.estimate.wait.typicalSeconds -and
+        !(Read-RdpJson "$inbox\$b.turn.json").estimate) 'Prediction altered the FIFO or was missing from a live reply.'
+    'PASS shared lock and unknown history report no ETA without changing the tickets'
+    $before=(Get-FileHash "$inbox\$b.turn.json").Hash
+    $late=Invoke-TestCli @('status',$b,'--needed-by','2000-01-01T00:00:00Z')
+    $repeat=Invoke-TestCli @('probe','--session','3','--request-id',$b,'--wait','0','--impact','background')
+    Invoke-TestCli @('status',$b,'--needed-by','2020-01-01') 1 '*needed-by*'
+    Invoke-TestCli @('cancel',$b,'--impact','blocking') 1 '*Unexpected*'
+    Require ($late.estimate.urgency.level -ceq 'high' -and $late.estimate.urgency.reason -ceq 'deadlinePassed' -and
+        $eta.estimate.urgency.level -ceq 'unknown' -and $list.items[1].estimate.urgency.level -ceq 'unknown' -and
+        $repeat.estimate.urgency.level -ceq 'low' -and $repeat.id -ceq $b -and $repeat.position -eq 2 -and
+        $before -ceq (Get-FileHash "$inbox\$b.turn.json").Hash -and !(Test-Path "$inbox\$b.cancel") -and
+        [IO.File]::ReadAllText("$inbox\$b.turn.json") -notmatch 'blocking|neededBy|--impact|urgency') 'Hints escaped into the queue'
+    'PASS one-call urgency does not persist, cancel, reorder, change intent or resubmit'
     $owner=(Read-RdpJson "$inbox\$a.turn.json").owner
     Require ($owner.pid -eq (Read-RdpJson "$inbox\$c.turn.json").owner.pid) 'More than one coordinator.'
     'PASS shared lock, FIFO positions, one coordinator, idempotency, key collision and wait timeout'

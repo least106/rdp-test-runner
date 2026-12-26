@@ -319,7 +319,9 @@ function Enter-RdpLocalTurn($Config,$Identity,[string]$Id,[string]$Kind,[string]
     }
     try {
         Invoke-RdpQueuePump $Config $Identity $inbox $task $join
-        return [pscustomobject]@{id=$Id;inbox=$inbox;sequence=$join.sequence;queuedAt=$join.queuedAt;taskName=$TaskName;signal=$signal}
+        $clock=if ($Kind -ceq 'legacy') { [Diagnostics.Stopwatch]::StartNew() }
+        return [pscustomobject]@{id=$Id;inbox=$inbox;sequence=$join.sequence;queuedAt=$join.queuedAt;taskName=$TaskName;signal=$signal
+            project=$Project;suite=$Suite;occupancy=$clock}
     } catch {
         if ($signal) { $signal.Dispose() }
         if ($join.joined) {
@@ -348,10 +350,217 @@ function Exit-RdpLocalTurn($Turn) {
         }
         [IO.File]::Delete("$base.turn.json")
         [IO.File]::Delete("$base.local")
+        $recordTiming=$Turn.occupancy -and $Turn.occupancy.IsRunning
+        if ($recordTiming) { $Turn.occupancy.Stop() }
     } finally { if ($Turn.signal) { $Turn.signal.Dispose() }; Exit-RdpLifecycle $gate }
+    if ($recordTiming) { Save-RdpLegacyDuration $Turn }
 }
 
-function Get-RdpQueueStatus($Config,$Identity,$Inbox,$Id,[switch]$Cancel) {
+# Older synchronous clients do not publish worker results here. Keep a
+# bounded, per-inbox history of slot occupancy only, without command data.
+function Get-RdpLegacyDurations($Inbox) {
+    try {
+        $record=Read-RdpTimingRecord "$Inbox\legacy-durations.json"
+        if (!$record -or $record.samples -isnot [array] -or $record.samples.Count -gt 64) { return }
+        foreach ($s in $record.samples) {
+            if ($s.project -isnot [string] -or $s.suite -isnot [string] -or
+                $s.project -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z' -or
+                $s.suite -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z' -or
+                ($s.seconds -isnot [double] -and !(Test-IsolatedInteger $s.seconds)) -or
+                $s.seconds -le 0 -or $s.seconds -gt 86400) { continue }
+            $end=[DateTimeOffset]::MinValue
+            if (![DateTimeOffset]::TryParseExact($s.finished,'o',[Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::None,[ref]$end)) { continue }
+            [pscustomobject]@{project=$s.project;suite=$s.suite;seconds=$s.seconds;finished=$end.ToString('o')}
+        }
+    } catch { return }
+}
+
+function Save-RdpLegacyDuration($Turn) {
+    # Best effort after handoff. A missing or locked sample never holds up
+    # the queue, changes the caller's result, or triggers a retry.
+    try {
+        $file=[IO.FileInfo]::new("$($Turn.inbox)\legacy-durations.json")
+        if ($file.Directory.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+        if ($file.Exists -and (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -gt 65536)) { return }
+        Assert-RdpName $Turn.project
+        Assert-RdpName $Turn.suite
+        $sample=[ordered]@{project=$Turn.project;suite=$Turn.suite;seconds=$Turn.occupancy.Elapsed.TotalSeconds
+            finished=[DateTimeOffset]::UtcNow.ToString('o')}
+        $recent=@($sample)+@(Get-RdpLegacyDurations $Turn.inbox | Select-Object -First 63)
+        Write-RdpJson $file.FullName @{samples=$recent} -Replace:$file.Exists
+    } catch { return }
+}
+
+
+# Display-only estimates. Work from the captured FIFO order after releasing
+# the lifecycle lock. Never consult history in the pump or the worker.
+function Get-RdpTimingMode($Request) {
+    if ($Request.mode -ceq 'probe') { return 'probe' }
+    if ($Request.mode -cne 'run' -or $Request.managed -isnot [bool] -or $Request.interactive -isnot [bool]) { return }
+    if ($Request.interactive) { return 'interactive' }
+    if ($Request.managed) { return 'managed' }
+    'existing'
+}
+
+function Read-RdpTimingRecord([string]$Path) {
+    $file=[IO.FileInfo]::new($Path)
+    if (!$file.Exists -or $file.Length -gt 65536 -or
+        (($file.Attributes -bor $file.Directory.Attributes) -band [IO.FileAttributes]::ReparsePoint)) { return }
+    Read-RdpJson $Path
+}
+
+function Get-RdpDurationHistory($Config,$Inbox,$Sid,$Turns,$Now) {
+    $history=[RdpTest.DurationHistory]::new()
+    $wanted=@{}
+    foreach ($turn in $Turns) {
+        if ($turn.kind -ceq 'legacy') {
+            $wanted.legacy=$true
+        } elseif ($turn.kind -cin 'probe','run') {
+            $wanted["$($turn.kind)/$($turn.project)/$($turn.suite)"]=$true
+        }
+    }
+    if ($wanted.legacy) {
+        foreach ($sample in Get-RdpLegacyDurations $Inbox) {
+            $history.Add($sample.project,$sample.suite,'legacy','',$sample.seconds,$sample.finished)
+        }
+        $wanted.Remove('legacy')
+    }
+    if (!$wanted.Count) { return $history }
+
+    # Use only this submitter's request names. Never open a test log, artifact
+    # or snapshot. Corrupt/old receipts must not break a live status query.
+    $jobs=Join-Path $Config.stateRoot 'jobs'
+    if (![IO.Directory]::Exists($jobs) -or ([IO.File]::GetAttributes($jobs) -band [IO.FileAttributes]::ReparsePoint)) { return $history }
+    $since=$Now.UtcDateTime.AddDays(-30)
+    # PS 7 can bound the sort even with many years of data in this inbox.
+    $order=@{Property='LastWriteTimeUtc';Descending=$true}
+    if ($PSVersionTable.PSVersion.Major -ge 7) { $order.Top=128 }
+    if ([IO.File]::GetAttributes($Inbox) -band [IO.FileAttributes]::ReparsePoint) { return $history }
+    $recent=[IO.DirectoryInfo]::new($Inbox).EnumerateFiles(('?'*32)+'.json') |
+        Where-Object { $_.LastWriteTimeUtc -ge $since -and [RdpTest.QueueStore]::ValidId($_.BaseName) } |
+        Sort-Object @order | Select-Object -First 128
+    foreach ($entry in $recent) {
+        try {
+            $r=Read-RdpTimingRecord $entry.FullName
+            if (!$r -or $r.id -isnot [string] -or $r.id -cne $entry.BaseName -or $r.targetUserSid -cne $Config.targetSid -or
+                $r.mode -isnot [string] -or ($r.mode -ceq 'run' -and
+                    ($r.project -isnot [string] -or $r.suite -isnot [string] -or $r.snapshot -isnot [string])) -or
+                !$wanted["$($r.mode)/$($r.project)/$($r.suite)"]) { continue }
+            $mode=Get-RdpTimingMode $r
+            if (!$mode) { continue }
+            $result=Read-RdpTimingRecord "$jobs\$($r.id)\result.json"
+            if (!$result -or $result.state -isnot [string] -or $result.state -cne 'passed' -or
+                $result.managed -isnot [bool] -or $result.interactive -isnot [bool] -or !(Test-IsolatedInteger $result.exitCode) -or
+                $result.exitCode -ne 0 -or $result.managed -ne $r.managed -or $result.interactive -ne $r.interactive -or
+                $result.requestedAt -cne $r.requestedAt) { continue }
+            Assert-RdpRecordBinding $result $r $Sid
+            $start=[DateTimeOffset]::ParseExact($result.started,'o',[Globalization.CultureInfo]::InvariantCulture)
+            $end=[DateTimeOffset]::ParseExact($result.finished,'o',[Globalization.CultureInfo]::InvariantCulture)
+            if ($start -lt [DateTimeOffset]$r.requestedAt) { continue }
+            $history.Add($r.project,$r.suite,$mode,$r.snapshot,($end-$start).TotalSeconds,$end)
+        } catch { continue }
+    }
+    $history
+}
+
+function Get-RdpElapsedSeconds($Config,$Inbox,$Sid,$Turn,$Now) {
+    if ($Turn.queueTicket.State -cne 'running') { return 0 }
+    try {
+        if ($Turn.kind -ceq 'legacy') {
+            $marker=[IO.FileInfo]::new("$Inbox\$($Turn.id).local")
+            if (!$marker.Exists -or ($marker.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return -1 }
+            $start=[DateTimeOffset]$marker.LastWriteTimeUtc
+        } else {
+            $jobs=Join-Path $Config.stateRoot 'jobs'
+            if ([IO.File]::GetAttributes($jobs) -band [IO.FileAttributes]::ReparsePoint) { return -1 }
+            $started=Read-RdpTimingRecord "$jobs\$($Turn.id)\started.json"
+            Assert-RdpRecordBinding $started $Turn.request $Sid
+            if ($started.state -cne 'running' -or $started.id -cne $Turn.id) { return -1 }
+            $start=[DateTimeOffset]::ParseExact($started.started,'o',[Globalization.CultureInfo]::InvariantCulture)
+        }
+        ($Now-$start).TotalSeconds
+    } catch { -1 }
+}
+
+function Add-RdpQueueEstimates($Config,$Inbox,$Sid,$Turns,$Items,[bool]$Paused,$Timing) {
+    if (!$Turns.Count -or !$Items.Count) { return }
+    try {
+        $now=[DateTimeOffset]::UtcNow
+        if (!$Timing) { $Timing=[RdpTest.TimingContext]::new('','') }
+        $history=Get-RdpDurationHistory $Config $Inbox $Sid $Turns $now
+        $byId=@{}
+        foreach ($item in $Items) { $byId[$item.id]=$item }
+        $ahead=0
+        $typical=0L
+        $slow=0L
+        $unknown=$null
+        foreach ($turn in $Turns) {
+            $state=$turn.queueTicket.State
+            $mode=if ($turn.kind -ceq 'legacy') { 'legacy' } else { Get-RdpTimingMode $turn.request }
+            $reason=switch ($state) {
+                'blockedByApps' { 'handoffBlocked' }
+                'awaitingExitChoice' { 'awaitingUser' }
+                default {
+                    if ($turn.kind -ceq 'review') { 'awaitingUser' }
+                    elseif (!$mode) { 'unsupported' }
+                }
+            }
+            $elapsed=$null
+            $execution=$null
+            if (!$reason) {
+                $elapsed=Get-RdpElapsedSeconds $Config $Inbox $Sid $turn $now
+                $execution=$history.Predict($turn.project,$turn.suite,$mode,$turn.request.snapshot,$elapsed,$now)
+                $reason=$execution.reason
+                if ($elapsed -lt 0) { $elapsed=$null } else { $elapsed=[Math]::Floor($elapsed) }
+            }
+            if ($Paused -and $state -ceq 'queued') { $unknown='paused' }
+            if (!$ahead -and !$unknown -and $state -ceq 'queued') { $unknown='dispatchPending' }
+            if ($byId.ContainsKey($turn.id)) {
+                $wait=[ordered]@{typicalSeconds=$null;slowSeconds=$null;reason=$unknown}
+                if (!$unknown) { $wait.typicalSeconds=$typical; $wait.slowSeconds=$slow }
+                if (!$execution) { $execution=@{samples=0;scope=$null;medianSeconds=$null;p80Seconds=$null;reason=$reason} }
+                # Only unpublished run/probe tickets have the built-in FIFO timeout.
+                $queuedAt=if ($state -ceq 'queued' -and $turn.kind -cin 'run','probe' -and $turn.queuedAt) {
+                    [DateTimeOffset]$turn.queuedAt
+                }
+                $urgency=$Timing.Assess($now,$wait.typicalSeconds,$wait.slowSeconds,
+                    $execution.medianSeconds,$execution.p80Seconds,$queuedAt)
+                $byId[$turn.id] | Add-Member NoteProperty estimate ([ordered]@{
+                    urgency=$urgency
+                    ahead=$ahead;wait=$wait;elapsedSeconds=$elapsed;execution=$execution
+                })
+            }
+            # The sum of per-job P80s is a slow scenario, not a percentile
+            # of the queue. Never add a partial total past an unknown handoff.
+            if (!$unknown) {
+                if ($mode -ceq 'interactive' -and $state -notin 'blockedByApps','awaitingExitChoice') { $unknown='interactive' }
+                elseif ($reason) { $unknown=$reason }
+                else { $typical+=$execution.medianSeconds; $slow+=$execution.p80Seconds }
+            }
+            $ahead++
+        }
+    } catch {
+        # Optional display data must not change a submission or its exit code.
+        foreach ($item in $Items) {
+            $item | Add-Member NoteProperty estimate @{wait=@{reason='unavailable'};execution=@{reason='unavailable'}} -Force
+        }
+    }
+}
+
+function Add-RdpStatusEstimate($Config,$Inbox,$Sid,$Status,$Turns,$Request,$Timing) {
+    if ($Status.state -cnotin 'running','queued' -or $null -ne $Status.exitCode -or
+        $ExecutionContext.SessionState.PSVariable.GetValue('RdpWaitingForReceipt', $false)) { return }
+    if (!$Turns) {
+        if ($Request.id -cne $Status.id -or $Request.mode -cnotin 'run','probe') { return }
+        # Published requests have already acquired the queue slot.
+        $Turns=@([pscustomobject]@{id=$Request.id;kind=$Request.mode;project=$Request.project;suite=$Request.suite
+            request=$Request;queueTicket=@{State=if ($Status.state -ceq 'running') {'running'} else {'dispatched'}}})
+    }
+    Add-RdpQueueEstimates $Config $Inbox $Sid $Turns @($Status) ([bool]$Status.paused) $Timing
+}
+
+function Get-RdpQueueStatus($Config,$Identity,$Inbox,$Id,[switch]$Cancel,[ref]$EstimateTurns) {
     if ([IO.File]::Exists("$Inbox\$Id.json")) { return }
     $gate=Enter-RdpLifecycle -QueueOnly
     try {
@@ -381,6 +590,7 @@ function Get-RdpQueueStatus($Config,$Identity,$Inbox,$Id,[switch]$Cancel) {
                     $view | Add-Member NoteProperty stage 'queue'
                     $view | Add-Member NoteProperty dispatched $false
                     $view | Add-Member NoteProperty snapshot $turn.request.snapshot
+                    if ($null -ne $EstimateTurns) { $EstimateTurns.Value=@($turns[0..($view.position-1)]) }
                     return $view
                 }
             }

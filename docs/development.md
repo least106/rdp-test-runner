@@ -8,7 +8,7 @@
 | --- | --- |
 | `Session.cs` | WTS 枚举、会话身份和唯一候选筛选 |
 | `Update-Runner.ps1` | 通过原有 refresh 票据进入本机队列，备份、替换、自检和回滚。更新路径和命令只在更新进程内使用 |
-| `Queue.cs` | 排序、存活检查、超时、暂停、保留队列位置和退出优先级 |
+| `Queue.cs` | 排序、存活检查、超时、暂停、保留队列位置、退出优先级和耗时分布 |
 | `Dispatch.cs` | 跨进程互斥、唤醒、队首派发、调度回执 |
 | `Queue.ps1`、`Session.ps1` | 原调用接口、磁盘格式、项目权限复核和系统调用 |
 | `ExitChoices.ps1` | 一次性退出选择、跨对话提醒和送达确认 |
@@ -24,6 +24,12 @@ StartupManager.cs 提供按需界面，StartupStore.cs 和 StartupPolicy.cs 分�
 
 StartupObservation.cs 由连接器采样，管理器只读展示。仅处理通过归属校验的自动登录，前 12 秒按连接器约 400 毫秒的轮询间隔采样，随后约每 2 秒一次，约 45 秒后停止。同路径的并发实例先合计工作集，再求各采样中的最大值。仅保留最近一次登录的摘要，按登录时间和会话号与连接器回执匹配。任何一项诊断失败均不改变授权、队列、空闲计时或注销判断。
 
+### 静默估时
+
+CLI 在返回队列视图或未完成任务状态时计算估算。先在锁内取得队列顺序，再在锁外按提交者收件箱查最近 30 天的 128 个请求。仅使用与原始请求绑定的成功回执，忽略无效、超大或无法读取的文件。`TimingContext` 只在返回给调用方时结合截止时间和工作依赖，缺失的时间不按零计算。历史与预测不能参与授权、超时、取消或派发决策。普通任务按工作进程记录的开始到结束计时，旧入口只知道取得和归还位置的时刻，按账号在本机最多保留 64 条占用样本。
+
+`Test-Estimates.ps1` 用临时收件箱覆盖快照变化、正在执行的任务、排队累加、交接保护和不可信回执。`Test-LegacyTiming.ps1` 检查旧入口的计时边界。`Test-Core.ps1` 验证统计计算。
+
 ## 打包
 
 在源码根目录运行 `.\Install-Skill.ps1 -PackagePath .\rdp-test-runner.zip` 构建便携包。打包只收录指定的运行脚本、说明和许可证。
@@ -35,7 +41,7 @@ StartupObservation.cs 由连接器采样，管理器只读展示。仅处理通�
 ~~~powershell
 $shell = Join-Path $PSHOME 'pwsh.exe'
 if (!(Test-Path -LiteralPath $shell)) { $shell = Join-Path $PSHOME 'powershell.exe' }
-foreach ($name in 'Core','Queue','Worker','Launch','ExitReview','ReviewDelivery','ReviewRecovery','JobProcess','Upgrade','QueuedUpgrade','Skill',
+foreach ($name in 'Core','Estimates','LegacyTiming','Queue','Worker','Launch','ExitReview','ReviewDelivery','ReviewRecovery','JobProcess','Upgrade','QueuedUpgrade','Skill',
     'Registration','Assistance','AutoApproval','AutoDesktop','DesktopHost','StatusRecovery','ConsoleStartup',
     'PicPickStartup','StartupDiagnostics','StartupPolicy','StartupStore','StartupManagerUI','StartupObservation') {
     & $shell -NoProfile -NonInteractive -File ".\tests\Test-$name.ps1"

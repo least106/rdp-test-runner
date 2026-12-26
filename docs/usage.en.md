@@ -58,6 +58,27 @@ For a new probe or run, generate a fresh `$key = [guid]::NewGuid().ToString('N')
 
 Only contention starts a temporary hidden PowerShell coordinator. It exits after handoff. Waiting is limited to two hours, independent of test runtime. The dispatcher rechecks session ownership, snapshot and grant at the head. Lost coordinators fail pending requests without replay. The legacy submitter and refresh run synchronously in their original processes. A shared lock alone protects mutual exclusion. To join FIFO, legacy callers must [reserve their own turn](../skills/rdp-test-runner/references/setup.md#接入已有调度器) before taking the shared lock.
 
+### Quiet time estimates
+
+Queue entries and active submission or status replies may include `estimate`. Long waits never trigger a prompt, reorder jobs or move a test to your work desktop.
+
+- `wait.typicalSeconds` and `wait.slowSeconds` add the median and P80 durations of preceding jobs, respectively. The slow scenario is a guide. Desktop startup and handoff overhead are excluded.
+- `execution` reports `samples`, `scope`, `medianSeconds` and `p80Seconds` for this job. For a running test only samples longer than `elapsedSeconds` contribute to the remaining time.
+- Comparisons use the same project, suite and execution mode. With fewer than three matching snapshots, the estimate can include other builds (`scope=suite`). Legacy entries start collecting slot occupancy times after upgrade.
+- Fewer than three comparable samples, manual steps or a blocked handoff can leave values empty. Check `reason`. Estimates never change timeouts or approval deadlines.
+
+### Estimate urgency
+
+When a release depends on this test and has a known deadline, include both hints on submission or lookup.
+
+~~~powershell
+& $entry -Action status -JobId $id -Impact blocking -NeededBy '2030-05-01T16:00:00+08:00'
+~~~
+
+`run`, `probe`, `resume` and `status` accept either hint. Use `-Impact background` for independent routine work. Specify seconds and a time zone for the deadline. Native CLI equivalents are `--impact` and `--needed-by`. Hints apply only to this reply. They stay out of tickets and test arguments.
+
+`estimate.urgency` provides a `level` and `reason`. An elapsed deadline or no typical margin yields `high`. A slow scenario at risk, a possible queue timeout or a blocked next step yields `elevated`. A sufficient margin yields `normal`, routine background work `low` and missing evidence `unknown`. `slackSeconds` and `slowSlackSeconds` report the two margins. No level triggers prompts, changes FIFO order, grants permissions or modifies timeouts.
+
 ### Protect the next test
 
 If an interactive test lists a high-load app as a cleanup target, the worker also checks for a process that started during the run but has no visible window yet. It checks the test session, full path and creation time. A match can hold the queue without granting permission to close the app.

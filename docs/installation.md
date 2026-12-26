@@ -1,6 +1,6 @@
-# 安装和升级
+# 安装和升级 Background UI Runner
 
-[首页](../README.md) · [English](installation.en.md) · [下载 ZIP 和 SHA-256](https://github.com/least106/rdp-test-runner/releases/latest)
+[首页](../README.md) · [English](installation.en.md) · [下载 ZIP 和 SHA-256](https://github.com/least106/windows-background-ui-runner/releases/latest)
 
 推荐使用 [PowerShell 7.6 或更高的 7.x 版本](https://learn.microsoft.com/zh-cn/powershell/scripting/install/install-powershell-on-windows)，Windows PowerShell 5.1 为可选兼容环境。请使用 64 位安装程序，为所有用户安装到 `%ProgramFiles%\PowerShell\7`。部署和运行使用 Windows 自带的 .NET Framework 编译器，无需安装 .NET SDK。
 
@@ -11,6 +11,8 @@
 ## 安装 Skill
 
 v0.3.7 的[跨对话退出提醒](security.md#对话中断后继续处理)需要同时升级执行器和 Skill。已有项目清单无需修改。新交互任务加 `-TrackDelivery` 即可启用，旧任务不会补发首次提问。
+
+下载 `rdp-test-runner.zip` 和 `rdp-test-runner.zip.sha256`。安装目录名仍为 `rdp-test-runner`，已有的 `$rdp-test-runner` 调用无需修改。
 
 在下载目录打开 PowerShell。已有安装时只执行前三行校验，然后跳到[升级](#升级)。
 
@@ -120,7 +122,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.7.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.8.0') { throw "Unexpected version of $name" }
 }
 ~~~
 

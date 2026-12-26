@@ -6,6 +6,13 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\AutoDesktop.ps1"
 . "$PSScriptRoot\Queue.ps1"
 
+function New-RdpTimingContext($Options) {
+    foreach ($key in '--impact','--needed-by') {
+        if ($Options.ContainsKey($key) -and [string]::IsNullOrWhiteSpace($Options[$key])) { throw "Empty $key." }
+    }
+    [RdpTest.TimingContext]::new($Options['--impact'],$Options['--needed-by'])
+}
+
 function Write-RdpReply($Value) {
     $json=ConvertTo-Json -InputObject $Value -Depth 10
     if ($Value.reminderClaimed -or $Value.exitReview -or $Value.launchId) {
@@ -103,7 +110,7 @@ try {
         exit 0
     }
     if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumequeue','allowhandoff','run','resume','status','cancel','stop','review','remind','claim','recover','delivered','drain','preparelaunch','launch') {
-        throw 'Usage: rdp-test sessions | projects | desktop | queue | resources | pause | resumeQueue | allowHandoff ID | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300] [--delivery tracked]] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300] [--delivery tracked]] | prepareLaunch ID --paths PATHS [--foreground-last] | launch ID --paths PATHS --launch-id DIGEST [--foreground-last] | status ID | cancel ID | stop ID | claim ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac|showConsoleUac [--batch ID]'
+        throw 'Usage: rdp-test sessions | projects | desktop | queue | resources | pause | resumeQueue | allowHandoff ID | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300] [--delivery tracked]] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300] [--delivery tracked]] | prepareLaunch ID --paths PATHS [--foreground-last] | launch ID --paths PATHS --launch-id DIGEST [--foreground-last] | status ID [--impact blocking|background] [--needed-by ISO8601] | cancel ID | stop ID | claim ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac|showConsoleUac [--batch ID]'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -172,6 +179,7 @@ try {
             }
             $view=Get-RdpQueueControl $inbox $turns
         } finally { Exit-RdpLifecycle $gate }
+        if ($command -eq 'queue') { Add-RdpQueueEstimates $config $inbox $identity.UserSid $turns $view.items $view.paused }
         if ($command -eq 'resources') { Add-RdpResourceSamples $view }
         Write-RdpReply $view
         exit 0
@@ -246,12 +254,26 @@ try {
         exit 0
     }
     if ($command -in 'status','cancel','stop') {
-        if ($args.Count -ne 2 -or $args[1] -cnotmatch '\A[0-9a-f]{32}\z') { throw "$command requires a canonical job ID." }
+        if ($args.Count -lt 2 -or $args[1] -cnotmatch '\A[0-9a-f]{32}\z') { throw "$command requires a canonical job ID." }
+        $hints=@{}
+        for ($i=2; $i -lt $args.Count; $i+=2) {
+            $key=$args[$i]
+            if ($command -ne 'status' -or $key -cnotin '--impact','--needed-by' -or $i+1 -ge $args.Count -or $hints.ContainsKey($key)) {
+                throw "Unexpected $command option."
+            }
+            $hints[$key]=[string]$args[$i+1]
+        }
+        if ($command -eq 'status') { $timing=New-RdpTimingContext $hints }
         $id = $args[1]
         if ($command -eq 'stop' -and ![IO.File]::Exists((Join-Path $inbox "$id.json"))) { throw 'Job has not been dispatched.' }
-        $queued=Get-RdpQueueStatus $config $identity $inbox $id -Cancel:($command -eq 'cancel')
+        $estimateTurns=$null
+        $queued=Get-RdpQueueStatus $config $identity $inbox $id -EstimateTurns ([ref]$estimateTurns) -Cancel:($command -eq 'cancel')
         if ($queued -and $command -eq 'stop') { throw 'Job has no observed application.' }
-        if ($queued) { Write-RdpReply $queued; exit ([int]$queued.exitCode) }
+        if ($queued) {
+            if ($command -eq 'status') { Add-RdpStatusEstimate $config $inbox $identity.UserSid $queued $estimateTurns $null $timing }
+            Write-RdpReply $queued
+            exit ([int]$queued.exitCode)
+        }
         if (![IO.File]::Exists((Join-Path $inbox "$id.json")) -and [IO.File]::Exists((Join-Path $inbox "$id.intake.json"))) {
             $record = Read-RdpIntake $inbox $id $identity
             if ($command -eq 'cancel' -and $record.reason -in 'interactiveRequired','manualPreparation') {
@@ -272,6 +294,7 @@ try {
             } catch { }
             $status | Add-Member NoteProperty launch $launch
         }
+        if ($command -eq 'status') { Add-RdpStatusEstimate $config $inbox $identity.UserSid $status $null $request $timing }
         Add-RdpCleanupStatus $status $request -Stop:($command -eq 'stop')
         if ($command -eq 'stop') {
             Write-RdpReply $status
@@ -309,6 +332,7 @@ try {
         $first = 2
         $allowed = @('--session','--wait','--cleanup','--cleanup-app','--cleanup-paths','--cleanup-description','--cleanup-grace','--delivery','--high-load-apps')
     }
+    if ($command -in 'run','resume','probe') { $allowed+=@('--impact','--needed-by') }
     for ($i=$first; $i -lt $args.Count; $i+=2) {
         $key = $args[$i]
         if ($key -cnotin $allowed -or $i+1 -ge $args.Count) { throw "Invalid or incomplete option: $key" }
@@ -336,6 +360,11 @@ try {
         Write-RdpReply ([pscustomobject]@{project=$record.project;suite=$suite;snapshot=$record.snapshot;refreshed=(!$record.unchanged);dispatched=$false})
         exit 0
     }
+    # Planning hints apply only to the reply. Do not bind them to the
+    # dispatch intent, the test command, approvals or a persisted request.
+    $timing=New-RdpTimingContext $options
+    $options.Remove('--impact')
+    $options.Remove('--needed-by')
     if ($options.ContainsKey('--desktop') -and $options['--desktop'] -cnotin 'managed','auto','existing') { throw 'Expected --desktop managed, auto or existing.' }
     $keyId=$options['--request-id']
     if ($options.ContainsKey('--request-id') -and ($keyId -cnotmatch '\A[a-f0-9]{32}\z' -or $keyId -ceq [guid]::Empty.ToString('N'))) {
@@ -544,7 +573,8 @@ try {
     } finally { Exit-RdpLifecycle $gate }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
-        $status=Get-RdpQueueStatus $config $identity $inbox $id
+        $estimateTurns=$null
+        $status=Get-RdpQueueStatus $config $identity $inbox $id -EstimateTurns ([ref]$estimateTurns)
         if (!$status) {
             $request=Read-RdpJson "$inbox\$id.json"
             $status=Get-RdpStatus $config $request $inbox $identity.UserSid
@@ -553,8 +583,9 @@ try {
             }
         }
         if ($null -ne $status.exitCode) { Write-RdpReply $status; exit ([int]$status.exitCode) }
-        if ($waitSeconds -eq 0) { Write-RdpReply $status; exit 0 }
         if ($timer.Elapsed.TotalSeconds -ge $waitSeconds) {
+            Add-RdpStatusEstimate $config $inbox $identity.UserSid $status $estimateTurns $request $timing
+            if ($waitSeconds -eq 0) { Write-RdpReply $status; exit 0 }
             $status | Add-Member -Name waitExpired -Value $true -MemberType NoteProperty
             Write-RdpReply $status
             exit 3

@@ -1,16 +1,18 @@
-# rdp-test-runner
+# Background UI Runner
 
-在本机独立的 Windows RDP 桌面运行界面测试。测试可以点击、拖动和切换窗口，你可以在工作桌面继续打字。多个项目共用队列，执行器更新也能排队。没有合适的桌面时，执行器会停止并说明原因。
+在 Windows 后台运行图形界面（GUI）测试。常规测试在同一台电脑的独立桌面上点击、拖动和切换窗口，不会移动你的鼠标，也不会抢走当前窗口的焦点。
 
-[下载安装包和校验文件](https://github.com/least106/rdp-test-runner/releases/latest) · [升级](docs/installation.md#升级) · [English](README.en.md) · [MIT](LICENSE)
+[下载安装包和校验文件](https://github.com/least106/windows-background-ui-runner/releases/latest) · [升级](docs/installation.md#升级) · [English](README.en.md) · [MIT](LICENSE)
 
 ## 在 Codex 里使用
 
-登记项目后，可以直接说出想测试的内容。
+登记项目后，使用 `$rdp-test-runner` 调用。
 
 > 用 $rdp-test-runner 在独立桌面跑当前项目的 smoke。忙时排队，完成后告诉我任务 ID、结果和失败截图的位置。
 
-支持自动创建时，工具会按需建立测试桌面，后续任务可以复用。默认空闲 60 秒后自动注销，可[调整等待时间](docs/installation.md#空闲释放)。你也可以指定已连接的专用 RDP，工具会保留该连接。
+在支持的电脑上，工具会按需创建并复用测试桌面，默认空闲 60 秒后自动注销，可[调整等待时间](docs/installation.md#空闲释放)。也可以指定已有的专用远程桌面（RDP）连接，测试结束后会保留连接。
+
+多个项目的测试和执行器升级共用一个队列。没有可用的独立桌面时，执行器会停止并说明原因。
 
 ## 第一次使用
 
@@ -35,7 +37,7 @@ $entry = Join-Path $codex 'skills\rdp-test-runner\scripts\Invoke-RdpTest.ps1'
 
 ## 使用边界
 
-只运行可信、静音的测试。同一账号在不同桌面仍共享文件权限，测试也会占用本机显卡和音频设备。需要管理员权限时须由本人确认 Windows UAC。主桌面确认会打断输入，默认关闭。
+只运行可信、静音的测试。同一账号在不同桌面仍共享文件权限，测试也会占用本机显卡和音频设备。需要管理员权限时须由本人确认 Windows 用户账户控制（UAC）提示。只有你主动选择在工作桌面显示提示时，它才会短暂打断输入。
 
 | 需要帮助 | 参考 |
 | --- | --- |

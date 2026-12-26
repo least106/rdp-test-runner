@@ -1,4 +1,4 @@
 interface:
-  display_name: "RDP 桌面测试"
-  short_description: "多个项目自动排队，在独立 Windows 桌面测试，隔离鼠标和焦点"
-  default_prompt: "用 $rdp-test-runner 在独立 RDP 会话运行当前项目的桌面测试，给我任务 ID 和验证结果。"
+  display_name: "Background UI Runner"
+  short_description: "在 Windows 后台运行界面测试，常规测试不占用鼠标、不抢窗口焦点"
+  default_prompt: "用 $rdp-test-runner 在独立桌面运行当前项目的界面测试，告诉我任务 ID 和结果。"

@@ -88,7 +88,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.7.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.8.0') { throw "Unexpected version of $name" }
 }
 & .\scripts\Invoke-RdpTest.ps1 -Action desktop -InstallRoot $runner
 ~~~
@@ -305,6 +305,16 @@ if ($notice.reminderClaimed) {
 窗口在打开或点击「刷新」时检查当前登录，按运行中、历史残留和任务开始时间排列。为防止选择变化，先取消勾选再刷新。没有存活实例的历史任务、其他会话或上次登录的记录、旧 PID 对应的新实例、归属不明确的重复记录都会排除。允许一次勾选多个任务的实例，退出请求仍按各自原始任务 ID 隔离。管理员程序自己的 UAC 仍由本人确认。
 
 ## 多项目排队
+
+### 静默估时
+
+`run`、`probe`、`resume` 和 `status` 支持可选的 `-Impact blocking|background` 与 `-NeededBy`。例如用户明确要求在北京时间 2030 年 5 月 1 日 16 点前完成检查，且依赖结果才能交付时，可在原命令末尾加 `-Impact blocking -NeededBy '2030-05-01T16:00:00+08:00'`。不传对话内容。相关信息不写入队列，旧版执行器省略这两个参数。
+
+`estimate.urgency.level` 可为 `high`、`elevated`、`normal`、`low` 或 `unknown`。`reason` 说明判断依据。`slackSeconds`、`slowSlackSeconds` 分别表示按典型和偏慢耗时计算的剩余余量，可以为负或未知。已到期或典型估算会用尽时间时为高，偏慢情形有风险、预计可能排队超时或阻塞后续步骤时为较高。没有期限、依赖或排队超时风险等依据时保留未知。
+
+执行器 v0.3.8 起，`queue` 各项以及 `run`、`probe`、`resume`、`status` 的进行中回执可含 `estimate`。`wait.typicalSeconds` 与 `wait.slowSeconds` 分别累加前序任务的中位数和 P80，后者是偏慢情形。`execution` 给出本任务的 `samples`、`scope`、`medianSeconds`、`p80Seconds`。`scope=suite` 表示相同快照不足，参考了同用例的其他构建。`elapsedSeconds` 只算实际运行时间。运行中只统计比本次已用时间更长的样本。队首等待派发、人工处理、交接受阻或历史不足时，不用部分总和猜测启动时间。此数据不会唤醒会话或触发提醒。
+
+### 提交与等待
 
 同一台电脑、同一安装和同一提交账号共用一个先进先出队列。所有 AI 项目应使用同一个 `-InstallRoot`。不同账号和不同安装有独立的收件箱，仍由执行端互斥锁保护桌面，不保证跨收件箱的排队顺序。只有通过预检的任务才加入队列。授权失败和等待人工协作的记录不占位。
 

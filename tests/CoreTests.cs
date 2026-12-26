@@ -77,6 +77,91 @@ internal static class CoreTests {
             legacy.Evaluate(Now,false,false,false) == TurnAction.Retire, "legacy worker survives client timeout");
     }
 
+    static void DurationPredictions() {
+        var runs = new DurationHistory();
+        foreach (double seconds in new[] { 8, 10.25, 17, 22.5, 60 })
+            runs.Add("app","ui","managed","a",seconds,Now);
+        runs.Add("app","ui","managed","b",90,Now);
+        runs.Add("app","ui","managed","b",120,Now);
+        foreach (string mode in new[] { "existing", "interactive", "legacy" })
+            runs.Add("app","ui",mode,"a",300,Now);
+        runs.Add("app","other","managed","a",300,Now);
+        runs.Add("other","ui","managed","a",300,Now);
+        var exact = runs.Predict("app","ui","managed","a",0,Now);
+        Check(exact.scope == "snapshot" && exact.samples == 5 && exact.reason == null &&
+            exact.medianSeconds == 17 && exact.p80Seconds == 23, "exact snapshot, mode and suite with nearest-rank P80");
+        var fallback = runs.Predict("app","ui","managed","b",0,Now);
+        Check(fallback.scope == "suite" && fallback.samples == 7 && fallback.medianSeconds == 23 &&
+            fallback.p80Seconds == 90, "sparse snapshot uses the same project, suite and mode");
+        var remaining = runs.Predict("app","ui","managed","a",8,Now);
+        Check(remaining.samples == 4 && remaining.medianSeconds == 12 && remaining.p80Seconds == 52,
+            "equal durations excluded, fractional even median rounded up after subtracting elapsed time");
+        var late = runs.Predict("app","ui","managed","a",17,Now);
+        Check(late.scope == "snapshot" && late.samples == 2 && late.reason == "elapsedBeyondHistory" &&
+            !late.medianSeconds.HasValue && !late.p80Seconds.HasValue,
+            "a long run cannot borrow slower runs from another snapshot");
+
+        var recent = new DurationHistory();
+        for (int i=0; i<23; i++)
+            recent.Add("app","ui","legacy","",i+1,Now.AddDays(-i));
+        var capped = recent.Predict("app","ui","legacy","",0,Now);
+        Check(capped.scope == "legacy" && capped.samples == 20 && capped.medianSeconds == 11 &&
+            capped.p80Seconds == 16, "only the newest twenty comparable results count despite input order");
+
+        var probes = new DurationHistory();
+        probes.Add("","","probe","",1,Now.AddDays(-30));
+        probes.Add("","","probe","",2,Now);
+        probes.Add("","","probe","",3,Now.AddDays(-30).AddTicks(-1));
+        probes.Add("","","probe","",4,Now.AddTicks(1));
+        foreach (double invalid in new[] { -1, 0, 86401, Double.NaN, Double.PositiveInfinity })
+            probes.Add("","","probe","",invalid,Now);
+        var sparse = probes.Predict("","","probe","",0,Now);
+        Check(sparse.scope == "probe" && sparse.samples == 2 && sparse.reason == "insufficientHistory" &&
+            !sparse.medianSeconds.HasValue && !sparse.p80Seconds.HasValue,
+            "thirty-day window includes both boundaries but rejects future and invalid durations");
+        probes.Add("","","probe","",3,Now.AddSeconds(-1));
+        var enough = probes.Predict("","","probe","",0,Now);
+        Check(enough.samples == 3 && enough.medianSeconds == 2 && enough.p80Seconds == 3 &&
+            probes.Predict("","","probe","",0,DateTimeOffset.MinValue).samples == 0,
+            "three comparable samples suffice and an extreme clock rollback cannot underflow the window");
+        foreach (double invalid in new[] { -1, 86401, Double.NaN, Double.PositiveInfinity }) {
+            var bad = runs.Predict("app","ui","managed","a",invalid,Now);
+            if (bad.reason != "invalidTiming" || bad.medianSeconds.HasValue || bad.p80Seconds.HasValue)
+                throw new Exception("invalid elapsed time returned a prediction");
+        }
+        Check(runs.Predict("app","ui","managed","a",0,Now).samples == 5,
+            "invalid elapsed times suppress predictions and queries never mutate history");
+    }
+
+    static void Urgency() {
+        var empty = new TimingContext(null, null);
+        Check(empty.Assess(Now, 6000, 7000, 20, 30, null).level == "unknown",
+            "queue length alone cannot imply urgency");
+        var boundary = Now.AddSeconds(-7000);
+        Check(empty.Assess(Now, 100, 200, 1, 1, boundary).reason == "queueTimeoutRisk" &&
+            empty.Assess(Now, 100, 199, 1, 1, boundary).reason == "noContext" &&
+            empty.Assess(Now, null, null, 1, 1, boundary).level == "unknown",
+            "risk when waiting can exceed the FIFO admission timeout, with no partial wait");
+        var tight = new TimingContext("background", Now.AddSeconds(120).ToOffset(TimeSpan.FromHours(8)).ToString("o"));
+        var risk = tight.Assess(Now, 40, 65, 60, 60, null);
+        Check(risk.level == "elevated" && risk.reason == "deadlineAtRisk" && risk.slackSeconds == 20 &&
+            risk.slowSlackSeconds == -5, "offset-aware completion budget combines wait and execution");
+        var overdue = tight.Assess(Now, 100, 120, 20, 40, null);
+        Check(overdue.level == "high" && overdue.reason == "deadlineLikelyMissed" &&
+            tight.Assess(Now.AddMinutes(2), null, null, null, null, null).reason == "deadlinePassed",
+            "deadline has precedence over background impact and prior unknowns");
+        var uncertain = tight.Assess(Now, null, null, 10, 20, null);
+        Check(uncertain.level == "unknown" && uncertain.reason == "missingTiming" && !uncertain.slackSeconds.HasValue &&
+            new TimingContext("blocking", null).Assess(Now, null, null, null, null, null).level == "elevated" &&
+            new TimingContext("background", null).Assess(Now, 0, 0, 10, 20, null).level == "low" &&
+            new TimingContext(null, "2026-06-01T10:01:00Z").Assess(Now, 0, 0, 10, 20, null).level == "normal",
+            "missing history, blocked work, background and sufficient time are distinct");
+        Check(Rejected<ArgumentException>(() => new TimingContext("priority", null)) &&
+            Rejected<ArgumentException>(() => new TimingContext(null, "2026-06-01T10:02:00")) &&
+            Rejected<ArgumentException>(() => new TimingContext(null, "2026-02-30T10:00:00Z")),
+            "no implicit zone, invalid date or scheduling override");
+    }
+
     static void Persistence(string inbox) {
         var path = Path.Combine(inbox, Job);
         var second = Path.Combine(inbox, Next);
@@ -138,6 +223,8 @@ internal static class CoreTests {
         try {
             Sessions();
             StateMachine(Environment.CurrentDirectory);
+            DurationPredictions();
+            Urgency();
             Persistence(Environment.CurrentDirectory);
             return 0;
         } catch (Exception error) { Console.Error.WriteLine(error); return 1; }

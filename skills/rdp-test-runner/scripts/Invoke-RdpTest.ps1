@@ -7,6 +7,8 @@ param(
     [ValidateNotNullOrEmpty()][string]$Manifest,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Suite,
     [ValidateSet('auto','interactive','assisted')][string]$Mode,
+    [ValidateSet('blocking','background')][string]$Impact,
+    [ValidateNotNullOrEmpty()][string]$NeededBy,
     [switch]$ExistingOnly,
     [switch]$RequireAutoApproval,
     [ValidateNotNullOrEmpty()][string]$HighLoadApps,
@@ -35,6 +37,9 @@ $ErrorActionPreference = 'Stop'
 # notifications only wake this invocation. Never dispatch, resume or cancel here.
 # A review offer now arrives on the terminal receipt, never a running test.
 function Wait-RdpReceipt {
+    # Inherited only by child script scopes in this invocation. File notifications
+    # and the fallback health check should not scan history on every wake.
+    $RdpWaitingForReceipt = $true
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $token = 'RdpReceipt.' + [guid]::NewGuid().ToString('N')
     $watch = $null
@@ -121,6 +126,11 @@ try {
         if ($JobId -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Specify a canonical -JobId.' }
         $options += $JobId
     } elseif ($JobId) { throw 'Job ID requires status, wait, cancel, stop, review, claim, delivered, resume, launch, prepareLaunch or allowHandoff.' }
+    if ($Impact -or $NeededBy) {
+        if ($Action -notin 'run','probe','resume','status') { throw 'Timing hints require run, probe, resume or status.' }
+        if ($Impact) { $options+=@('--impact',$Impact.ToLowerInvariant()) }
+        if ($NeededBy) { $options+=@('--needed-by',$NeededBy) }
+    }
     if ($Action -in 'prepareLaunch','launch') {
         if (!$LaunchPaths -or $LaunchPaths.Split('|').Count -gt 2 -or
             ($Action -eq 'launch' -and $LaunchId -cnotmatch '\A[A-F0-9]{64}\z') -or

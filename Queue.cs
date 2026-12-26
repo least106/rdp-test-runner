@@ -61,6 +61,124 @@ namespace RdpTest {
         }
     }
 
+    // Per-query statistics only. These values never participate in scheduling.
+    public sealed class DurationEstimate {
+        public string scope, reason;
+        public int samples;
+        public int? medianSeconds, p80Seconds;
+    }
+
+    public sealed class DurationHistory {
+        private sealed class Sample {
+            public string Project, Suite, Mode, Snapshot;
+            public double Seconds;
+            public DateTimeOffset Finished;
+        }
+        private readonly List<Sample> history = new List<Sample>();
+
+        public void Add(string project, string suite, string mode, string snapshot, double seconds, DateTimeOffset finished) {
+            if (!(seconds > 0 && seconds <= 86400)) return;
+            history.Add(new Sample { Project = project, Suite = suite, Mode = mode, Snapshot = snapshot,
+                Seconds = seconds, Finished = finished });
+        }
+
+        public DurationEstimate Predict(string project, string suite, string mode, string snapshot,
+                                        double elapsedSeconds, DateTimeOffset now) {
+            const int minimum = 3;
+            var estimate = new DurationEstimate();
+            if (!(elapsedSeconds >= 0 && elapsedSeconds <= 86400)) {
+                estimate.reason = "invalidTiming";
+                return estimate;
+            }
+            var matches = history.FindAll(s => s.Mode == mode && s.Project == project && s.Suite == suite &&
+                s.Finished <= now && now - s.Finished <= TimeSpan.FromDays(30));
+            matches.Sort((a, b) => b.Finished.CompareTo(a.Finished));
+            if (matches.Count > 20) matches.RemoveRange(20, matches.Count - 20);
+            estimate.scope = mode == "legacy" || mode == "probe" ? mode : "suite";
+            if (!String.IsNullOrEmpty(snapshot) && estimate.scope == "suite") {
+                var same = matches.FindAll(s => s.Snapshot == snapshot);
+                if (same.Count >= minimum) {
+                    matches = same;
+                    estimate.scope = "snapshot";
+                }
+            }
+            // Condition on still running. A duration below the current elapsed
+            // time cannot be a sample of the remaining time.
+            var remaining = new List<double>();
+            foreach (var s in matches)
+                if (s.Seconds > elapsedSeconds) remaining.Add(s.Seconds - elapsedSeconds);
+            estimate.samples = remaining.Count;
+            if (remaining.Count < minimum) {
+                estimate.reason = matches.Count < minimum ? "insufficientHistory" : "elapsedBeyondHistory";
+                return estimate;
+            }
+            remaining.Sort();
+            int n = remaining.Count;
+            estimate.medianSeconds = (int)Math.Ceiling((remaining[(n-1)/2] + remaining[n/2]) / 2);
+            estimate.p80Seconds = (int)Math.Ceiling(remaining[(4*n+4)/5-1]);
+            return estimate;
+        }
+    }
+
+    // An estimate is for planning only. Context lives in this CLI invocation,
+    // never in a ticket, consent record or test process.
+    public sealed class UrgencyEstimate {
+        public string level, reason;
+        public long? slackSeconds, slowSlackSeconds;
+        internal UrgencyEstimate(string level, string reason) {
+            this.level = level;
+            this.reason = reason;
+        }
+    }
+
+    public sealed class TimingContext {
+        private readonly string impact;
+        private readonly DateTimeOffset? neededBy;
+
+        public TimingContext(string impact, string deadline) {
+            if (!String.IsNullOrEmpty(impact) && impact != "blocking" && impact != "background")
+                throw new ArgumentException("Expected --impact blocking or background.");
+            this.impact = impact;
+            if (String.IsNullOrEmpty(deadline)) return;
+            DateTimeOffset date;
+            if (deadline.Length > 33 ||
+                !Regex.IsMatch(deadline, @"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?(Z|[+-]\d{2}:\d{2})\z") ||
+                !DateTimeOffset.TryParse(deadline, System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out date))
+                throw new ArgumentException("Expected --needed-by ISO 8601 with seconds and explicit offset or Z.");
+            neededBy = date;
+        }
+
+        public UrgencyEstimate Assess(DateTimeOffset now, long? wait, long? slowWait,
+                                      int? execution, int? slowExecution, DateTimeOffset? queuedAt) {
+            long? budget = neededBy.HasValue ? (long?)Math.Floor((neededBy.Value - now).TotalSeconds) : null;
+            long? slack = budget - wait - execution;
+            long? slowSlack = budget - slowWait - slowExecution;
+            UrgencyEstimate result;
+            if (neededBy <= now)
+                result = new UrgencyEstimate("high", "deadlinePassed");
+            else if (slack <= 0)
+                result = new UrgencyEstimate("high", "deadlineLikelyMissed");
+            else if (slowSlack <= 0)
+                result = new UrgencyEstimate("elevated", "deadlineAtRisk");
+            else if (queuedAt <= now && slowWait >= (QueueStore.Timeout - (now - queuedAt.Value)).TotalSeconds)
+                result = new UrgencyEstimate("elevated", "queueTimeoutRisk");
+            else if (impact == "blocking")
+                result = new UrgencyEstimate("elevated", "blockingNextStep");
+            else if (neededBy.HasValue && !slowSlack.HasValue)
+                result = new UrgencyEstimate("unknown", "missingTiming");
+            else if (impact == "background")
+                result = new UrgencyEstimate("low", "background");
+            else if (neededBy.HasValue)
+                result = new UrgencyEstimate("normal", "withinBudget");
+            else
+                result = new UrgencyEstimate("unknown", "noContext");
+            result.slackSeconds = slack;
+            result.slowSlackSeconds = slowSlack;
+            return result;
+        }
+    }
+
     public static class QueueStore {
         public static readonly TimeSpan Timeout = TimeSpan.FromHours(2);
         static readonly Regex IdPattern = new Regex(@"\A[a-f0-9]{32}\z", RegexOptions.CultureInvariant);
