@@ -8,13 +8,13 @@ Run Windows GUI tests in another active RDP session **on the same machine**. Kee
 
 ## Requirements
 
-**v0.2.18** can create an isolated desktop on demand from the local console. Use Windows PowerShell 5.1, the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
+**v0.2.19** can create an isolated desktop on demand from the local console. Use Windows PowerShell 5.1, the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
 
 Only register trusted test programs. Sessions separate desktop input. Accounts can still share files and audio hardware, so configure silent playback in the suite and use different accounts for different trust levels.
 
 ## Install the portable Skill
 
-Download the ZIP and checksum linked above. Open Windows PowerShell in the download directory. For a new installation, run the entire block. For an existing installation, run only the first three lines to verify the download, then [upgrade to v0.2.18](#upgrade-to-v0218).
+Download the ZIP and checksum linked above. Open Windows PowerShell in the download directory. For a new installation, run the entire block. For an existing installation, run only the first three lines to verify the download, then [upgrade to v0.2.19](#upgrade-to-v0219).
 
 ~~~powershell
 $zip = Join-Path $PWD 'rdp-test-runner.zip'
@@ -32,9 +32,9 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 
 From a source checkout, you can instead use `$kit = .\Install-Skill.ps1`. This bundles the deployment scripts as well as the Skill. An empty session list is fine when automatic creation is available. The Skill refuses the calling desktop, the console and session 0.
 
-### Upgrade to v0.2.18
+### Upgrade to v0.2.19
 
-For stock v0.1.0 or v0.2.0 through v0.2.17, wait for all jobs to finish and the managed desktop to close. Close any cleanup window and back up local settings. Extract the verified ZIP to a fresh directory. Open Windows PowerShell inside the extracted `rdp-test-runner` folder. Set `$runner` to your existing worker directory if you used a custom path.
+For stock v0.1.0 or v0.2.0 through v0.2.18, wait for all jobs to finish and the managed desktop to close. Close any cleanup window and back up local settings. Extract the verified ZIP to a fresh directory. Open Windows PowerShell inside the extracted `rdp-test-runner` folder. Set `$runner` to your existing worker directory if you used a custom path.
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -42,7 +42,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpDesktop.exe','RdpCleanup.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.2.18.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.2.19.0') { throw "Unexpected version of $name" }
 }
 ~~~
 
@@ -178,11 +178,13 @@ List 1–16 local EXEs with distinct filenames on a fixed drive. The runner reco
 
 **Keep the original result.** A passing suite, a normal positive failure code or a missing declared artifact can leave a review pending. Parse the JSON even when `testFailed` returns a nonzero code. Cleanup preserves the test result. Cancellation, timeout, interruption and environment failures do not qualify.
 
-**Queue handoff.** When a test offers an exit choice, the runner holds its place for 60 seconds by default. Keeping the apps releases the slot immediately. Choosing to exit lets the review use the same slot. Silence releases the slot at the deadline. Check `awaitingExitChoice` and `handoffUntil` with `queue`. Pass `-CleanupGraceSeconds` (0–300) when submitting or resuming either cleanup mode above. Zero allows immediate handoff. Ordinary tests and idle reminders skip this wait.
+**Queue handoff.** When a test offers an exit choice and no pause or application hold applies, the runner holds its place for 60 seconds by default. Keeping the apps releases the slot immediately. Choosing to exit lets the review use the same slot. Silence releases the slot at the deadline. Check `awaitingExitChoice` and `handoffUntil` with `queue`. Pass `-CleanupGraceSeconds` (0–300) when submitting or resuming either cleanup mode above. Zero allows immediate handoff. Ordinary tests and idle reminders skip this wait.
 
 Only ask about a fresh result with `reviewPending=true`. Codex lists the session, each filename and PID, the purpose and the risk of losing unsaved work. The RDP has no preview or countdown. Ignoring the question or choosing to keep the app leaves it running without requesting UAC. The choice expires after five minutes.
 
 Only an explicit choice to see Windows UAC now should trigger `-Action review -JobId $id -OfferId $offer -Choice showUac`. If the desktop is busy, no consent request is queued. The runner records a pending reminder. The CLI cannot authenticate chat replies. Only use it in a trusted local environment. Windows consent for `RdpCleanup.exe` still requires the operator. Approval permits forced exit of the listed instances after rechecking the job, account, logon, path, hashes and process instance. Unsaved work may be lost. Authorization expires after 60 seconds. Choose **No** if the Windows prompt is still visible. Never retry. Startup UAC remains separate. Use manual review for ambiguous apps.
+
+**One-time local console confirmation.** The default `-Choice showUac` asks on the visible test RDP. Only if the operator explicitly selects a prompt on the work desktop for this exact offer, substitute `-Choice showConsoleUac`. Keep the same batch ID if present. This interrupts local input. It requires the original active console login, the same user and the live test RDP. Verify `RdpCleanup.exe` in Windows. The test session rechecks the actual windows after consent. Only the fixed test instances are eligible for termination. Unsaved changes can be lost. No preference is saved or retried on a different desktop. Check `exitReview.consentDesktop` and `uacRequested` in the receipt.
 
 ### If no UAC prompt appears
 
@@ -212,7 +214,7 @@ Status lookups never send a reminder. Once Windows consent is open, subsequent t
 
 The worker records root process identity, start and exit times, exit codes and termination requests in `activity.json`. A control exit code alone cannot identify who closed a window. For an `interactive` test running in a dedicated external RDP, the worker also samples newly visible processes outside its job. Short-lived, pre-existing or headless apps may be absent. An observation alone does not establish ownership.
 
-An external app alone doesn't hold the queue. After an expired or declined request the runner waits up to 90 additional seconds for its own helper to exit and the same desktop to recover. Check `exitReview.handoff` and `handoffWaitMs`. Look up the original ID with `-Action status -JobId $id` to check `cleanup.apps`. Later observations preserve the original result. The first observed disappearance can be later than the actual exit.
+Ordinary windows outside the handoff rules do not hold the queue. After an expired or declined request the runner waits up to 90 additional seconds for its own helper to exit and the same desktop to recover. Check `exitReview.handoff` and `handoffWaitMs`. Look up the original ID with `-Action status -JobId $id` to check `cleanup.apps`. Later observations preserve the original result. The first observed disappearance can be later than the actual exit.
 
 The legacy `-PromptForCleanup` and `--cleanup prompt` options only record manual review status. They no longer display any notice.
 
@@ -229,6 +231,15 @@ Use the same installation and Windows submitting account for all projects. The q
 For a new probe or run, generate a fresh `$key = [guid]::NewGuid().ToString('N')`, save it and pass `-RequestId $key -WaitSeconds 0`. If the client loses the reply, use `-Action wait -JobId $key` to follow that same ID. Repeating the same request with this ID does not dispatch again. The native CLI accepts `queue` and `--request-id`. A queued request can still run after a client timeout. Use `-Action cancel -JobId $key` to cancel your own queued job.
 
 Only contention starts a temporary hidden PowerShell coordinator. It exits after handoff. Waiting is limited to two hours, independent of test runtime. The dispatcher rechecks session ownership, snapshot and grant at the head. Lost coordinators fail pending requests without replay. The legacy submitter and refresh run synchronously in their original processes. A shared lock alone protects mutual exclusion. To join FIFO, legacy callers must [reserve their own turn](skills/rdp-test-runner/references/setup.md#接入已有调度器) before taking the shared lock.
+
+### Protect the next test
+
+When an interactive run ends, the worker checks external processes first observed with a visible window during that run in the dedicated RDP. A non-minimized window that covers its monitor holds the handoff. For workloads that can stay busy in the background, set `"highLoadApps": ["Render.exe"]` on a suite with `"requiresInteraction": true`, or pass `-HighLoadApps 'Render.exe|Viewer.exe'` to an interactive run or resume with a dedicated session ID. The two lists are combined. Each accepts up to 16 distinct EXE names without paths or wildcards. A name can delay handoff but grants no exit rights.
+
+- `-Action queue` reports `paused`, `handoffBlocked` and `blockingApps`. An original job marked `blockedByApps` already has a result. Other tests wait even if you keep the app, ignore the question or decline UAC. Once all blocking instances have exited or been replaced, the queue advances in order unless paused. Unknown identity keeps the hold.
+- `-Action pause` stops new dispatches for this installation and submitting account. Running work finishes. The pause survives a new chat. No new desktop is created during a pause. `-Action resumeQueue` clears only that pause. The two-hour queue limit still applies.
+- `-Action resources` samples working set, busiest GPU engine percentage and dedicated GPU bytes for blocking instances on demand. Missing counters can be null. Pausing does not reclaim memory. Apps running before the test or without observable windows may be missed.
+- Close the apps on the test desktop or use the explicit exit review. Only with the operator's informed choice to keep the apps despite possible interference, use `-Action allowHandoff -JobId $originalId` from the original submitting session. This records one override, leaves the apps running and preserves a manual pause.
 
 ## Retrieve results
 

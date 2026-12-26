@@ -59,7 +59,7 @@ try {
     foreach ($file in 'Common.ps1','Session.ps1','rdp-test.ps1','Queue.ps1','Register-Project.ps1','JobProcess.cs') {
         [IO.File]::WriteAllText("$lab\$file",[IO.File]::ReadAllText("$runner\$file").Replace('Local\RdpTestRunner.QueueActive',"Local\$leaf.active"))
     }
-    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.18.0")] public class CheckVersion { public static void Main() {} }' -OutputAssembly "$lab\RdpCleanup.exe" -OutputType WindowsApplication
+    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.19.0")] public class CheckVersion { public static void Main() {} }' -OutputAssembly "$lab\RdpCleanup.exe" -OutputType WindowsApplication
     [IO.File]::WriteAllText("$lab\AutoDesktop.ps1",@'
 function Get-RdpExecutionIdentity { [pscustomobject]@{Session=1;UserSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value} }
 function Enter-RdpLifecycle {
@@ -229,6 +229,11 @@ function Get-RdpTask {
 
     # Stub only WTS / process checks for the no-desktop fixture.
     [IO.File]::AppendAllText("$lab\Queue.ps1",[Environment]::NewLine+@'
+function Get-RdpGuardState($App,$Session) {
+    $file="$PSScriptRoot\$($App.pid).observed"
+    if ([IO.File]::Exists($file)) { return [IO.File]::ReadAllText($file) }
+    return 'present'
+}
 function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
     return ![IO.File]::Exists("$PSScriptRoot\gone")
 }
@@ -321,6 +326,63 @@ $slot=Enter-RdpLocalTurn $config $identity $Id legacy other smoke
 try { [IO.File]::AppendAllText("$PSScriptRoot\order.txt",$Id+[Environment]::NewLine) }
 finally { Exit-RdpLocalTurn $slot }
 '@)
+    function New-BlockedRun {
+        $item=New-HandoffRun -Grace 0 -BeforeResult
+        $item | Add-Member NoteProperty handoffGuard @{instances=@(
+            @{pid=900111;image='Render.exe';created='132020000000000000';fullscreen=$false;highLoad=$true}
+            @{pid=900112;image='View.exe';created='132020000000000001';fullscreen=$true;highLoad=$false}
+        )}
+        Write-RdpJson "$lab\state\jobs\$($item.id)\result.json" $item
+        $item
+    }
+    $heavy=New-BlockedRun
+    $v=Invoke-TestCli @('pause')
+    Require ($v.paused -and $v.handoffBlocked -and $v.blockingApps.Count -eq 2) 'Pause lost guarded applications.'
+    $p=Submit-Probe ([guid]::NewGuid().ToString('N'))
+    $v=Invoke-TestCli @('resumeQueue')
+    Require (!$v.paused -and $v.items[0].state -eq 'blockedByApps' -and $v.items[1].id -eq $p.id) 'Resume ignored the active guard.'
+    $v=Invoke-TestCli @('review',$heavy.id,'--offer',$heavy.exitReview.offerId,'--choice','keep')
+    Require ($v.handoffBlocked -and $v.exitReview.state -eq 'kept') 'Keep overrode a guard.'
+    [IO.File]::WriteAllText("$lab\900111.observed",'exited')
+    [IO.File]::WriteAllText("$lab\900112.observed",'unknown')
+    $v=Invoke-TestCli @('queue')
+    Require ($v.handoffBlocked -and $v.blockingApps.Count -eq 1 -and $v.blockingApps[0].state -eq 'unknown' -and
+        !(Test-Path "$inbox\$($p.id).json")) 'Partial exit or access denial released a blocked job.'
+    [IO.File]::WriteAllText("$lab\900112.observed",'replaced')
+    Wait-ForFile "$lab\state\jobs\$($p.id)\result.json"
+    [IO.File]::Delete("$lab\900111.observed")
+    [IO.File]::Delete("$lab\900112.observed")
+    'PASS zero grace, pause, resume, keep, partial exit and PID recycling during guarded handoff'
+
+    $heavy=New-BlockedRun
+    $null=Invoke-TestCli @('pause')
+    $p=Submit-Probe ([guid]::NewGuid().ToString('N'))
+    $null=Invoke-TestCli @('allowHandoff',$p.id) 1 '*blocked original*'
+    $v=Invoke-TestCli @('allowHandoff',$heavy.id)
+    Require (!$v.handoffBlocked -and $v.paused -and $v.count -eq 1 -and !(Test-Path "$inbox\$($p.id).json")) 'Override cleared an independent pause.'
+    $null=Invoke-TestCli @('review',$heavy.id,'--offer',$heavy.exitReview.offerId,'--choice','showUac') 1 '*consumed*'
+    $v=Invoke-TestCli @('status',$heavy.id)
+    Require ($v.handoffOverridden -and !$v.reviewPending -and !$v.handoffBlocked) 'Release was not recorded.'
+    $null=Invoke-TestCli @('resumeQueue')
+    Wait-ForFile "$lab\state\jobs\$($p.id)\result.json"
+    'PASS one original guard can be released without resuming a pause or approving a review'
+
+    $null=Invoke-TestCli @('pause')
+    $p=Submit-Probe ([guid]::NewGuid().ToString('N'))
+    Require ($p.position -eq 1 -and $p.paused -and !$p.dispatched -and !$p.handoffBlocked) 'Empty paused queue dispatched.'
+    $null=Invoke-TestCli @('resumeQueue')
+    Wait-ForFile "$lab\state\jobs\$($p.id)\result.json"
+    $heavy=New-BlockedRun
+    $null=Invoke-TestCli @('pause')
+    $p=Submit-Probe ([guid]::NewGuid().ToString('N'))
+    $v=Invoke-TestCli @('review',$heavy.id,'--offer',$heavy.exitReview.offerId,'--choice','showUac')
+    Require ($v.exitReview.state -eq 'declined' -and $v.handoffBlocked) 'Declined review bypassed the guard.'
+    $v=Invoke-TestCli @('resumeQueue')
+    Require ($v.handoffBlocked -and !(Test-Path "$inbox\$($p.id).json")) 'Resume after refusal should keep the guard.'
+    $null=Invoke-TestCli @('allowHandoff',$heavy.id)
+    Wait-ForFile "$lab\state\jobs\$($p.id)\result.json"
+    'PASS pause on empty queue and explicit review of a guarded turn during pause, with refusal'
+
     $heldJob=New-HandoffRun -BeforeResult -Failed
     $heldId=$heldJob.id
     $offerKey=$heldJob.exitReview.offerId
@@ -691,6 +753,22 @@ function Get-RdpCleanup($Status,$Request,$Identity,$Inbox,[switch]$Stop) {
     $late=Invoke-TestCli @('status',$key)
     Require ($late.exitReview.state -ceq 'expired' -and $late.cleanup.apps[0].exitObservedAt -and !$late.reviewPending) 'Late exit erased reminder expiry.'
     'PASS the original expired choice and a later program exit remain separate'
+
+    & {
+        function Initialize-RdpActivity {}
+        function Get-RdpAppState { 'unknown' }
+        $self=[Diagnostics.Process]::GetCurrentProcess()
+        try {
+            $app=[pscustomobject]@{pid=$self.Id;created=$self.StartTime.ToFileTimeUtc().ToString();state='unknown';session=$self.SessionId}
+            Require ((Get-RdpGuardState $app $self.SessionId) -ceq 'present') 'Live PID lost when the initial handle was denied.'
+            Require ((Get-RdpGuardState $app ($self.SessionId+1)) -ceq 'replaced') 'Cross-session PID reuse held the queue.'
+            $app.created='1000'
+            Require ((Get-RdpGuardState $app $self.SessionId) -ceq 'replaced') 'Same-session PID reuse held the queue.'
+            $app.pid=[int]::MaxValue
+            Require ((Get-RdpGuardState $app $self.SessionId) -ceq 'exited') 'Absent PID with a stale handle held the queue.'
+        } finally { $self.Dispose() }
+    }
+    'PASS live PID fallback differentiates cross-session access denial, replacement and exit'
 
     # Exercise the actual reminder predicate independently of foreground UI.
     # Simulate access denied on the submitting session, then vary one binding.

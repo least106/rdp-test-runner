@@ -48,6 +48,7 @@ function Get-IsolatedTestSessions {
     @(Row -Id 1 -Protocol 0; Row -State $state)
 }
 function Get-IsolatedConsoleSessionId { 1 }
+function Get-RdpFullscreenPids { @() }
 function Get-RdpInputDesktop {
     if ($script:warmup -gt 0) {
         $script:warmup--
@@ -406,6 +407,27 @@ exit 0
         Require ($r.activity.exitSource -eq 'processExit' -and !$r.activity.interactive -and
             !$r.activity.externalProcesses.Count -and !$r.activity.observationError) 'Unexpected external tracking.'
     }
+    Check 'isolated handoff guard detects fullscreen and high-load survivors only' {
+        function Get-RdpFullscreenPids { 900113 }
+        Assert-RdpHighLoadApps @('Render.exe','Extra.exe')
+        foreach ($bad in @('*.exe','..\app.exe','')) { Reject { Assert-RdpHighLoadApps @($bad) } '*distinct*' }
+        Reject { Assert-RdpHighLoadApps @('Render.exe','render.exe') } '*distinct*'
+        $fixture=@{id='test';session=$workerSession;highLoadApps=@('Render.exe')
+            activity=@{id='test';session=$workerSession;interactive=$true;externalProcesses=@(
+                @{pid=900110;image='Note.exe';state='present'}
+                @{pid=900111;image='Render.exe';state='exited'}
+                @{pid=900112;image='render.exe';state='unknown'}
+                @{pid=900113;image='View.exe';state='present'}
+            )}}
+        Set-RdpHandoffGuard $fixture
+        $rows=$fixture.handoffGuard.instances
+        Require ($rows.Count -eq 2 -and $rows[0].highLoad -and $rows[0].pid -eq 900112 -and
+            $rows[1].fullscreen -and !$rows[1].highLoad -and !$fixture.exitReview) 'Guard inferred authority or selected wrong processes.'
+        $fixture.Remove('handoffGuard')
+        $fixture.activity.session=$otherSession
+        Set-RdpHandoffGuard $fixture
+        Require (!$fixture.handoffGuard) 'Another session was blocked.'
+    }
     Check 'interactive manual app observations do not hold the next job or leak into its results' {
         $script:notices=0
         function Show-RdpCleanupNotice { $script:notices++ }
@@ -417,7 +439,10 @@ exit 0
         New-Submission @{managed=$false;interactive=$true}; $r = Run-Submitted 'passed'
         Require ($r.activity.externalProcesses.Count -eq 1 -and $r.activity.externalProcesses[0].pid -eq 5678 -and
             !$r.activity.observationError -and $r.activity.externalProcesses[0].state -eq 'present') "Observation lost: $($r.activity | ConvertTo-Json -Compress)"
-        Require ($script:notices -eq 0) 'Notices must be opt-in.'
+        Require ($script:notices -eq 0 -and !$r.handoffGuard) 'Normal windows should not block.'
+        New-Submission @{managed=$false;interactive=$true;highLoadApps=@('sample.exe')}
+        $r = Run-Submitted 'passed'
+        Require ($r.handoffGuard.instances[0].highLoad -and !$r.confirmCleanup) 'Missing per-run high-load guard.'
         New-Submission @{managed=$false;interactive=$true;promptForCleanup=$true}
         $noticed = Run-Submitted 'passed'
         Require ($script:notices -eq 0 -and $noticed.cleanupNotice -eq 'manualReview') 'Manual review must only be reported in the receipt.'

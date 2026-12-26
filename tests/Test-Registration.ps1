@@ -77,6 +77,17 @@ try {
         [IO.File]::AppendAllText("$sample\fixture.exe",'changed')
         Require ((Get-RdpSnapshotId $sample) -cne $oldHash) 'Digest ignored a changed file.'
     }
+    Check 'a high-load list is restricted to named executables on a dedicated interactive suite' {
+        $definition=New-Manifest
+        $definition.suites.smoke.highLoadApps=@('Window.exe')
+        $d=($definition | ConvertTo-Json -Depth 8 | ConvertFrom-Json).suites.smoke
+        Rejected { ConvertTo-RdpSuite $d $source 'sample' $null } '*requires an interactive*'
+        $d | Add-Member NoteProperty requiresInteraction $true
+        $bound=ConvertTo-RdpSuite $d $source 'sample' $null
+        Require ($bound.HighLoadApps.Count -eq 1 -and $bound.HighLoadApps[0] -ceq 'Window.exe') 'Lost the guard.'
+        $d.highLoadApps=@('*.exe')
+        Rejected { ConvertTo-RdpSuite $d $source 'sample' $null } '*distinct*'
+    }
     Check 'register an immutable snapshot; resolve only an allowed argv substitution' {
         $old = (& $register -Manifest $manifest -Submitter $sid) | ConvertFrom-Json
         $script:first = $old
@@ -167,7 +178,7 @@ try {
         Require ($current.snapshot -cne $first.snapshot -and $current.snapshotRoot -ine $first.snapshotRoot -and
             (Get-RdpSnapshotId $first.snapshotRoot) -ceq $first.snapshot) 'Registration mutated or lost the old snapshot.'
         $request = [pscustomobject]@{project='reg-test';suite='smoke';snapshot=$first.snapshot;allowCurrent=$false;overrides=[pscustomobject]@{}}
-        $context = [pscustomobject]@{SubmitterSid=$sid;Request=$request}
+        $context = [pscustomobject]@{SubmitterSid=$sid;Request=$request;Result=[ordered]@{}}
         Rejected { Resolve-RdpBoundSuite $context $config } '*snapshot differs*'
         $request.snapshot = $current.snapshot
         $suite = Resolve-RdpBoundSuite $context $config

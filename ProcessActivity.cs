@@ -57,6 +57,37 @@ namespace RdpTest {
                 path.IndexOf(@"\Windows Defender\",StringComparison.OrdinalIgnoreCase) < 0;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        struct Rect { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Monitor { public int Size; public Rect Bounds, Work; public int Flags; }
+        [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
+        [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
+        [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+        static extern bool GetMonitorInfo(IntPtr monitor, ref Monitor info);
+
+        // Only sample the worker's desktop at handoff. Do not activate a window,
+        // inspect its contents, release mouse capture or send input.
+        public static int[] Fullscreen() {
+            var ids = new HashSet<int>();
+            if (!EnumWindows(delegate(IntPtr window, IntPtr data) {
+                int id;
+                Rect r;
+                var info = new Monitor { Size = Marshal.SizeOf(typeof(Monitor)) };
+                if (IsWindowVisible(window) && !IsIconic(window) &&
+                    GetWindowThreadProcessId(window, out id) != 0 && id > 4 &&
+                    GetWindowRect(window, out r) && GetMonitorInfo(MonitorFromWindow(window, 0), ref info) &&
+                    Covers(r.Left,r.Top,r.Right,r.Bottom,info.Bounds.Left,info.Bounds.Top,
+                        info.Bounds.Right,info.Bounds.Bottom)) ids.Add(id);
+                return true;
+            }, IntPtr.Zero)) throw new InvalidOperationException("Cannot check fullscreen windows.");
+            return ids.ToArray();
+        }
+        internal static bool Covers(int l,int t,int r,int b,int ml,int mt,int mr,int mb) {
+            return mr>ml && mb>mt && l<=ml && t<=mt && r>=mr && b>=mb;
+        }
+
         public static int[] Visible() {
             var ids = new HashSet<int>();
             if (!EnumWindows(delegate(IntPtr window, IntPtr data) {

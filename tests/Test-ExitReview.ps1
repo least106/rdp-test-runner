@@ -35,6 +35,19 @@ namespace RdpTest {
         static void Check(bool value, string message) { if (!value) throw new Exception(message); }
         public static void VerifyTiming() {
             var t=DateTime.UtcNow;
+            var r=new Run { mode="review",interactive=true,managed=false,originSessionId=1,session=3,
+                userSid="A",submitterSid="A",consoleLogon="123" };
+            Check(ConsoleConsent.ValidRoute(r,1,1,"A",123) && !ConsoleConsent.ValidRoute(r,1,2,"A",123) &&
+                !ConsoleConsent.ValidRoute(r,2,2,"A",123) && !ConsoleConsent.ValidRoute(r,1,1,"B",123) &&
+                !ConsoleConsent.ValidRoute(r,1,1,"A",124),"Wrong console, user or logon.");
+            r.session=1;
+            Check(!ConsoleConsent.ValidRoute(r,1,1,"A",123),"Console process admitted.");
+            r.session=3;
+            r.managed=true;
+            Check(!ConsoleConsent.ValidRoute(r,1,1,"A",123),"Managed desktop admitted.");
+            Check(Activity.Covers(-1920,0,0,1080,-1920,0,0,1080) &&
+                !Activity.Covers(0,0,1920,1040,0,0,1920,1080) &&
+                !Activity.Covers(0,0,1920,1080,0,0,0,0),"Fullscreen bounds.");
             Check(ExitConfirmation.Timely(t,t,t.AddMilliseconds(450),t.AddMilliseconds(16904)),"Slow snapshot rejected.");
             Check(ExitConfirmation.Timely(t,t,t.AddMilliseconds(540),t.AddMilliseconds(26416)),"Second slow snapshot rejected.");
             Check(ExitConfirmation.Timely(t,t,t.AddMilliseconds(14999),t.AddMilliseconds(59999)),"Valid near-limit review lost.");
@@ -244,6 +257,20 @@ namespace RdpTest {
             Write-RdpJson "$active\result.json" $outcome -Replace
             $digest=Get-Match
             Require ($digest -cmatch '^[A-F0-9]{64}$') 'Dedicated registered sample not recognized.'
+            $choice.consoleLogon='123'
+            Write-RdpJson "$inbox\$key.choice.json" $choice -Replace
+            Require (!(Get-Match)) 'Changed destination redirected an RDP choice.'
+            $reviewStart.consoleLogon='123'
+            Write-RdpJson "$review\started.json" $reviewStart -Replace
+            $newDigest=Get-Match
+            Require ($newDigest -cmatch '^[A-F0-9]{64}$' -and $newDigest -cne $digest) 'Console login missing from binding.'
+            $choice.Remove('consoleLogon')
+            Write-RdpJson "$inbox\$key.choice.json" $choice -Replace
+            Require (!(Get-Match)) 'Removed choice fell back to RDP.'
+            $reviewStart.Remove('consoleLogon')
+            Write-RdpJson "$review\started.json" $reviewStart -Replace
+            Require ((Get-Match) -ceq $digest) 'Default consent changed.'
+            'PASS the one-time console choice must match the review and cannot switch desktops'
             if ($SlowPreparation) {
                 $delay=([IO.File]::GetCreationTimeUtc("$review\finish.claim")-$issued).TotalSeconds
                 Require ($delay -gt 26 -and !(Test-Path "$review\uac.request")) 'Did not exercise the slow path without elevation.'

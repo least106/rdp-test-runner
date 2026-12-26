@@ -83,7 +83,7 @@ function Get-RdpSnapshotId([string]$Root, [string]$RebuiltExe) {
 
 function ConvertTo-RdpSuite {
     param($Definition, [string]$Root, [string]$Snapshot, $Overrides)
-    $fields = @('executable','arguments','workingDirectory','environment','timeoutSeconds','artifacts','desktopProbe','allowCurrent','argumentOverrides','fingerprints','requiresAdministrator','requiresInteraction')
+    $fields = @('executable','arguments','workingDirectory','environment','timeoutSeconds','artifacts','desktopProbe','allowCurrent','argumentOverrides','fingerprints','requiresAdministrator','requiresInteraction','highLoadApps')
     foreach ($key in $Definition.PSObject.Properties.Name) {
         if ($key -notin $fields) { throw "Unknown suite field: $key" }
     }
@@ -91,6 +91,10 @@ function ConvertTo-RdpSuite {
     Assert-RdpRelativePath $Definition.executable
     $exe = Join-Path $Root $Definition.executable
     if (-not [IO.File]::Exists($exe) -or [IO.Path]::GetExtension($exe) -notin '.ps1','.exe') { throw "Expected an existing EXE or PowerShell script: $exe" }
+    if ($Definition.PSObject.Properties['highLoadApps']) {
+        Assert-RdpHighLoadApps $Definition.highLoadApps
+        if (!$Definition.requiresInteraction) { throw 'highLoadApps requires an interactive suite.' }
+    }
     $cwd = $Root
     if ($Definition.workingDirectory -ne '.') {
         Assert-RdpRelativePath $Definition.workingDirectory
@@ -144,9 +148,22 @@ function ConvertTo-RdpSuite {
         $exe = Get-RdpPowerShell
     }
     [pscustomobject]@{Executable=$exe; Arguments=$argv.ToArray(); WorkingDirectory=$cwd; Environment=$environment
+        HighLoadApps=[string[]]$Definition.highLoadApps
         IsScript=$isScript; RequiresAdministrator=[bool]$Definition.requiresAdministrator; RequiresInteraction=[bool]$Definition.requiresInteraction
         TimeoutSeconds=[int]$Definition.timeoutSeconds; Artifacts=[string[]]$Definition.artifacts
         Snapshot=$Snapshot; AllowCurrent=[bool]$Definition.allowCurrent; DesktopProbe=[bool]$Definition.desktopProbe}
+}
+
+# These names can delay a handoff. They never select an application for exit.
+function Assert-RdpHighLoadApps($Names) {
+    if ($Names -isnot [array] -or !$Names.Count -or $Names.Count -gt 16) { throw 'Expected 1 to 16 high-load EXE names.' }
+    $seen=@{}
+    foreach ($name in $Names) {
+        if ($name -isnot [string] -or $name -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_. -]{0,90}\.exe\z' -or $seen.ContainsKey($name)) {
+            throw 'Expected distinct high-load EXE names, without paths or wildcards.'
+        }
+        $seen[$name]=$true
+    }
 }
 
 function Get-RdpExecutionLevel([byte[]]$Bytes, [ref]$UiAccess) {
@@ -431,7 +448,7 @@ function Read-RdpActivity($Started,[string]$Dir) {
     } catch { return }
 }
 
-# Additional observations never change the suite outcome or hold the queue.
+# These status observations never change the suite outcome or grant exit rights.
 function Get-RdpCleanup($Status,$Request,$Identity,[string]$Inbox,[switch]$Stop) {
     # Concurrent wait and status calls must not overwrite a stop acknowledgement.
     $mutex=[Threading.Mutex]::new($false,"Local\RdpTestRunner.Observation.$($Identity.UserSid).$($Request.id)")
@@ -667,6 +684,8 @@ function Update-RdpReviewStatus($Config,$Identity,$Inbox,$Status,$Request) {
         throw 'Mismatched exit review job.'
     }
     $next=Get-RdpStatus $Config $follow $Inbox $Identity.UserSid
+    if ([string]$follow.consoleLogon -cne [string]$decision.consoleLogon) { throw 'Consent desktop mismatch.' }
+    $r | Add-Member NoteProperty consentDesktop $(if ($follow.consoleLogon) { 'console' } else { 'rdp' })
     $r | Add-Member NoteProperty reviewJobId $follow.id
     if ($null -eq $next.exitCode) {
         # A dispatched worker may still be verifying the snapshot. Only the

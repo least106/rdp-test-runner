@@ -371,6 +371,11 @@ function Resolve-RdpBoundSuite {
         $Context.Result.reason = 'interactiveRequired'
         throw 'The test requires a dedicated external interactive session.'
     }
+    if ($request.PSObject.Properties['highLoadApps']) {
+        Assert-RdpHighLoadApps $request.highLoadApps
+        if (!$Context.Result.interactive) { throw 'High-load handoff requires an interactive run.' }
+    }
+    $Context.Result.highLoadApps=@(@($suite.HighLoadApps)+@($request.highLoadApps) | Where-Object { $_ } | Sort-Object -Unique)
     if ($request.requireAutoApproval -or $null -ne $request.approvalId) {
         $Context.Bound = $suite
         $Context.Requirements = $requirements
@@ -389,6 +394,37 @@ function Resolve-RdpBoundSuite {
         $Context.Result.confirmCleanup=$request.confirmCleanup
     }
     return $suite
+}
+
+function Get-RdpFullscreenPids { [RdpTest.Activity]::Fullscreen() }
+
+# No authority to stop anything. Limit this to external instances observed
+# since this interactive run began, even on cancellation or test failure.
+function Set-RdpHandoffGuard($Result) {
+    $a=$Result.activity
+    if (!$a.interactive -or $a.id -cne $Result.id -or $a.session -ne $Result.session) { return }
+    $live=@($a.externalProcesses | Where-Object state -notin 'replaced','exited')
+    if (!$live.Count -and !$a.observationError) { return }
+    $full=@(Get-RdpFullscreenPids)
+    $rows=@(foreach ($app in $live) {
+        $heavy=$app.image -in $Result.highLoadApps
+        $covers=$app.pid -in $full
+        if (!$heavy -and !$covers) { continue }
+        $row=[ordered]@{pid=$app.pid;created=$app.created;image=$app.image;fullscreen=$covers;highLoad=$heavy}
+        $p=$null
+        try {
+            $p=[Diagnostics.Process]::GetProcessById($app.pid)
+            if ($p.SessionId -eq $a.session -and $p.StartTime.ToFileTimeUtc().ToString() -ceq $app.created) {
+                $row.workingSetBytes=$p.WorkingSet64
+                $row.cpuSeconds=[math]::Round($p.TotalProcessorTime.TotalSeconds,2)
+            }
+        } catch { $row.sampleUnavailable=$true }
+        finally { if ($p) { $p.Dispose() } }
+        [pscustomobject]$row
+    })
+    if ($rows.Count -or $a.observationError) {
+        $Result.handoffGuard=[ordered]@{instances=$rows;observationError=$a.observationError}
+    }
 }
 
 function New-RdpExitOffer($Context) {
@@ -532,6 +568,12 @@ function Start-RdpExitReview($Context,$Review) {
     $job=Get-RdpStatus $Context.Config $source $inbox $Context.SubmitterSid
     $decision=Read-RdpExitChoice $job $inbox
     $dir=[IO.Path]::GetDirectoryName($Context.ActivityPath)
+    if ([string]$decision.consoleLogon -cne [string]$request.consoleLogon) { throw 'Consent desktop mismatch.' }
+    $review.consentDesktop=if ($request.consoleLogon) { 'console' } else { 'rdp' }
+    if ($request.consoleLogon -and ($request.originSessionId -ne (Get-IsolatedConsoleSessionId) -or
+        $request.consoleLogon -cne [string][RdpTest.TestSessionApi]::LogonTime($request.originSessionId))) {
+        throw 'The original console login changed.'
+    }
     $chosen=[DateTimeOffset]::Parse($decision.chosenAt).UtcDateTime
     $accepted=[IO.File]::GetCreationTimeUtc((Join-Path $dir 'claimed'))
     $age=$accepted-$chosen
@@ -572,7 +614,7 @@ function Start-RdpExitReview($Context,$Review) {
     $null=Assert-RdpRunReady $Context
     $start=[Diagnostics.ProcessStartInfo]::new()
     $start.FileName=Join-Path $PSScriptRoot 'RdpCleanup.exe'
-    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.18.0') {
+    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.19.0') {
         throw 'Update the exit helper before requesting review.'
     }
     $start.WorkingDirectory=$PSScriptRoot
@@ -664,7 +706,15 @@ function Invoke-RdpWorker {
     try {
         $request = Read-RdpSubmission $submission.Path
         Assert-RdpBinding $request $JobId $identity $submission.Sid
-        if ($request.mode -ceq 'review') { $result.reviewOf=$request.reviewOf }
+        if ($request.mode -ceq 'review') {
+            $result.reviewOf=$request.reviewOf
+            if ($request.PSObject.Properties['consoleLogon']) {
+                if ($request.consoleLogon -isnot [string] -or $request.consoleLogon -cnotmatch '\A[1-9][0-9]{0,18}\z') {
+                    throw 'Invalid console choice.'
+                }
+                $result.consoleLogon=$request.consoleLogon
+            }
+        }
         $result.approvalId = $request.approvalId
         $result.queuedAt = $request.queuedAt
         $result.sequence = $request.sequence
@@ -788,6 +838,10 @@ function Invoke-RdpWorker {
                     $result.stage = 'artifacts'; $result.reason = 'artifactCheckFailed'
                 }
             }
+        }
+        if ($result.interactive -and $result.mode -eq 'run' -and $result.activity) {
+            try { Set-RdpHandoffGuard $result }
+            catch { $result.handoffGuard=@{instances=@();observationError='handoffCheckFailed'} }
         }
         if ($result.confirmCleanup) {
             try { $result.exitReview=New-RdpExitOffer $context }

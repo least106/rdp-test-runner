@@ -18,6 +18,12 @@ function Write-RdpReply($Value) {
 function Add-RdpCleanupStatus($Status,$Request,[switch]$Stop) {
     if (!$Stop -and !$Status.activity.interactive) { return }
     Update-RdpReviewStatus $config $identity $inbox $Status $Request
+    Add-RdpGuardStatus $Status $inbox
+    if ($Status.handoffOverridden -and $Status.exitReview.state -ceq 'awaitingChoice') {
+        $Status.exitReview.state='kept'
+        $Status.reviewPending=$false
+        $Status.reminderPending=$false
+    }
     try {
         $cleanup = Get-RdpCleanup $Status $Request $identity $inbox -Stop:$Stop
         $Status | Add-Member -MemberType NoteProperty -Name cleanup -Value $cleanup
@@ -71,8 +77,8 @@ function Write-RdpIntakeStatus($Record,$Inbox) {
 
 try {
     $command = $args[0]
-    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel','stop','review','remind','recover','delivered','drain') {
-        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300]] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300]] | status ID | cancel ID | stop ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac [--batch ID]'
+    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumequeue','allowhandoff','run','resume','status','cancel','stop','review','remind','recover','delivered','drain') {
+        throw 'Usage: rdp-test sessions | projects | desktop | queue | resources | pause | resumeQueue | allowHandoff ID | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300]] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300]] | status ID | cancel ID | stop ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac|showConsoleUac [--batch ID]'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -112,13 +118,23 @@ try {
         exit 0
     }
     $inbox = Join-Path $config.stateRoot ('inbox\' + $identity.UserSid)
-    if ($command -eq 'queue') {
-        if ($args.Count -ne 1) { throw 'queue takes no arguments.' }
+    if ($command -in 'queue','resources','pause','resumequeue','allowhandoff') {
+        $guardId=$null
+        if ($command -eq 'allowhandoff') {
+            if ($args.Count -ne 2 -or $args[1] -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Specify the guarded job ID.' }
+            $guardId=$args[1]
+        } elseif ($args.Count -ne 1) { throw "$command takes no arguments." }
         $gate=Enter-RdpLifecycle
         try {
             $turns=@(Get-RdpTurns $config $identity $inbox)
-            Write-RdpReply ([pscustomobject]@{count=$turns.Count;items=@(Get-RdpQueueView $inbox $turns)})
+            if ($command -notin 'queue','resources') {
+                Set-RdpQueueControl $command $inbox $identity $turns $guardId
+                $turns=@(Get-RdpTurns $config $identity $inbox)
+            }
+            $view=Get-RdpQueueControl $inbox $turns
         } finally { Exit-RdpLifecycle $gate }
+        if ($command -eq 'resources') { Add-RdpResourceSamples $view }
+        Write-RdpReply $view
         exit 0
     }
     if ($command -eq 'drain') {
@@ -171,7 +187,7 @@ try {
     if ($command -eq 'review') {
         if ($args.Count -notin 6,8 -or $args[2] -cne '--offer' -or $args[4] -cne '--choice' -or
             ($args.Count -eq 8 -and ($args[6] -cne '--batch' -or $args[7] -cnotmatch '\A[a-f0-9]{32}\z'))) {
-            throw 'Expected review ID --offer ID --choice keep|showUac'
+            throw 'Expected review ID --offer ID --choice keep|showUac|showConsoleUac'
         }
         $id=$args[1]
         Submit-RdpReviewChoice $config $identity $inbox $id $args[3] $args[5] $args[7]
@@ -223,7 +239,7 @@ try {
     $pending = $null
     $first = 1
     $allowed = @('--session','--wait','--desktop','--request-id')
-    if ($command -eq 'run') { $allowed += @('--project','--suite','--set','--mode','--approval','--cleanup','--cleanup-app','--cleanup-paths','--cleanup-description','--cleanup-grace') }
+    if ($command -eq 'run') { $allowed += @('--project','--suite','--set','--mode','--approval','--cleanup','--cleanup-app','--cleanup-paths','--cleanup-description','--cleanup-grace','--high-load-apps') }
     if ($command -eq 'refresh') { $allowed = @('--project','--suite') }
     if ($command -eq 'inspect') { $allowed = @('--project','--suite','--set') }
     if ($command -eq 'resume') {
@@ -236,7 +252,7 @@ try {
             throw 'Job is not waiting in this origin session.'
         }
         $first = 2
-        $allowed = @('--session','--wait','--cleanup','--cleanup-app','--cleanup-paths','--cleanup-description','--cleanup-grace')
+        $allowed = @('--session','--wait','--cleanup','--cleanup-app','--cleanup-paths','--cleanup-description','--cleanup-grace','--high-load-apps')
     }
     for ($i=$first; $i -lt $args.Count; $i+=2) {
         $key = $args[$i]
@@ -291,6 +307,14 @@ try {
         if ($session -le 0) { throw 'Resume requires a dedicated existing --session.' }
         $mode = 'interactive'
         $command = 'run'
+    }
+    $heavyNames=$null
+    if ($options.ContainsKey('--high-load-apps')) {
+        if ($command -ne 'run' -or $mode -ne 'interactive' -or $session -le 0) {
+            throw '--high-load-apps requires a dedicated interactive session.'
+        }
+        $heavyNames=[string[]]$options['--high-load-apps'].Split('|')
+        Assert-RdpHighLoadApps $heavyNames
     }
     $promptForCleanup=$options['--cleanup'] -ceq 'prompt'
     $perRun=$options['--cleanup'] -ceq 'paths'
@@ -366,7 +390,7 @@ try {
         if ($guarded -and $identity.Elevated) { throw 'Auto-approval requires a limited caller.' }
         if ($command -eq 'inspect') {
             Write-RdpReply ([pscustomobject]@{project=$project;suite=$suite;snapshot=$snapshot;requirements=$requirements
-                autoApproval=$approval;cleanupTarget=$bound.CleanupTarget
+                autoApproval=$approval;cleanupTarget=$bound.CleanupTarget;highLoadApps=$bound.HighLoadApps
                 recommendedMode=$(if ($requirements.requiresAdministrator) {'unsupported'} elseif ($requirements.requiresInteraction) {'interactive'} else {'auto'})})
             exit 0
         }
@@ -408,6 +432,7 @@ try {
             if ($perRun) { $intent=Get-RdpIntent @($intent,'cleanup-paths',$plan) }
             elseif ($confirmCleanup) { $intent=Get-RdpIntent @($intent,'cleanup-confirm',$bound.CleanupTarget,$options['--cleanup-description']) }
             if ($confirmCleanup) { $intent=Get-RdpIntent @($intent,'cleanup-grace',$grace) }
+            if ($heavyNames) { $intent=Get-RdpIntent @($intent,'high-load',$options['--high-load-apps']) }
             $known=if ([IO.File]::Exists("$inbox\$id.json")) { Read-RdpJson "$inbox\$id.json" }
                 elseif ([IO.File]::Exists("$inbox\$id.turn.json")) { (Read-RdpJson "$inbox\$id.turn.json").request }
                 elseif ([IO.File]::Exists("$inbox\$id.queue-end.json")) { Read-RdpJson "$inbox\$id.queue-end.json" }
@@ -444,6 +469,7 @@ try {
             $request = [pscustomobject]@{version=1;id=$id;mode=$command;originSessionId=$identity.Session;targetSessionId=$target.Id
                 targetUserSid=$target.UserSid;targetAccount=$target.Account;allowCurrent=$false;project=$project;suite=$suite
                 snapshot=$snapshot;requireAutoApproval=$guarded;approvalId=$approvalId;interactive=$interactive;managed=$managed;ownerToken=$ownerToken;overrides=[pscustomobject]$overrides;intent=$intent;requestedAt=$null}
+            if ($heavyNames) { $request | Add-Member NoteProperty highLoadApps $heavyNames }
             if ($promptForCleanup) { $request | Add-Member NoteProperty promptForCleanup $true }
             if ($confirmCleanup) { $request | Add-Member NoteProperty cleanupGraceSeconds $grace }
             if ($perRun) { $request | Add-Member NoteProperty confirmCleanup $plan }

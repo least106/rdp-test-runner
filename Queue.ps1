@@ -47,6 +47,112 @@ function Test-RdpExitObserved($Review,$Cleanup) {
     return $false
 }
 
+# A manual pause belongs to this installation and submitter. It does not
+# cancel work, approve cleanup, or silently release an application guard.
+function Test-RdpQueuePaused([string]$Inbox) {
+    return [IO.File]::Exists("$Inbox\queue.pause.json")
+}
+
+function Get-RdpGuardState($App,[int]$Session) {
+    Initialize-RdpActivity
+    $state=Get-RdpAppState $App $Session
+    if ($state -ne 'unknown' -or [int]$App.pid -le 4) { return $state }
+    # A different session may be denied a process handle even after exit.
+    # Check the local live process list independently. Only a missing PID or
+    # an identity mismatch clears this hold. This grants no exit permission.
+    try { $p=[Diagnostics.Process]::GetProcessById([int]$App.pid) }
+    catch [ArgumentException] { return 'exited' }
+    try {
+        if ($p.SessionId -ne $Session) { return 'replaced' }
+        if ($p.StartTime.ToFileTimeUtc().ToString() -cne $App.created) { return 'replaced' }
+        return 'present'
+    } catch { return 'unknown' }
+    finally { $p.Dispose() }
+}
+
+function Get-RdpHandoffBlockers($Job) {
+    $guard=$Job.handoffGuard
+    if (!$guard) { return }
+    if ($guard.observationError) {
+        [pscustomobject]@{jobId=$Job.id;session=$Job.session;state='unknown';reason=$guard.observationError}
+    }
+    foreach ($app in $guard.instances) {
+        # A quick process identity check only. Never wait for a user, sample
+        # counters, run a suite, or infer an exit from access denied here.
+        try { $state=Get-RdpGuardState $app $Job.session }
+        catch { $state='unknown' }
+        if ($state -in 'exited','replaced') { continue }
+        [pscustomobject]@{jobId=$Job.id;session=$Job.session;state=$state;image=$app.image
+            pid=$app.pid;created=$app.created;highLoad=$app.highLoad;fullscreen=$app.fullscreen}
+    }
+}
+
+function Add-RdpGuardStatus($Status,$Inbox) {
+    if (!$Status.handoffGuard) { return }
+    $base="$Inbox\$($Status.id)"
+    $overridden=[IO.File]::Exists("$base.allow.json")
+    $live=@(if (!$overridden -and [IO.File]::Exists("$base.turn.json")) { Get-RdpHandoffBlockers $Status })
+    $Status | Add-Member NoteProperty handoffBlocked ([bool]$live.Count)
+    $Status | Add-Member NoteProperty blockingApps $live
+    $Status | Add-Member NoteProperty handoffOverridden $overridden
+}
+
+# Called under the lifecycle gate. A release is scoped to the original
+# guarded turn only. It never approves a Windows request or resumes a pause.
+function Set-RdpQueueControl($Command,$Inbox,$Identity,$Turns,[string]$Id) {
+    if ($Identity.Elevated) { throw 'Use a limited dispatcher for queue controls.' }
+    $pause="$Inbox\queue.pause.json"
+    $note=@{at=[DateTime]::UtcNow.ToString('o');originSessionId=$Identity.Session;submitterSid=$Identity.UserSid}
+    if ($Command -eq 'pause') {
+        if (!(Test-RdpQueuePaused $Inbox)) { Write-RdpJson $pause $note }
+    } elseif ($Command -eq 'resumequeue') {
+        if (Test-RdpQueuePaused $Inbox) { [IO.File]::Delete($pause) }
+    } elseif ($Command -eq 'allowhandoff') {
+        $current=@($Turns | Where-Object { $_.id -ceq $Id -and $_.handoffBlocked -and $_.originSessionId -eq $Identity.Session })
+        if ($Id -cnotmatch '\A[0-9a-f]{32}\z' -or $current.Count -ne 1 -or
+            @($Turns | Where-Object { $_.workerState -or [IO.File]::Exists("$Inbox\$($_.id).local") }).Count) {
+            throw 'Specify the blocked original job from its submitting session, with no running review or test.'
+        }
+        $note.id=$Id
+        Write-RdpJson "$Inbox\$Id.allow.json" $note
+        [IO.File]::Delete("$Inbox\$Id.turn.json")
+    } else { throw 'Invalid queue control.' }
+}
+
+function Get-RdpQueueControl($Inbox,$Turns) {
+    $apps=@(foreach ($turn in $Turns) { if ($turn.handoffBlocked) { $turn.blockingApps } })
+    [pscustomobject]@{paused=(Test-RdpQueuePaused $Inbox);handoffBlocked=[bool]$apps.Count;blockingApps=$apps
+        count=$Turns.Count;items=@(Get-RdpQueueView $Inbox $Turns)}
+}
+
+# Explicit diagnostics only. No background sampler or performance-based kill
+# policy. A missing counter is unknown, never zero or evidence of an exit.
+function Add-RdpResourceSamples($View) {
+    $apps=@($View.blockingApps|Where-Object { $_.pid -gt 4 })
+    if (!$apps.Count) { return }
+    $engines=@()
+    $memory=@()
+    try { $engines=@(Get-CimInstance -ClassName Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -Property Name,UtilizationPercentage -OperationTimeoutSec 3 -ErrorAction Stop) } catch {}
+    try { $memory=@(Get-CimInstance -ClassName Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -Property Name,DedicatedUsage -OperationTimeoutSec 3 -ErrorAction Stop) } catch {}
+    foreach ($app in $apps) {
+        $sample=[ordered]@{workingSetBytes=$null;gpuPeakEnginePercent=$null;dedicatedGpuBytes=$null;available=$false}
+        $app | Add-Member NoteProperty resources $sample
+        try {
+            $proc=Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $([int]$app.pid)" -Property SessionId,CreationDate,WorkingSetSize -OperationTimeoutSec 3 -ErrorAction Stop
+            if (!$proc -or $proc.SessionId -ne $app.session -or !$proc.CreationDate -or
+                [math]::Abs($proc.CreationDate.ToFileTimeUtc()-[long]$app.created) -ge 10) { continue }
+            if ($app.state -eq 'unknown') { $app.state='present' }
+            $sample.workingSetBytes=[long]$proc.WorkingSetSize
+            $sample.available=$true
+            $pattern="pid_$($app.pid)_*"
+            $gpu=@($engines | Where-Object Name -like $pattern)
+            $mem=@($memory | Where-Object Name -like $pattern)
+            if ($gpu.Count) { $sample.gpuPeakEnginePercent=($gpu | Measure-Object UtilizationPercentage -Maximum).Maximum }
+            if ($mem.Count) { $sample.dedicatedGpuBytes=($mem | Measure-Object DedicatedUsage -Sum).Sum }
+        } catch { $sample.available=$false }
+    }
+}
+
 function Get-RdpTurns($Config,$Identity,$Inbox) {
     $items = foreach ($file in [IO.Directory]::EnumerateFiles($Inbox,'*.turn.json')) {
         $name = [IO.Path]::GetFileName($file)
@@ -71,9 +177,19 @@ function Get-RdpTurns($Config,$Identity,$Inbox) {
             $status = Get-RdpStatus $Config $request $Inbox $Identity.UserSid
             if ($null -ne $status.exitCode) {
                 $until=Get-RdpHandoffUntil $status $request $Inbox
+                if ($turn.kind -ceq 'run' -and $status.handoffGuard -and ![IO.File]::Exists("$Inbox\$id.allow.json")) {
+                    $blockers=@(Get-RdpHandoffBlockers $status)
+                    if ($blockers.Count) {
+                        $turn | Add-Member NoteProperty handoffBlocked $true
+                        $turn | Add-Member NoteProperty blockingApps $blockers
+                        if ($until) { $turn | Add-Member NoteProperty handoffUntil $until }
+                        $turn
+                        continue
+                    }
+                }
                 if ($until -and $turn.kind -ceq 'run' -and $turn.originSessionId -eq $request.originSessionId -and
                     (Test-RdpExitOffer $status $request $Identity.UserSid $request.originSessionId $status.exitReview.offerId)) {
-                    # Never query processes or wait for input under the queue mutex.
+                    # Never wait for an application to exit while holding the queue mutex.
                     $seen=$null
                     if ([IO.File]::Exists("$Inbox\$id.cleanup.json")) {
                         try { $seen=Read-RdpJson "$Inbox\$id.cleanup.json" } catch { $until=$null }
@@ -129,7 +245,8 @@ function Get-RdpQueueView($Inbox,$Turns) {
         $id=$turn.id
         $index++
         $state='queued'
-        if ($turn.handoffUntil) { $state='awaitingExitChoice' }
+        if ($turn.handoffBlocked) { $state='blockedByApps' }
+        elseif ($turn.handoffUntil) { $state='awaitingExitChoice' }
         elseif ($turn.workerState) { $state=if ($turn.workerState -eq 'running') { 'running' } else { 'dispatched' } }
         elseif ([IO.File]::Exists("$Inbox\$id.local")) { $state='running' }
         $wait = [Math]::Max(0,[int]([DateTimeOffset]::UtcNow - [DateTimeOffset]$turn.queuedAt).TotalSeconds)
@@ -183,12 +300,13 @@ function Enter-RdpLocalTurn($Config,$Identity,[string]$Id,[string]$Kind,[string]
                     $turns+=$turn
                     if ($turns.Count -gt 1) { [Console]::Error.WriteLine("Queued $Id at position $($turns.Count)") }
                 }
-                if ($turns.Count -and $turns[0].id -ceq $Id -and (Test-RdpDispatchAvailable $Config $task)) {
+                if ($turns.Count -and $turns[0].id -ceq $Id -and !(Test-RdpQueuePaused $inbox) -and (Test-RdpDispatchAvailable $Config $task)) {
                     [IO.File]::Open("$inbox\$Id.local",'CreateNew','Write','None').Dispose()
                     return [pscustomobject]@{id=$Id;inbox=$inbox;sequence=$turn.sequence;queuedAt=$turn.queuedAt;taskName=$TaskName;signal=$signal}
                 }
             } finally { Exit-RdpLifecycle $gate }
-            Start-Sleep -Milliseconds 350
+            if ((Test-RdpQueuePaused $Inbox) -or $turns[0].handoffBlocked) { Start-Sleep -Milliseconds 1000 }
+            else { Start-Sleep -Milliseconds 350 }
         } while ($timer.Elapsed.TotalSeconds -lt 7200)
         throw "Queue timeout before dispatch: $Id"
     } catch {
@@ -236,6 +354,9 @@ function Get-RdpQueueStatus($Config,$Identity,$Inbox,$Id,[switch]$Cancel) {
                 if ($Cancel) { Stop-RdpTurn $Inbox $turn 'userCancelled' }
                 else {
                     $view=Get-RdpQueueView $Inbox $turns | Where-Object id -CEQ $Id
+                    $view | Add-Member NoteProperty paused (Test-RdpQueuePaused $Inbox)
+                    $view | Add-Member NoteProperty handoffBlocked ([bool]$turns[0].handoffBlocked)
+                    if ($turns[0].handoffBlocked) { $view | Add-Member NoteProperty blockedByJob $turns[0].id }
                     $view | Add-Member NoteProperty exitCode $null
                     $view | Add-Member NoteProperty stage 'queue'
                     $view | Add-Member NoteProperty dispatched $false
@@ -305,7 +426,7 @@ function Add-RdpSubmission($Config,$Identity,$Inbox,$Request,$Task) {
     $turns=@(Get-RdpTurns $Config $Identity $Inbox)
     if ($Request.mode -notin 'probe','run') { throw 'Exit review requires an explicit decision.' }
     $turn=New-RdpTurn $Identity $Request.id $Request.mode $Request.project $Request.suite $turns
-    $ready=!$turns.Count -and (Test-RdpDispatchAvailable $Config $Task)
+    $ready=!$turns.Count -and !(Test-RdpQueuePaused $Inbox) -and (Test-RdpDispatchAvailable $Config $Task)
     if (!$ready) {
         $turn.owner=Start-RdpCoordinator $turns $Identity $Inbox
         $turn | Add-Member NoteProperty background $true
@@ -590,9 +711,18 @@ function Receive-RdpReminders($Config,$Identity,$Inbox,[int]$Seconds,[string]$Jo
 }
 
 function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[string]$BatchId) {
-    if ($Identity.Elevated -or $Identity.UserSid -cne $Config.targetSid -or $Choice -cnotin 'keep','showUac' -or
+    if ($Identity.Elevated -or $Identity.UserSid -cne $Config.targetSid -or $Choice -cnotin 'keep','showUac','showConsoleUac' -or
         $Id -cnotmatch '\A[a-f0-9]{32}\z' -or $OfferId -cnotmatch '\A[a-f0-9]{32}\z') {
         throw 'Use a limited same-account dispatcher and an explicit exit choice.'
+    }
+    $consoleLogon=$null
+    if ($Choice -ceq 'showConsoleUac') {
+        if ($Identity.Session -le 0 -or $Identity.Session -ne (Get-IsolatedConsoleSessionId) -or
+            [RdpTest.TestSessionApi]::InputDesktop() -cne 'Default') {
+            throw 'Console consent requires the original active local console. No alternate prompt will be used.'
+        }
+        $consoleLogon=[string][RdpTest.TestSessionApi]::LogonTime($Identity.Session)
+        $Choice='showUac'
     }
     $gate=Enter-RdpLifecycle
     try {
@@ -602,7 +732,7 @@ function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[s
         $decision=Read-RdpExitChoice $job $Inbox
         $repeat=$job.exitReview.reminded -eq $true
         $file=if ($repeat) { "$Inbox\$Id.reply.json" } else { "$Inbox\$Id.choice.json" }
-        if ($decision -or [IO.File]::Exists($file) -or [IO.File]::Exists("$Inbox\$Id.cancel") -or
+        if ($decision -or [IO.File]::Exists("$Inbox\$Id.allow.json") -or [IO.File]::Exists($file) -or [IO.File]::Exists("$Inbox\$Id.cancel") -or
             !(Test-RdpExitOffer $job $source $Identity.UserSid $Identity.Session $OfferId)) {
             throw 'Exit choice expired, mismatched or already consumed. Check the original status.'
         }
@@ -611,17 +741,21 @@ function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[s
         if ($Choice -ceq 'showUac') {
             $task=Get-RdpTask $Config
             $turns=@(Get-RdpTurns $Config $Identity $Inbox)
-            $reserved=!$repeat -and $turns.Count -and $turns[0].id -ceq $Id -and $turns[0].handoffUntil -and
-                !@($turns | Where-Object { $_.workerState -or [IO.File]::Exists("$Inbox\$($_.id).local") }).Count
-            # Only replace this job's own reservation. Never overtake active
-            # work, a shared lock, or another job after the grace period.
+            # An explicit review can use this job's own blocked handoff, or a
+            # user pause, but cannot preempt running work or another reservation.
+            $taken=@($turns | Where-Object { $_.workerState -or [IO.File]::Exists("$Inbox\$($_.id).local") -or
+                ($_.id -cne $Id -and ($_.handoffBlocked -or $_.handoffUntil)) }).Count
+            $own=$turns.Count -and $turns[0].id -ceq $Id -and ($turns[0].handoffBlocked -or (!$repeat -and $turns[0].handoffUntil))
+            $reserved=!$taken -and ($own -or ($turns.Count -and (Test-RdpQueuePaused $Inbox)))
             if (($turns.Count -and !$reserved) -or !(Test-RdpDispatchAvailable $Config $task)) {
                 $Choice='busy'
             }
         }
         # Consume before dispatch, even if the desktop changes or dispatch fails.
-        Write-RdpJson $file @{id=$Id;offerId=$OfferId;choice=$Choice;chosenAt=[DateTime]::UtcNow.ToString('o')
+        $decision=@{id=$Id;offerId=$OfferId;choice=$Choice;chosenAt=[DateTime]::UtcNow.ToString('o')
             batchId=$job.exitReview.batchId;remind=($Choice -ceq 'busy' -and !$repeat)}
+        if ($consoleLogon -and $Choice -ceq 'showUac') { $decision.consoleLogon=$consoleLogon }
+        Write-RdpJson $file $decision
         if ($Choice -cne 'showUac') { return }
         foreach ($suffix in 'json','turn.json','queue-end.json','intake.json','cancel') {
             if ([IO.File]::Exists("$Inbox\$OfferId.$suffix")) { throw 'Reserved review ID.' }
@@ -630,10 +764,23 @@ function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[s
             targetSessionId=$job.session;targetUserSid=$Identity.UserSid;targetAccount=$job.account;allowCurrent=$false
             project=$job.project;suite=$job.suite;snapshot=$job.snapshot;requireAutoApproval=$false;approvalId=$null
             interactive=$true;managed=$false;requestedAt=$null}
+        if ($consoleLogon) { $request|Add-Member NoteProperty consoleLogon $consoleLogon }
         $turn=New-RdpTurn $Identity $OfferId 'review' $job.project $job.suite @()
-        if ($reserved) { $turn.sequence=$turns[0].sequence }
+        if ($reserved) { $turn.sequence=[long]$turns[0].sequence - 1 }
         Write-RdpSubmission $Config $Identity $Inbox $request $task $turn $true 1
     } finally { Exit-RdpLifecycle $gate }
+    # Only a new, successfully dispatched console choice reaches this point.
+    # Neither status reads nor the background coordinator can raise this UI.
+    if ($consoleLogon -and [IO.File]::Exists("$Inbox\$OfferId.json")) {
+        $start=[Diagnostics.ProcessStartInfo]::new()
+        $start.FileName=Join-Path $PSScriptRoot 'RdpCleanup.exe'
+        $start.WorkingDirectory=$PSScriptRoot
+        $start.Arguments="--ask-console $OfferId"
+        $start.UseShellExecute=$false
+        $start.CreateNoWindow=$true
+        $helper=[Diagnostics.Process]::Start($start)
+        try { $null=$helper.WaitForExit(125000) } finally { $helper.Dispose() }
+    }
 }
 
 function Invoke-RdpCoordinator($Config,$Identity,$Inbox) {
@@ -649,7 +796,7 @@ function Invoke-RdpCoordinator($Config,$Identity,$Inbox) {
                     $_.originSessionId -eq $Identity.Session -and ![IO.File]::Exists("$Inbox\$($_.id).json") })
                 if (!$waiting.Count) { return }
                 $head=$waiting[0]
-                if ($head.id -ceq $turns[0].id -and (Test-RdpDispatchAvailable $Config $task)) {
+                if ($head.id -ceq $turns[0].id -and !(Test-RdpQueuePaused $Inbox) -and (Test-RdpDispatchAvailable $Config $task)) {
                     try { Publish-RdpTurn $Config $Identity $Inbox $head $task }
                     catch {
                         if ([IO.File]::Exists("$Inbox\$($head.id).json")) { throw }
@@ -657,7 +804,8 @@ function Invoke-RdpCoordinator($Config,$Identity,$Inbox) {
                     }
                 }
             } finally { Exit-RdpLifecycle $gate }
-            Start-Sleep -Milliseconds 350
+            if ((Test-RdpQueuePaused $Inbox) -or $turns[0].handoffBlocked) { Start-Sleep -Milliseconds 1000 }
+            else { Start-Sleep -Milliseconds 350 }
         }
     } finally { $signal.Dispose() }
 }

@@ -8,13 +8,13 @@
 
 ## 使用前
 
-- **v0.2.18 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
+- **v0.2.19 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
 - 每台电脑只需配置一次最低权限的按需计划任务。无需常驻服务。使用外部 RDP 时需指定专用测试连接。系统无法自动登录时，可选择[一次性本地配置或手动连接](skills/rdp-test-runner/references/setup.md#windows-要求额外登录时)。
 - 只登记可信的静音测试程序。桌面分离不会隔离同一账号的文件权限或音频设备。不同信任级别的项目应使用独立账号和安装目录。
 
 ## 1. 安装 Codex Skill
 
-下载上方 ZIP 和校验文件，在下载目录打开 Windows PowerShell。首次安装运行整个代码块。已有安装时，只运行前三行校验文件，然后转到[升级到 v0.2.18](#升级到-v0218)。
+下载上方 ZIP 和校验文件，在下载目录打开 Windows PowerShell。首次安装运行整个代码块。已有安装时，只运行前三行校验文件，然后转到[升级到 v0.2.19](#升级到-v0219)。
 
 ~~~powershell
 $zip = Join-Path $PWD 'rdp-test-runner.zip'
@@ -34,9 +34,9 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 
 `sessions` 在安装执行器前也能运行。没有候选时，安装执行器后可查询自动桌面条件。Skill 始终拒绝工作会话、控制台和会话 0。换电脑时重复本节和下一节，不复制旧电脑的安装状态。
 
-### 升级到 v0.2.18
+### 升级到 v0.2.19
 
-支持未定制的 v0.1.0 和 v0.2.0 至 v0.2.17。等任务结束、自动桌面释放，关闭退出授权窗口并备份本地配置。把校验过的 ZIP 解压到新的空目录，在新解压的 `rdp-test-runner` 目录打开 Windows PowerShell。自定义安装请将 `$runner` 改为原执行器目录。
+支持未定制的 v0.1.0 和 v0.2.0 至 v0.2.18。等任务结束、自动桌面释放，关闭退出授权窗口并备份本地配置。把校验过的 ZIP 解压到新的空目录，在新解压的 `rdp-test-runner` 目录打开 Windows PowerShell。自定义安装请将 `$runner` 改为原执行器目录。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -44,7 +44,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpDesktop.exe','RdpCleanup.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.2.18.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.2.19.0') { throw "Unexpected version of $name" }
 }
 ~~~
 
@@ -133,6 +133,15 @@ if ($job.state -in 'queued','running') {
 ~~~
 
 `queue` 显示项目、用例、位置和入队时长。用 `wait` 接收原 ID 的结果。重发同一请求时复用 `-RequestId`，另一次测试生成新 ID。排队时间上限两小时，独立于调用方等待和用例运行时间。排到队首时再次核对会话、快照和授权。失效或已取消的任务不会启动测试。详见[多项目排队及旧入口接入](skills/rdp-test-runner/references/setup.md#多项目排队)。
+
+### 测试桌面交接保护
+
+交互测试结束时，执行器检查本轮在专用 RDP 新观察到的外部窗口进程。覆盖显示器的非最小化窗口自动受保护。对退出全屏后仍可能占用资源的程序，可在 `requiresInteraction: true` 的套件里配置 `"highLoadApps": ["Render.exe"]`，或在本轮 `run -Mode interactive -SessionId $session`、`resume -SessionId $session` 加 `-HighLoadApps 'Render.exe|Viewer.exe'`。两份名单合并，每份最多 16 个不同的 EXE 文件名，不接受路径和通配符。名称仅用于暂停交接，不能用于授权退出。
+
+- 用 `-Action queue` 查看 `paused`、`handoffBlocked` 和 `blockingApps`。出现 `blockedByApps` 时原结果已经可读。即使选择保留、无人回答、UAC 被拒绝或已过期，后续测试仍排队。按原会话、PID 和创建时间确认所有阻塞实例已退出或被替换，才自动交接。核对失败保持等待。
+- `-Action pause` 暂停本安装下同一提交账号的后续派发，运行中的测试继续。已接入的旧入口也等待，暂停期间不会创建新桌面。`-Action resumeQueue` 只撤销手动暂停。暂停跨对话保留，排队任务仍有原来的两小时上限。恢复无需重新提交。
+- `-Action resources` 按需查询阻塞实例的工作集、最忙 GPU 引擎百分比和独立显存字节。无计数器或身份无法核实时指标可能为空。不会根据读数自动关闭、挂起、最小化或切换窗口，暂停队列也不会释放现有显存。
+- 在原测试桌面正常退出应用，或按已核实的本轮清单亲自确认一次 Windows UAC。经用户明确同意保留程序并接受干扰时，才可从原提交会话执行 `-Action allowHandoff -JobId $originalId`。仅放行这一项并记入回执，不清除手动暂停，不终止进程。普通小窗口仍按原交接等待规则处理。
 
 ### 在当前对话接收通知
 
@@ -237,7 +246,9 @@ $key = [guid]::NewGuid().ToString('N')
 
 **测试结果与退出分开记录**　用例通过、正常返回正的失败码或缺少声明的产物时，都可能提供退出选择。`testFailed` 仍返回非零，调用方也要解析 JSON。仅当本轮结果为 `reviewPending=true` 时提问。取消、超时、中断或环境异常不触发此流程。退出流程保留原测试结果。
 
-**交接等待**　有有效退出选择时，执行器默认保留原队列位置 60 秒。选择保留立即放行，选择退出则在原位置处理。无人回答就自动交接。用 `queue` 查看 `awaitingExitChoice` 和 `handoffUntil`。提交或恢复上述交互测试时可用 [`-CleanupGraceSeconds`](skills/rdp-test-runner/references/setup.md#交接等待) 调整，范围为 0 至 300 秒，0 表示立即交接。普通测试和空闲补问不占位。
+**交接等待**　未暂停且没有受保护残留时，有有效退出选择的任务，执行器默认保留原队列位置 60 秒。选择保留立即放行，选择退出则在原位置处理。无人回答就自动交接。用 `queue` 查看 `awaitingExitChoice` 和 `handoffUntil`。提交或恢复上述交互测试时可用 [`-CleanupGraceSeconds`](skills/rdp-test-runner/references/setup.md#交接等待) 调整，范围为 0 至 300 秒，0 表示立即交接。普通测试和空闲补问不占位。
+
+**只在这一次切到工作桌面确认**　默认的 `-Choice showUac` 仍在可见测试 RDP 内请求 Windows 确认。若本人对本轮列出的实例明确选择“这次在主桌面显示退出 UAC”，用 `-Choice showConsoleUac` 替代它，多实例仍须给出同一个 `-BatchId`。此操作会打断主桌面输入。只允许从原本机控制台、同一登录和同一账号发起，RDP 必须仍可用。核对 Windows 显示的是 `RdpCleanup.exe` 后由本人决定。成功后只结束已核实的测试实例，可能丢失未保存内容。工作桌面程序始终排除。拒绝、超时、核验失败或无人回答时不会换桌面重试，也不记住上次选择。结果中 `exitReview.consentDesktop` 记录请求位置，`uacRequested` 记录是否尝试调用 Windows。
 
 Codex 在提问中说明用途、文件名、PID 和退出风险。RDP 内没有说明窗口或倒计时。不回答或选择保留均不会请求 UAC。只有本人在 5 分钟内明确选择现在显示，Skill 才提交一次显示请求。如果首次显示请求遇到其他项目占用，Skill 在原对话中用 `-Action wait -JobId $id -Until reminder` 等待。最多等 2 小时，不占队列。连续空闲 3 秒且目标仍匹配时，Codex 补问一次。新选择 5 分钟内有效，必须重新明确选择。再次忙碌就结束流程。Windows 仍由本人确认，接受 `RdpCleanup.exe` 的 UAC 会强制结束已确认的实例，可能丢失未保存内容。
 
@@ -245,11 +256,11 @@ Codex 在提问中说明用途、文件名、PID 和退出风险。RDP 内没有
 
 **跨对话恢复**　每次对话首次使用 Skill 时，Codex 在后台运行一次 [`-Action recover`](skills/rdp-test-runner/references/setup.md#跨对话恢复)。当前监听者优先。队列空闲后，客户端先领取提醒，提问工具接受问题后立即用 `-Action delivered` 确认送达。若领取后对话中断，其他对话可在 60 秒领取期满后自动接管。送达不会触发退出，用户仍需作出新的选择。确认送达后不会重发。若提问成功后、回执写入前中断，仍可能重复补问。
 
-**同一任务的批量退出**　同一交互任务留下 2 至 16 个可核实实例时，可以一次处理同一程序的多个实例，也可以处理本轮清单中的不同程序。Codex 会列出每个文件名和 PID。明确同意整批退出后，在专用 RDP 亲自确认一次 UAC。助手核对整批并固定每个进程句柄，禁止跨任务合并和追加同名进程。临时授权仍限 60 秒，保留系统关键进程保护。中途失败时核对逐实例结果。归属不清、超过上限或只想结束部分时使用手动勾选。
+**同一任务的批量退出**　同一交互任务留下 2 至 16 个可核实实例时，可以一次处理同一程序的多个实例，也可以处理本轮清单中的不同程序。Codex 会列出每个文件名和 PID。明确同意整批退出后，在所选桌面亲自确认一次 UAC。助手核对整批并固定每个进程句柄，禁止跨任务合并和追加同名进程。临时授权仍限 60 秒，保留系统关键进程保护。中途失败时核对逐实例结果。归属不清、超过上限或只想结束部分时使用手动勾选。
 
 `activity.json` 保存主进程身份、起止时间、退出码和执行器发出的终止请求。控制退出码不能确定是谁关了窗口。对专用可见 RDP 里的 `interactive` 用例，执行器还会记录用例启动后新出现的外部窗口进程。时间关联不能证明归属，已有进程、短暂窗口和无窗口程序可能不在记录内。
 
-普通残留不会阻塞队列。若已发起 UAC，拒绝或过期后会等本次退出助手退出且桌面可用，最多额外 90 秒。请对仍显示的过期 UAC 点「否」。交接情况见 `exitReview.handoff` 和 `handoffWaitMs`。用 `-Action status -JobId $id` 查看 `cleanup.apps`、剩余数量和未知状态。`result.json` 保留原用例结论。后续退出在查询时另行记录。
+没有触发交接保护的小窗口不阻塞队列。若已发起 UAC，拒绝或过期后会等本次退出助手退出且桌面可用，最多额外 90 秒。请对仍显示的过期 UAC 点「否」。交接情况见 `exitReview.handoff` 和 `handoffWaitMs`。用 `-Action status -JobId $id` 查看 `cleanup.apps`、剩余数量和未知状态。`result.json` 保留原用例结论。后续退出在查询时另行记录。
 
 **手动勾选**　未提前指定退出目标、无法确认归属或只想结束部分实例时，才需要这一步。仅在同账号的可见测试 RDP 内，确认本机安装目录和程序可信后，双击 `RdpCleanup.exe`。检测到候选程序时由本人确认 UAC。授权窗口按本次登录自动列出「运行中」和「历史残留」的程序，无需粘贴任务 ID。任务交接后可点「刷新」。请核对项目、用例、PID 和完整路径，再逐项勾选并授权。默认全不选。强制结束可能丢失未保存的数据。
 

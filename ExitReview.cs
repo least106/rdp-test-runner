@@ -19,7 +19,7 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: AssemblyVersion("0.2.18.0")]
+[assembly: AssemblyVersion("0.2.19.0")]
 namespace RdpTest {
     [DataContract]
     sealed class Seen {
@@ -59,6 +59,7 @@ namespace RdpTest {
     }
     [DataContract]
     sealed class ExitChoice {
+        [DataMember] public string consoleLogon { get; set; }
         [DataMember] public string id { get; set; }
         [DataMember] public string offerId { get; set; }
         [DataMember] public string choice { get; set; }
@@ -103,6 +104,7 @@ namespace RdpTest {
         [DataMember] public string userSid { get; set; }
         [DataMember] public string submitterSid { get; set; }
         [DataMember] public int originSessionId { get; set; }
+        [DataMember] public string consoleLogon { get; set; }
         [DataMember] public string mode { get; set; }
         [DataMember] public string project { get; set; }
         [DataMember] public string suite { get; set; }
@@ -400,6 +402,112 @@ namespace RdpTest {
         }
     }
 
+    // A one-off console choice still needs the original live RDP worker.
+    // No service, reusable grant, user-supplied command, PID or path.
+    static class ConsoleConsent {
+        static string DirectoryFor(string id) {
+            if (!Catalog.ValidKey(id)) throw new InvalidDataException();
+            return Run.Child(Run.Child(Run.Child(ReviewSession.Root,"state"),"jobs"),id);
+        }
+        internal static bool ValidRoute(Run r,int current,int console,string sid,long logon) {
+            return current>0 && current==console && r.originSessionId==current &&
+                r.session>0 && r.session!=current && r.userSid==sid && r.submitterSid==sid &&
+                r.mode=="review" && r.interactive && r.managed==false && logon>0 &&
+                r.consoleLogon==logon.ToString(CultureInfo.InvariantCulture);
+        }
+        internal static Run Check(string id) {
+            var dir=DirectoryFor(id);
+            var r=Run.Read(dir,"started.json");
+            int here=ReviewSession.Id;
+            string sid=ReviewSession.Sid;
+            var sessions=TestSessionApi.Sessions();
+            if (r.id!=id || !Catalog.ValidKey(r.reviewOf) ||
+                !ValidRoute(r,here,TestSessionApi.ConsoleSessionId(),sid,TestSessionApi.LogonTime(here)) ||
+                TestSessionApi.InputDesktop()!="Default" ||
+                !sessions.Any(s=>s.Id==r.session && s.Protocol==2 && s.UserSid==sid && s.State==0 && String.IsNullOrEmpty(s.Error)) ||
+                !sessions.Any(s=>s.Id==here && s.Protocol==0 && s.UserSid==sid && s.State==0 && String.IsNullOrEmpty(s.Error)) ||
+                !Catalog.StillRunning(ReviewSession.Root,id) || !Catalog.Locked(dir,"finish.claim") ||
+                !Catalog.Locked(dir,"console.guard")) throw new UnauthorizedAccessException();
+            return r;
+        }
+        static string Channel(string digest) {
+            return @"Global\RdpTestRunner.Console."+ReviewSession.Sid+"."+digest;
+        }
+        static void Publish(string dir,string name,string text) {
+            string path=Path.Combine(dir,name);
+            using (var file=File.Open(path+".tmp",FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+                var data=Encoding.ASCII.GetBytes(text);
+                file.Write(data,0,data.Length);
+            }
+            File.Move(path+".tmp",path);
+        }
+        static string Read(string dir,string name) {
+            using (var file=File.Open(Run.Child(dir,name),FileMode.Open,FileAccess.Read,FileShare.Read)) {
+                if (file.Length>64) throw new InvalidDataException();
+                using (var reader=new StreamReader(file,Encoding.ASCII)) return reader.ReadToEnd();
+            }
+        }
+        // Runs without elevation in the dedicated RDP. Recheck the actual
+        // windows on that desktop after Windows consent and before any exit.
+        internal static int Observe(string id,string digest,Func<bool> valid,Func<bool> recheck) {
+            var dir=DirectoryFor(id);
+            bool first,second;
+            using (var guard=File.Open(Path.Combine(dir,"console.guard"),FileMode.CreateNew,FileAccess.Write,FileShare.None))
+            using (var ask=new EventWaitHandle(false,EventResetMode.AutoReset,Channel(digest)+".ask",out first))
+            using (var ok=new EventWaitHandle(false,EventResetMode.AutoReset,Channel(digest)+".ok",out second)) {
+                if (!first || !second || !valid()) return 5;
+                Publish(dir,"console.ready",digest);
+                bool checkedOnce=false;
+                while (valid()) {
+                    if (File.Exists(Path.Combine(dir,"console.result"))) {
+                        int result;
+                        return Int32.TryParse(Read(dir,"console.result"),NumberStyles.None,CultureInfo.InvariantCulture,out result) &&
+                            (checkedOnce || (result!=0 && result<65536)) ? result : 7;
+                    }
+                    if (ask.WaitOne(150)) {
+                        if (checkedOnce || !recheck() || !valid()) return 5;
+                        checkedOnce=true;
+                        ok.Set();
+                    }
+                }
+                return 6;
+            }
+        }
+        // The elevated path writes no files. It cannot select a different
+        // instance or complete without a fresh answer from the test session.
+        internal static bool Recheck(string digest) {
+            using (var ask=EventWaitHandle.OpenExisting(Channel(digest)+".ask",EventWaitHandleRights.Modify))
+            using (var ok=EventWaitHandle.OpenExisting(Channel(digest)+".ok",EventWaitHandleRights.Synchronize)) {
+                return ask.Set() && ok.WaitOne(8000);
+            }
+        }
+        // Only the original limited console dispatcher starts this mode.
+        internal static int Request(string id) {
+            var wait=Stopwatch.StartNew();
+            while (wait.Elapsed.TotalSeconds<60) {
+                string dir=Path.Combine(ReviewSession.Root,"state","jobs",id);
+                if (File.Exists(Path.Combine(dir,"result.json"))) return 5;
+                if (!File.Exists(Path.Combine(dir,"console.ready"))) { Thread.Sleep(100); continue; }
+                dir=DirectoryFor(id);
+                var r=Check(id);
+                string digest=Read(dir,"console.ready");
+                var inbox=Run.Child(Run.Child(Run.Child(ReviewSession.Root,"state"),"inbox"),ReviewSession.Sid);
+                var choice=Run.ReadRecord<ExitChoice>(inbox,r.reviewOf+".choice.json");
+                if (choice.choice=="busy" && choice.remind)
+                    choice=Run.ReadRecord<ExitChoice>(inbox,r.reviewOf+".reply.json");
+                var age=DateTime.UtcNow-Catalog.Utc(choice.chosenAt);
+                if (!Regex.IsMatch(digest,@"\A[A-F0-9]{64}\z") || choice.id!=r.reviewOf || choice.offerId!=id ||
+                    choice.consoleLogon!=r.consoleLogon || choice.choice!="showUac" || choice.remind ||
+                    age<TimeSpan.Zero || age.TotalSeconds>=60 || File.Exists(Path.Combine(inbox,id+".cancel")) ||
+                    File.Exists(Path.Combine(inbox,r.reviewOf+".cancel"))) return 5;
+                int code=ExitConfirmation.Prompt(id,digest,true);
+                Publish(dir,"console.result",code.ToString(CultureInfo.InvariantCulture));
+                return code;
+            }
+            return 6;
+        }
+    }
+
     // The description is a label, never authority. For the one-confirmation
     // path, derive the target from the deployment record and original live job.
     sealed class ExitConfirmation {
@@ -407,6 +515,7 @@ namespace RdpTest {
         public string Purpose, Digest;
         Dictionary<string,string> Images;
         DateTime issued, chosen;
+        string consoleLogon;
         static readonly StringComparison IgnoreCase=StringComparison.OrdinalIgnoreCase;
         static string Hash(Stream stream) {
             using (var sha=new SHA256CryptoServiceProvider()) return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","");
@@ -539,6 +648,11 @@ namespace RdpTest {
                 choice=Run.ReadRecord<ExitChoice>(inbox,id+".reply.json");
             }
             if (choice.id!=id || choice.offerId!=reviewId || choice.batchId!=offer.batchId || choice.choice!="showUac" || choice.remind) return null;
+            if (review.consoleLogon!=choice.consoleLogon) return null;
+            if (review.consoleLogon!=null) {
+                if (!Regex.IsMatch(review.consoleLogon,@"\A[1-9][0-9]{0,18}\z")) return null;
+                binding+="\nconsole\n"+review.originSessionId+"\n"+review.consoleLogon+"\n"+session;
+            }
             var chosen=Catalog.Utc(choice.chosenAt);
             var accepted=File.GetCreationTimeUtc(Run.Child(reviewDir,"claimed"));
             var issued=File.GetCreationTimeUtc(Run.Child(reviewDir,"finish.claim"));
@@ -594,13 +708,21 @@ namespace RdpTest {
                 start.started,start.snapshot,job.rootStartedAt,job.rootPid.ToString(),job.workerPid.ToString(),
                 request.registration,request.description,accepted.Ticks.ToString(),issued.Ticks.ToString(),logon.ToString()}));
             using(var data=new MemoryStream(bytes))
-                return new ExitConfirmation {Items=items,Purpose=request.description,Images=images,Digest=Hash(data),issued=issued,chosen=chosen};
+                return new ExitConfirmation {Items=items,Purpose=request.description,Images=images,Digest=Hash(data),issued=issued,chosen=chosen,consoleLogon=review.consoleLogon};
         }
-        static ExitConfirmation Current(string id) {
-            var catalog=ReviewSession.Discover();
-            var match=Match(ReviewSession.Root,id,ReviewSession.Sid,ReviewSession.Id,ReviewSession.Logon,catalog);
-            if (match==null || match.Items.Any(row=>Activity.Approved(row.Job.id,ReviewSession.Id,row.App.pid,row.App.created)))
+        static ExitConfirmation Current(string id,bool console=false) {
+            int target=console ? ConsoleConsent.Check(id).session : ReviewSession.Id;
+            long logon=TestSessionApi.LogonTime(target);
+            var catalog=console ? Catalog.Scan(ReviewSession.Root,ReviewSession.Sid,target,logon) : ReviewSession.Discover();
+            var match=Match(ReviewSession.Root,id,ReviewSession.Sid,target,logon,catalog);
+            if (match==null || match.Items.Any(row=>Activity.Approved(row.Job.id,target,row.App.pid,row.App.created)))
                 throw new InvalidOperationException();
+            // A console cannot enumerate RDP windows. The live RDP observer
+            // performs that check both here and in response to Recheck.
+            if (console) {
+                if (match.consoleLogon==null) throw new UnauthorizedAccessException();
+                return match;
+            }
             var visible=Activity.Visible();
             var ids=new HashSet<int>(match.Items.Select(x=>x.App.pid));
             if (ids.Any(pid=>!visible.Contains(pid)) || visible.Any(pid=>!ids.Contains(pid) &&
@@ -609,16 +731,24 @@ namespace RdpTest {
             return match;
         }
         public static int Offer(string id) {
-            bool attempted=false;
             try {
                 var before=Current(id);
-                var start=new ProcessStartInfo {
-                    FileName=Assembly.GetExecutingAssembly().Location,WorkingDirectory=ReviewSession.Root,
-                    UseShellExecute=true,Verb="runas",Arguments="--confirm "+id+" "+before.Digest
-                };
                 if (!before.StillAuthorized(id)) return 5;
                 var age=DateTime.UtcNow-before.chosen;
                 if (age<TimeSpan.Zero || age.TotalSeconds>=60) return 6;
+                if (before.consoleLogon!=null)
+                    return ConsoleConsent.Observe(id,before.Digest,()=>before.StillAuthorized(id),
+                        ()=>Current(id).Digest==before.Digest);
+                return Prompt(id,before.Digest,false);
+            } catch { return 5; }
+        }
+        internal static int Prompt(string id,string digest,bool console) {
+            bool attempted=false;
+            try {
+                var start=new ProcessStartInfo {
+                    FileName=Assembly.GetExecutingAssembly().Location,WorkingDirectory=ReviewSession.Root,
+                    UseShellExecute=true,Verb="runas",Arguments=(console ? "--confirm-console " : "--confirm ")+id+" "+digest
+                };
                 // Diagnostic only. This marker is never a permit or a proof that
                 // Windows displayed the dialog. The elevated process writes nothing.
                 var dir=Run.Child(Run.Child(Run.Child(ReviewSession.Root,"state"),"jobs"),id);
@@ -633,8 +763,11 @@ namespace RdpTest {
                 return !attempted ? 5 : (e.NativeErrorCode==1223 ? 1223 : 7);
             } catch { return attempted ? 7 : 5; }
         }
-        bool StillAuthorized(string id) {
-            if (!ReviewSession.Active()) return false;
+        bool StillAuthorized(string id,bool console=false) {
+            if (console) {
+                var r=ConsoleConsent.Check(id);
+                if (r.consoleLogon!=consoleLogon || r.session!=Items[0].Job.session) return false;
+            } else if (!ReviewSession.Active()) return false;
             var state=Run.Child(ReviewSession.Root,"state");
             var inbox=Run.Child(Run.Child(state,"inbox"),ReviewSession.Sid);
             var dir=Run.Child(Run.Child(state,"jobs"),id);
@@ -644,12 +777,12 @@ namespace RdpTest {
             var age=DateTime.UtcNow-issued;
             return age>=TimeSpan.Zero && age.TotalSeconds<60;
         }
-        public static int Confirm(string id,string digest) {
+        public static int Confirm(string id,string digest,bool console=false) {
             var permits=new List<ExitPermit>();
             int completed=0;
             try {
-                var match=Current(id);
-                if (match.Digest!=digest) return 5;
+                var match=Current(id,console);
+                if (match.Digest!=digest || console!=(match.consoleLogon!=null)) return 5;
                 // Pin and check the entire frozen set before touching any member.
                 // Never resolve another process once the first instance exits.
                 foreach (var row in match.Items) {
@@ -658,9 +791,9 @@ namespace RdpTest {
                     if (!String.Equals(permit.Image,match.Images[row.App.image],IgnoreCase)) return 5;
                     permit.PinCompanion();
                 }
-                if (Current(id).Digest!=digest) return 5;
+                if (Current(id,console).Digest!=digest || (console && !ConsoleConsent.Recheck(digest))) return 5;
                 for (int i=0;i<permits.Count;i++) {
-                    if (!permits[i].FinishCompanion(delegate { return match.StillAuthorized(id); }))
+                    if (!permits[i].FinishCompanion(delegate { return match.StillAuthorized(id,console); }))
                         return completed==0 ? 4 : 0x10000 | completed;
                     completed|=1<<i;
                 }
@@ -801,13 +934,19 @@ namespace RdpTest {
         }
         [STAThread]
         static int Main(string[] args) {
-            bool confirm=args.Length==3 && args[0]=="--confirm" && Catalog.ValidKey(args[1]) &&
+            bool ask=args.Length==2 && args[0]=="--ask-console" && Catalog.ValidKey(args[1]);
+            bool confirm=args.Length==3 && (args[0]=="--confirm" || args[0]=="--confirm-console") && Catalog.ValidKey(args[1]) &&
                 Regex.IsMatch(args[2],@"\A[A-F0-9]{64}\z");
-            if ((!confirm && args.Length>1) ||
+            if ((!ask && !confirm && args.Length>1) ||
                 (args.Length==1 && args[0]!="--review" && args[0]!="--finish")) return 1;
             try {
-                if (!ReviewSession.Active()) return 1;
                 bool elevated=new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+                if (ask || (confirm && args[0]=="--confirm-console")) {
+                    if (ReviewSession.Id<=0 || ReviewSession.Id!=TestSessionApi.ConsoleSessionId()) return 1;
+                    if (ask) return elevated ? 1 : ConsoleConsent.Request(args[1]);
+                    return elevated ? ExitConfirmation.Confirm(args[1],args[2],true) : 1;
+                }
+                if (!ReviewSession.Active()) return 1;
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
                 Application.EnableVisualStyles();
                 if (confirm) return elevated ? ExitConfirmation.Confirm(args[1],args[2]) : 1;

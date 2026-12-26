@@ -219,6 +219,9 @@ function Get-RdpSubmissionTarget($Config,$Identity,$Selection,[bool]$ExistingOnl
         if (!$info.canCreate) {
             throw "No safe automatic desktop (enabled=$($info.enabled), child=$($info.childSessionId)). Use an active independent RDP or check child-session support and the console identity."
         }
+        if ($Config.stateRoot -and [IO.File]::Exists((Join-Path $Config.stateRoot "inbox\$($Identity.UserSid)\queue.pause.json"))) {
+            throw 'Queue paused. Resume the queue before creating a new test desktop.'
+        }
         $made = Start-RdpPrivateViewer $Config $Identity
         $Selection.SessionId = $made.session
         $Selection.ConsoleSessionId = Get-IsolatedConsoleSessionId

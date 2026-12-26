@@ -85,6 +85,9 @@ exit 0
         ($run + @('-RequireAutoApproval','-ExistingOnly')),
         @('-Action','probe','-RequireAutoApproval'),
         @('-Action','probe','-PromptForCleanup'),
+        @('-Action','allowHandoff'),
+        @('-Action','pause','-JobId',[guid]::NewGuid().ToString('N')),
+        ($run + @('-HighLoadApps','Sample.exe')),
         @('-Action','probe','-ConfirmCleanup','Sample.exe','-CleanupDescription','My test window'),
         ($run + @('-Mode','interactive','-SessionId',"$remote",'-ConfirmCleanup','Sample.exe')),
         ($run + @('-Mode','interactive','-SessionId',"$remote",'-ConfirmCleanup','Sample.exe','-CleanupDescription','My test window','-PromptForCleanup')),
@@ -150,13 +153,13 @@ exit 0
     Require (($reply.tokens -join ' ') -ceq "resume $id --session $remote --wait 12") 'Resume selection changed.'
     $confirmArgs=$run+@('-Mode','interactive','-SessionId',"$remote",'-ConfirmCleanup','Sample.exe','-CleanupDescription','My test window')
     $detail=Call-Entry $confirmArgs 1
-    Require ($detail -like '*Update the runner to v0.2.18*') 'Missing helper accepted.'
+    Require ($detail -like '*Update the runner to v0.2.19*') 'Missing helper accepted.'
     $helper="$runner\RdpCleanup.exe"
-    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.17.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
+    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.18.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
     $detail=Call-Entry $confirmArgs 1
-    Require ($detail -like '*Update the runner to v0.2.18*') 'An old helper was accepted.'
+    Require ($detail -like '*Update the runner to v0.2.19*') 'An old helper was accepted.'
     $detail=Call-Entry @('-Action','recover') 1
-    Require ($detail -like '*Update the runner to v0.2.18*') 'Recovery reached an old installation.'
+    Require ($detail -like '*Update the runner to v0.2.19*') 'Recovery reached an old installation.'
     [IO.File]::Delete($helper)
     . "$kit\scripts\runner\AutoDesktop.ps1"
     New-RdpDesktopBinary $helper -ExitReview
@@ -167,6 +170,11 @@ exit 0
     $reply=Call-Entry $confirmArgs 0|ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "run --project example --suite smoke --mode interactive --cleanup confirm --cleanup-app Sample.exe --cleanup-description My test window --session $remote --wait 0") 'Confirmation fields dropped.'
     $offer=[guid]::NewGuid().ToString('N')
+    $consoleBatch=[guid]::NewGuid().ToString('N')
+    $reply=Call-Entry @('-Action','review','-JobId',$id,'-OfferId',$offer,'-Choice','showConsoleUac','-BatchId',$consoleBatch) 0|ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "review $id --offer $offer --choice showConsoleUac --batch $consoleBatch") 'Console consent lost its exact batch.'
+    $null=Call-Entry @('-Action','status','-JobId',$id,'-Choice','showConsoleUac') 1
+    'PASS explicit console consent belongs to review only'
     $paths=(Join-Path $root 'First.exe')+'|'+(Join-Path $root 'Other Window.exe')
     $pair=@('-CleanupPaths',$paths,'-CleanupDescription','Window pair')
     $cliPair=$run+@('-Mode','interactive','-SessionId',"$remote")+$pair
