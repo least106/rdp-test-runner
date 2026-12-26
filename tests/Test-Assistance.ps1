@@ -24,7 +24,7 @@ function Invoke-TestCli([string[]]$Tokens,[int]$Expected,[string]$ErrorPattern) 
 $null = New-Item -ItemType Directory -Path $lab
 try {
     foreach ($dir in $inbox,"$lab\registry","$lab\snapshots") { [void][IO.Directory]::CreateDirectory($dir) }
-    foreach ($file in 'Common.ps1','Session.ps1','JobProcess.cs','ProcessActivity.cs','Register-Project.ps1','Queue.ps1','rdp-test.ps1') {
+    foreach ($file in 'Common.ps1','Session.ps1','Session.cs','Queue.cs','Dispatch.cs','JobProcess.cs','ProcessActivity.cs','Register-Project.ps1','Queue.ps1','ExitChoices.ps1','rdp-test.ps1') {
         [IO.File]::Copy("$runner\$file","$lab\$file")
     }
     # The coordinator otherwise outlives the synthetic scheduler and can hold
@@ -34,9 +34,17 @@ try {
     [IO.File]::WriteAllText("$lab\AutoDesktop.ps1",@'
 function Get-RdpExecutionIdentity { [pscustomobject]@{Session=1;UserSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value} }
 function Get-RdpTask {
-    $task = [pscustomobject]@{}
-    $task | Add-Member ScriptMethod GetInstances { @() }
-    $task | Add-Member ScriptMethod RunEx { [pscustomobject]@{InstanceGuid=[guid]::NewGuid()} }
+    # An intake-only test has no real worker. Keep its synthetic RunEx GUID
+    # visible to every CLI process, even after the 15 second start window.
+    $task = [pscustomobject]@{ Marker="$PSScriptRoot\synthetic.instance" }
+    $task | Add-Member ScriptMethod GetInstances {
+        if ([IO.File]::Exists($this.Marker)) { [pscustomobject]@{InstanceGuid=[IO.File]::ReadAllText($this.Marker)} }
+    }
+    $task | Add-Member ScriptMethod RunEx {
+        $instance=[guid]::NewGuid()
+        [IO.File]::WriteAllText($this.Marker,$instance.ToString())
+        [pscustomobject]@{InstanceGuid=$instance}
+    }
     $task
 }
 function Test-RdpTaskBusy { return $false }
@@ -94,6 +102,11 @@ function Get-RdpLiveHost($Path) { if (Test-Path -LiteralPath $Path) { [pscustomo
     Require ($resumed.id -eq $r.id -and $resumed.state -eq 'queued' -and $request.interactive -and !$request.managed -and $request.promptForCleanup -and
         $request.targetSessionId -eq 3 -and $request.snapshot -eq $r.snapshot -and $request.mode -eq 'run') 'Resume binding changed.'
     Invoke-TestCli @('resume',$r.id,'--session','3') 1 '*not waiting*'
+    $receipt=Read-RdpJson "$inbox\$($r.id).dispatch.json"
+    $receipt.time=[DateTimeOffset]::UtcNow.AddMinutes(-1).ToString('o')
+    Write-RdpJson "$inbox\$($r.id).dispatch.json" $receipt -Replace
+    $pending=Invoke-TestCli @('status',$r.id) 0
+    Require ($pending.state -eq 'queued' -and $null -eq $pending.exitCode) 'Active dispatched fixture misidentified as lost.'
     'PASS resume binds the explicit external session once and never accepts replacement parameters'
     $r = Invoke-TestCli (@('run') + $select + @('native','--mode','interactive')) 4
     [IO.File]::WriteAllText("$lab\fixture\revision.txt",'2')

@@ -56,10 +56,12 @@ function Wait-ForFile([string]$File,[int]$Timeout=16) {
 }
 try {
     foreach ($dir in $inbox,"$lab\state\jobs","$lab\registry","$lab\snapshots") { [void][IO.Directory]::CreateDirectory($dir) }
-    foreach ($file in 'Common.ps1','Session.ps1','rdp-test.ps1','Queue.ps1','Register-Project.ps1','JobProcess.cs') {
+    foreach ($file in 'Common.ps1','Session.ps1','Session.cs','Queue.cs','Dispatch.cs','rdp-test.ps1','Queue.ps1','ExitChoices.ps1','Register-Project.ps1','JobProcess.cs') {
         [IO.File]::WriteAllText("$lab\$file",[IO.File]::ReadAllText("$runner\$file").Replace('Local\RdpTestRunner.QueueActive',"Local\$leaf.active"))
     }
     . "$runner\AutoDesktop.ps1"
+    # Exercise the production precompiled assembly in every child dispatcher.
+    New-RdpCoreBinary "$lab\RdpCore.dll"
     New-RdpFrameworkImage "$lab\RdpCleanup.exe" @('[assembly:System.Reflection.AssemblyVersion("0.2.20.0")] public class CheckVersion { public static void Main() {} }')
     [IO.File]::WriteAllText("$lab\AutoDesktop.ps1",@'
 function Get-RdpExecutionIdentity { [pscustomobject]@{Session=1;UserSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value} }
@@ -774,7 +776,7 @@ function Get-RdpCleanup($Status,$Request,$Identity,$Inbox,[switch]$Stop) {
     # Exercise the actual reminder predicate independently of foreground UI.
     # Simulate access denied on the submitting session, then vary one binding.
     & {
-        Add-Type -TypeDefinition 'namespace RdpTest { public static class TestSessionApi { public static long LogonTime(int n) { return 1234567; } } }'
+        function Get-RdpLogonTime { 1234567 }
         function Select-IsolatedTestSession { [pscustomobject]@{Account='lab\test'} }
         function Get-RdpLiveHost { return $null }
         function Get-RdpAppState { return 'unknown' }

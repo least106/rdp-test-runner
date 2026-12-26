@@ -70,17 +70,17 @@ Set-Location (Join-Path $env:LOCALAPPDATA 'RdpTestRunner')
 
 ### 升级执行器
 
-等所有任务结束、自动桌面释放，关闭退出授权窗口并备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，默认保留原计划任务、项目和历史结果。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.20 升级。
+等所有任务结束、自动桌面释放，关闭退出授权窗口并备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，默认保留原计划任务、项目和历史结果。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.21 升级。
 
-**v0.2.21 升级要点**　先升级执行器，再替换 Skill 并开启新对话。新版 Skill 会拒绝用旧执行器处理 `-CleanupPaths`、`-ConfirmCleanup`、退出选择和跨对话恢复。使用交接保护、资源查询和暂停控制也需要同时更新执行器、退出助手和 Skill。
+先更新执行器，再替换 Skill。v0.3.0 会在安装目录生成 `RdpCore.dll`。它负责会话筛选、队列和调度。安装后保留现有项目、历史结果、授权及计划任务。旧 PowerShell 窗口如已加载过调度代码，请关闭后用新进程调用。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 & .\scripts\runner\Update-Runner.ps1 -InstallRoot $runner
 if (!$?) { throw 'Runner upgrade failed' }
-foreach ($name in 'RdpDesktop.exe','RdpCleanup.exe') {
+foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.2.21.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.0.0') { throw "Unexpected version of $name" }
 }
 & .\scripts\Invoke-RdpTest.ps1 -Action desktop -InstallRoot $runner
 ~~~
@@ -130,7 +130,7 @@ $preview | Format-List session, targets, expiresAt
 
 #### 仅让最后一个程序在测试桌面取得前台
 
-从 v0.2.21 起，启动前明确需要窗口焦点时，可在上面的预览和确认两条命令末尾都加 `-ForegroundLast`。原生命令行在对应命令末尾都加 `--foreground-last`。预览必须返回 `foregroundLast=true`。它只适用于清单末位的本次新实例，不能给出 PID 或切到旧窗口。清单顺序、路径、文件和前台选项均绑定本次 `launchId`。这不增加一次 UAC。
+启动前明确需要窗口焦点时，可在上面的预览和确认两条命令末尾都加 `-ForegroundLast`。原生命令行在对应命令末尾都加 `--foreground-last`。预览必须返回 `foregroundLast=true`。它只适用于清单末位的本次新实例，不能给出 PID 或切到旧窗口。清单顺序、路径、文件和前台选项均绑定本次 `launchId`。这不增加一次 UAC。
 
 启动助手在已绑定的测试 RDP 内等待目标主窗口稳定，最多等 18 秒。已在前台时直接复核。否则核对两边登录、原任务存活、窗口归属、可见性和测试桌面的输入活动，短暂显示自己的 RDP 状态窗口（无需点击），仅在取得前台且目标仍匹配时把焦点交给目标。Windows UI 自动化只访问启动器自己的状态窗口，原生无边框目标无需支持窗口自动化。助手不切换工作桌面的窗口，不更改前台锁定设置，不最小化其他程序。用户正在操作测试桌面、窗口最小化、提供程序超时或身份变化时停止。
 

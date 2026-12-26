@@ -57,8 +57,8 @@ try {
     } finally { $signal.Dispose() }
     'PASS upgrade blocks busy tasks, custom files and live viewers'
     $null = & "$source\Update-Runner.ps1" -InstallRoot $lab
-    foreach ($exe in 'RdpDesktop.exe','RdpCleanup.exe') {
-        if ([Reflection.AssemblyName]::GetAssemblyName("$lab\$exe").Version -ne [version]'0.2.21.0') { throw 'Incorrect version.' }
+    foreach ($exe in 'RdpDesktop.exe','RdpCleanup.exe','RdpCore.dll') {
+        if ([Reflection.AssemblyName]::GetAssemblyName("$lab\$exe").Version -ne [version]'0.3.0.0') { throw 'Incorrect version.' }
     }
     if ((Get-FileHash "$lab\probe\Test-Desktop.ps1").Hash -cne (Get-FileHash "$source\probe\Test-Desktop.ps1").Hash) {
         throw 'Probe was not upgraded.'
@@ -69,6 +69,24 @@ try {
     if ($configHash -ne (Get-FileHash -LiteralPath "$lab\runner.json").Hash -or
         $binary -ne (Get-FileHash -LiteralPath "$lab\RdpDesktop.exe").Hash) { throw 'Configuration or installed binary changed.' }
     'PASS the local host builds once and upgrade preserves the configuration'
+    # Lock the last binary. All already-replaced images and sources must be
+    # restored, including an optional source absent from the original directory.
+    $coreHash=(Get-FileHash "$lab\RdpCore.dll").Hash
+    $reviewHash=(Get-FileHash "$lab\RdpCleanup.exe").Hash
+    [IO.File]::Delete("$lab\ExitChoices.ps1")
+    $locked=[IO.File]::Open("$lab\RdpDesktop.exe",'Open','Read','Read')
+    try {
+        $failed=$false
+        try { $null=& "$source\Update-Runner.ps1" -InstallRoot $lab }
+        catch { $failed=$true }
+        if (!$failed -or (Test-Path -LiteralPath "$lab\ExitChoices.ps1") -or
+            (Get-FileHash "$lab\RdpCore.dll").Hash -cne $coreHash -or
+            (Get-FileHash "$lab\RdpCleanup.exe").Hash -cne $reviewHash -or
+            @(Get-ChildItem -LiteralPath $lab -Filter 'upgrade-*').Count) { throw 'Partial deployment after a locked image.' }
+    } finally { $locked.Dispose() }
+    $null=& "$source\Update-Runner.ps1" -InstallRoot $lab
+    if (![IO.File]::Exists("$lab\ExitChoices.ps1")) { throw 'Missing bridge after recovery.' }
+    'PASS locked final image restores previous core and helper and allows a clean retry'
     if ($fixture.Updates -ne 0) { throw 'Default upgrade changed registration.' }
     $null = & "$source\Update-Runner.ps1" -InstallRoot $lab -WorkerHost Windowless
     $null = & "$source\Update-Runner.ps1" -InstallRoot $lab -WorkerHost Windowless

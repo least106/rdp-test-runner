@@ -138,7 +138,7 @@ try {
             if ($args.Count -ne 2 -or $args[1] -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Specify the guarded job ID.' }
             $guardId=$args[1]
         } elseif ($args.Count -ne 1) { throw "$command takes no arguments." }
-        $gate=Enter-RdpLifecycle
+        $gate=Enter-RdpLifecycle -QueueOnly
         try {
             $turns=@(Get-RdpTurns $config $identity $inbox)
             if ($command -notin 'queue','resources') {
@@ -467,7 +467,7 @@ try {
         }
         if (!$duplicate) {
             $select = @{OriginSessionId=$identity.Session;ConsoleSessionId=(Get-IsolatedConsoleSessionId);SessionId=$session}
-            $target = Get-RdpSubmissionTarget $config $identity $select ($options['--desktop'] -eq 'existing') $managedOnly
+            $target = Get-RdpSubmissionTarget $config $identity $select ($options['--desktop'] -eq 'existing') $managedOnly $gate
             if ($target.UserSid -ne $config.targetSid) { throw "Session $($target.Id) has no registered worker in this installation." }
             $select.SessionId = $target.Id
             $select.ConsoleSessionId = Get-IsolatedConsoleSessionId

@@ -1,0 +1,91 @@
+# Installation and upgrades
+
+[Home](../README.en.md) · [中文](installation.md) · [Download ZIP and SHA-256](https://github.com/least106/rdp-test-runner/releases/latest)
+
+## Requirements
+
+Use [PowerShell 7.6 or later in the 7.x series](https://learn.microsoft.com/en-us/powershell/scripting/install/install-powershell-on-windows) for Windows. Install the 64-bit version for all users in `%ProgramFiles%\PowerShell\7`. Windows PowerShell 5.1 is optional. The Windows .NET Framework compiler builds the local helpers without an SDK or package download.
+
+The windowless worker prefers that machine-wide `pwsh.exe` and falls back to the system Windows PowerShell executable only when a compatible machine-wide 7.x installation is absent. A failed job is never retried under another shell. Script suites and the drawing probe run in the worker edition. The queue coordinator follows the submitting shell. Read `workerEdition` and `workerPowerShell` in `started.json` or `result.json` to verify the worker. Updating files preserves existing direct Windows PowerShell task actions. Use the `-WorkerHost Windowless` migration below to switch one explicitly.
+
+The runner can create an isolated desktop on demand from the local console. Use the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
+
+Only register trusted test programs. Sessions separate desktop input. Accounts can still share files and audio hardware, so configure silent playback in the suite and use different accounts for different trust levels.
+
+## Install the portable Skill
+
+Download the ZIP and checksum linked above. Open PowerShell in the download directory. For a new installation, run the entire block. For an existing installation, run only the first three lines to verify the download, then [upgrade](#upgrade).
+
+~~~powershell
+$zip = Join-Path $PWD 'rdp-test-runner.zip'
+$expected = ((Get-Content -LiteralPath "$zip.sha256" -Raw).Trim() -split '\s+')[0]
+if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $expected) { throw 'Checksum mismatch' }
+
+$codex = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+$skills = Join-Path $codex 'skills'
+$kit = Join-Path $skills 'rdp-test-runner'
+if (Test-Path -LiteralPath $kit) { throw 'Check the existing installation before updating' }
+Expand-Archive -LiteralPath $zip -DestinationPath $skills
+$entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
+& $entry -Action sessions
+~~~
+
+From a source checkout, you can instead use `$kit = .\Install-Skill.ps1`. This bundles the deployment scripts as well as the Skill. An empty session list is fine when automatic creation is available. The Skill refuses the calling desktop, the console and session 0.
+
+## Upgrade
+
+For stock v0.1.0 or v0.2.0 through v0.2.21, wait for all jobs to finish and the managed desktop to close. Close any cleanup window and back up local settings. Extract the verified ZIP to a fresh directory. Open PowerShell inside the extracted `rdp-test-runner` folder. Set `$runner` to your existing worker directory if you used a custom path.
+
+~~~powershell
+$runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
+& .\scripts\runner\Update-Runner.ps1 -InstallRoot $runner
+if (!$?) { throw 'Runner upgrade failed' }
+foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe') {
+    $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
+    if ($version -ne [version]'0.3.0.0') { throw "Unexpected version of $name" }
+}
+~~~
+
+After all three version checks pass, move the old Skill outside the skills directory. Put the extracted `rdp-test-runner` folder in its place and start a new PowerShell process and Codex chat. The default upgrade keeps your scheduled task, registrations, approvals and results. Skip provisioning on machines with a working installation. If rollback was incomplete, keep the backup folder named in the error and check the installation before retrying.
+
+## Provision a worker once per machine
+
+The example assumes one account with two interactive sessions. You need permission to register an on-demand task and create a fresh directory under a trusted NTFS parent. Reuse an existing worker if available.
+
+~~~powershell
+$entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
+$runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+& "$kit\scripts\runner\Install-Runner.ps1" -InstallRoot $runner -TaskName RdpTestRunner-Local -TargetUser $user -Submitter $user
+& $entry -Action desktop
+& $entry -Action probe -WaitSeconds 30
+& $entry -Action projects
+~~~
+
+Expect `passed` and exit code 0 for the probe. A new project list is empty. If several eligible sessions match, specify `-SessionId` using the current listing. For a custom worker path, set `RDP_TEST_RUNNER_HOME` or supply `-InstallRoot`.
+
+### Automatic desktops
+
+- `-Action desktop` reports the child session feature, ownership and startup prerequisites. It never opens a connection. Windows allows one connected child session. The runner leaves system policy and Remote Desktop settings alone.
+- By default, `probe` and `run` only reuse a desktop managed by this runner or create a new 1920 × 1080 local child when eligible. An external RDP may be in active use. Supply `-SessionId` or `-ExistingOnly` only for a confirmed, dedicated test session.
+- Before a new login, the runner compares console processes to visible interactive logon task actions outside the Microsoft folder and checks for Wallpaper Engine in the current user's Run key. An IgnoreNew task is exempt only while the scheduler reports a live running instance. Other matches appear under `logonConflicts` and block creation. Name matches can give false positives. Services, group tasks, indirect launches and changes after the check may be missed. Ordinary testing never changes startup settings.
+- Optional local setup for machines running both FanControl and Wallpaper Engine is documented in [setup](../skills/rdp-test-runner/references/setup.md#可选的启动配置). Run `Set-ConsoleStartup.ps1 -Action Preview` first. Back up with `-Action Backup`. Only the operator can use `-Action Apply` as the same administrator. It preserves the original fan action and 30-second delay and moves the wallpaper Run value to a limited task. Both use a console sign-in event filter for LOCAL or its Simplified Chinese equivalent. Manual RDP also skips them. Verify both at the next physical login. Use `Restore-ConsoleStartup.cmd` to undo the change before uninstalling.
+- Installation builds a small local .NET Framework viewer on a non-input Win32 desktop. `desktop` reports its `viewerPid` and `shell`. Windows may ignore the per-connection start program. With `system`, Explorer and its startup apps may still run. Even with `minimal`, scheduled logon tasks can fire. Test programs run in a separate RDP session.
+- After the last job, a managed child logs off after about 60 seconds of inactivity. Use `-Action release` for early cleanup. Keep unsaved work out of that desktop. Existing external sessions are left connected. Their clients control pointer synchronization.
+- If single sign-on fails with error 2055 or login times out, check the local policy. If permitted, use **Control Panel → Credential Manager → Windows Credentials → Add a generic credential**. Enter `rdp-test-runner/localhost` as the address, the exact output of `whoami` as the username, and the Windows account password in that local dialog. A PIN will not work. The local child viewer uses this optional entry only for the current account. Other software running as the same user may read a generic credential. Delete the entry in Credential Manager to revoke it. Never put secrets into chats, command lines, manifests or logs.
+
+Each worker serializes access to the test desktop across installations. To coordinate with another tool using exclusive file locking, pass its existing local `.lock` file to `-SharedLockFile` during installation. The worker opens it read-only and exclusively for the job. A missing or inaccessible file blocks execution.
+
+### Run the worker without a console
+
+New installations use `RdpDesktop.exe --worker` to launch PowerShell without allocating a console. Application windows remain visible on the test desktop. Older installations detach the worker from its own console after validation, so a terminal may still flash.
+
+To switch an existing installation, wait for the queue and managed desktop to finish, close the exit review window and back up the scheduled task definition and permissions. An authorized operator can run the command below from the new kit. Restoring the original action with `-WorkerHost Legacy` requires Windows PowerShell 5.1. Check the next probe for `workerConsole=none`. A value of `detached` indicates an existing console.
+
+~~~powershell
+& "$kit\scripts\runner\Update-Runner.ps1" -InstallRoot $runner -WorkerHost Windowless
+~~~
+
+## Uninstall
+
+To uninstall, wait for jobs to finish and run `& "$runner\Remove-RunnerTask.ps1"`. Results, snapshots and the installation directory are retained. Remove the Skill separately. On another PC, install the portable kit again and register a local worker and local snapshots.

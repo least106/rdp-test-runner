@@ -1,0 +1,86 @@
+# Run tests
+
+[Home](../README.en.md) · [Installation](installation.en.md) · [中文](usage.md)
+
+Set these variables in a fresh PowerShell session. Adjust the paths if needed.
+
+~~~powershell
+$codex = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+$kit = Join-Path $codex 'skills\rdp-test-runner'
+$entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
+$runner = if ($env:RDP_TEST_RUNNER_HOME) { $env:RDP_TEST_RUNNER_HOME } else { Join-Path $env:LOCALAPPDATA 'RdpTestRunner' }
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+~~~
+
+## Try the sample
+
+The [Win32 sample](../projects/desktop-sample/desktop-tests.json) needs a source checkout, Visual C++ Build Tools and the Windows SDK. Run this in the repository root after provisioning the worker.
+
+~~~powershell
+$dest = Join-Path $PWD ('.deps\sample-' + [guid]::NewGuid().ToString('N'))
+$manifest = .\projects\desktop-sample\New-Snapshot.ps1 -Destination $dest
+& "$runner\Register-Project.ps1" -Manifest $manifest -Submitter $user
+$job = & $entry -Action run -Project desktop-sample -Suite smoke -WaitSeconds 60 | ConvertFrom-Json
+$job | Select-Object id,state,exitCode,jobDirectory
+if ($job.state -eq 'passed') { .\tests\Confirm-DesktopResult.ps1 -JobDirectory $job.jobDirectory }
+~~~
+
+The smoke test clicks a button and verifies its screenshot. The `failure-evidence` suite deliberately fails after the click.
+
+## Register your own suite
+
+Prepare a dedicated snapshot containing the executable, dependencies and `desktop-tests.json`. Registration copies the **entire directory**. Keep credentials, source trees and private data out of it. A minimal manifest looks like this.
+
+~~~json
+{
+  "version": 1,
+  "project": "my-app",
+  "suites": {
+    "smoke": {
+      "executable": "bin/gui-test.exe",
+      "workingDirectory": ".",
+      "arguments": ["--smoke"],
+      "timeoutSeconds": 90,
+      "desktopProbe": true,
+      "artifacts": ["report.json"]
+    }
+  }
+}
+~~~
+
+Write the declared report under `RDP_TEST_OUTPUT`. Tests also receive `RDP_TEST_JOB_ID` and `RDP_TEST_SESSION_ID`. Use the same registration command as above, with `$manifest` pointing to your manifest. To verify a new build, finish pending jobs, register a fresh snapshot using `-Replace`, then submit with `-Manifest $manifest` instead of `-Project desktop-sample`. This checks the entire snapshot including binaries and dependencies.
+
+## Share one desktop across projects
+
+Use the same installation and Windows submitting account for all projects. The queue admits probes, runs, resumed tests, refreshes and integrated legacy dispatchers in FIFO order. Check `& $entry -Action queue` for position, project, suite and age. The first item may be waiting for an external lock. Separate installations or accounts retain mutual exclusion without shared ordering.
+
+For a new probe or run, generate a fresh `$key = [guid]::NewGuid().ToString('N')`, save it and pass `-RequestId $key -WaitSeconds 0`. If the client loses the reply, use `-Action wait -JobId $key` to follow that same ID. Repeating the same request with this ID does not dispatch again. The native CLI accepts `queue` and `--request-id`. A queued request can still run after a client timeout. Use `-Action cancel -JobId $key` to cancel your own queued job.
+
+Only contention starts a temporary hidden PowerShell coordinator. It exits after handoff. Waiting is limited to two hours, independent of test runtime. The dispatcher rechecks session ownership, snapshot and grant at the head. Lost coordinators fail pending requests without replay. The legacy submitter and refresh run synchronously in their original processes. A shared lock alone protects mutual exclusion. To join FIFO, legacy callers must [reserve their own turn](../skills/rdp-test-runner/references/setup.md#接入已有调度器) before taking the shared lock.
+
+### Protect the next test
+
+When an interactive run ends, the worker checks external processes first observed with a visible window during that run in the dedicated RDP. A non-minimized window that covers its monitor holds the handoff. For workloads that can stay busy in the background, set `"highLoadApps": ["Render.exe"]` on a suite with `"requiresInteraction": true`, or pass `-HighLoadApps 'Render.exe|Viewer.exe'` to an interactive run or resume with a dedicated session ID. The two lists are combined. Each accepts up to 16 distinct EXE names without paths or wildcards. A name can delay handoff but grants no exit rights.
+
+- `-Action queue` reports `paused`, `handoffBlocked` and `blockingApps`. An original job marked `blockedByApps` already has a result. Other tests wait even if you keep the app, ignore the question or decline UAC. Once all blocking instances have exited or been replaced, the queue advances in order unless paused. Unknown identity keeps the hold.
+- `-Action pause` stops new dispatches for this installation and submitting account. Running work finishes. The pause survives a new chat. No new desktop is created during a pause. `-Action resumeQueue` clears only that pause. The two-hour queue limit still applies.
+- `-Action resources` samples working set, busiest GPU engine percentage and dedicated GPU bytes for blocking instances on demand. Missing counters can be null. Pausing does not reclaim memory. Apps running before the test or without observable windows may be missed.
+- Close the apps on the test desktop or use the explicit exit review. Only with the operator's informed choice to keep the apps despite possible interference, use `-Action allowHandoff -JobId $originalId` from the original submitting session. This records one override, leaves the apps running and preserves a manual pause.
+
+## Retrieve results
+
+The Skill can wait for a job while Codex continues other work. Hosts with background notifications can deliver the result to the active turn. A finished turn stays closed. With PowerShell, the command returns the receipt directly.
+
+For one-time exit review, `& $entry -Action wait -JobId $id -Until review` now returns the original test's terminal result. Only ask about a fresh result with `reviewPending=true`. Bind either choice to its original ID and `exitReview.offerId`. An explicit keep choice uses `-Choice keep`. After requesting UAC, wait for `exitReview.reviewJobId`, then check `exitReview.state` and `cleanup.apps` on the original ID. A passing test alone cannot confirm an exit.
+
+~~~powershell
+& $entry -Action wait -JobId $job.id
+~~~
+
+- Add `-Until started` to receive a verified `running` state or an earlier terminal result. For `running`, wait again without that option for the final result.
+- The waiter listens for file events and rechecks every 15 seconds if no event arrives. A worker holding its job file can keep the job pending even when the observer lacks Task Scheduler access. Recovery still checks the scheduler before declaring a lost instance. Keep the same ID if the result cannot be verified.
+- Waiting defaults to 24 hours. A local deadline returns code 3 with `waitExpired=true`. The job can still run. Use `-Action status` for a single lookup or `-Action cancel` to request cancellation. Operator requests return immediately with code 4.
+
+Only `passed` with exit code 0 indicates success. Check `result.json`, the snapshot, `stdout.txt`, `stderr.txt` and `output` under `jobDirectory`. A suite timeout returns 124 and cancellation returns 125. Check `reason` and `error` for environment failures. Keep raw logs and screenshots out of public issues.
+
+For PowerShell without Codex, use `.\Install-Runner.ps1` from source and call `& "$runner\rdp-test.ps1" sessions`, `projects`, `probe` or `run --project desktop-sample --suite smoke`. The CLI and worker reject the caller session even for older manifests with `allowCurrent`. The default is `--desktop managed`. Use `--desktop existing` for an existing dedicated connection. Explicit `--desktop auto` keeps the earlier preference for an eligible external session.

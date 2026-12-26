@@ -34,7 +34,7 @@ try {
     Write-RdpJson "$lab\started.json" $start
     Write-RdpJson "$lab\$job.json" $request
     Write-RdpJson "$lab\project.json" @{name='project'}
-    Add-Type 'namespace RdpTest {public static class TestSessionApi { public static long LogonTime(int id) { return id*100; } }}'
+    function Get-RdpLogonTime([int]$Number) { $Number * 100 }
     function Get-IsolatedConsoleSessionId {11}
     function Get-RdpInputDesktop {'Default'}
     function Get-RdpStatus {$testStatus}
@@ -46,7 +46,7 @@ try {
     Add-Type -AssemblyName System.Runtime.Serialization
     $script:calls=0
     function Invoke-RdpLaunchUac([string]$Helper) {
-        Require ([Reflection.AssemblyName]::GetAssemblyName($Helper).Version -eq [version]'0.2.21.0') 'Missing launch helper.'
+        Require ([Reflection.AssemblyName]::GetAssemblyName($Helper).Version -eq [version]'0.3.0.0') 'Missing launch helper.'
         # Inspect its embedded immutable payload and validate both routes in memory.
         $asm=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($Helper))
         $data=$asm.GetType('RdpTest.Launch').GetField('Payload','NonPublic,Static').GetRawConstantValue()

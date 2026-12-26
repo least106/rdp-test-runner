@@ -54,6 +54,7 @@ function New-RunnerDirectory([string]$Path, [string[]]$Writers, [string]$InboxOw
 }
 
 New-RunnerDirectory $root @()
+New-RdpCoreBinary (Join-Path $root 'RdpCore.dll')
 New-RdpDesktopBinary (Join-Path $root 'RdpDesktop.exe')
 New-RdpDesktopBinary (Join-Path $root 'RdpCleanup.exe') -ExitReview
 New-RunnerDirectory (Join-Path $root 'probe') @()

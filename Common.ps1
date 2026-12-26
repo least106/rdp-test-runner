@@ -2,10 +2,10 @@
 # One allowlist for fresh installs, audited upgrades and portable packaging.
 # Only deploy source files. Worker state, registrations and logs stay on the PC.
 function Get-RdpRunnerFiles {
-    'Common.ps1','Session.ps1','AutoDesktop.ps1','DesktopHost.cs','HostMain.cs',
+    'Common.ps1','Session.ps1','Session.cs','Queue.cs','Dispatch.cs','AutoDesktop.ps1','DesktopHost.cs','HostMain.cs',
     'Set-ConsoleStartup.ps1','Set-AutoApproval.ps1','Restore-ConsoleStartup.cmd',
     'Worker.ps1','WorkerSupport.ps1','JobProcess.cs','ProcessActivity.cs','Launch.cs','ExitReview.cs',
-    'Queue.ps1','rdp-test.ps1','Register-Project.ps1','Remove-RunnerTask.ps1','probe\Test-Desktop.ps1'
+    'Queue.ps1','ExitChoices.ps1','rdp-test.ps1','Register-Project.ps1','Remove-RunnerTask.ps1','probe\Test-Desktop.ps1'
 }
 
 function Write-RdpJson {

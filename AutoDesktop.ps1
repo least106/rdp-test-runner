@@ -49,6 +49,12 @@ function New-RdpFrameworkImage {
     }
 }
 
+function New-RdpCoreBinary([string]$Destination) {
+    . "$PSScriptRoot\Session.ps1"
+    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.0.0")]'
+    New-RdpFrameworkImage -Destination $Destination -Sources (@($stamp) + @(Get-RdpCoreSources)) -Target library
+}
+
 function New-RdpDesktopBinary([string]$Destination,[switch]$ExitReview,[string]$LaunchPlan) {
     . "$PSScriptRoot\Session.ps1"
     if ($LaunchPlan -and ($ExitReview -or $LaunchPlan -cnotmatch '\A[A-Za-z0-9+/]+=*\z')) { throw 'Invalid launch payload.' }
@@ -116,7 +122,7 @@ function Get-RdpLaunchPlan($Config,$Identity,$Inbox,[string]$Id,[string]$Paths) 
     $registration=Join-Path $Config.registryRoot ($request.project+'.json')
     $plan=[ordered]@{
         id=$Id;sid=$sid;origin=$origin;session=$session;observer=$activity.rootPid
-        originTime=[RdpTest.TestSessionApi]::LogonTime($origin);sessionTime=[RdpTest.TestSessionApi]::LogonTime($session)
+        originTime=(Get-RdpLogonTime $origin);sessionTime=(Get-RdpLogonTime $session)
         observerTime=([DateTimeOffset]::Parse($activity.rootStartedAt)).UtcTicks
         folder=$folder;inbox=(Get-RdpLocalPath $Inbox -Directory);startHash=(Get-RdpFileDigest "$folder\started.json")
         requestHash=(Get-RdpFileDigest "$prefix.json");registrationFile=$registration;registrationHash=(Get-RdpFileDigest $registration)
@@ -238,36 +244,17 @@ function Initialize-RdpHost {
     }
 }
 
-function Enter-RdpLifecycle([int]$Milliseconds = 50000) {
-    # The viewer observes its own session mutex. Serialize inbox mutations
-    # from different sessions of this submitting account as well.
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $taken = @()
-    try {
-        foreach ($name in "Global\RdpTestRunner.Queue.$sid",'Local\RdpTestRunner.Lifecycle') {
-            $mutex = [Threading.Mutex]::new($false,$name)
-            try {
-                try { $ok = $mutex.WaitOne($Milliseconds) }
-                catch [Threading.AbandonedMutexException] { $ok = $true }
-                if (!$ok) {
-                    if ($Milliseconds) { throw 'Desktop lifecycle operation timed out.' }
-                    return
-                }
-                $taken += $mutex
-                $mutex = $null
-            } finally { if ($mutex) { $mutex.Dispose() } }
-        }
-        $gate = $taken
-        $taken = @()
-        return $gate
-    } finally { Exit-RdpLifecycle $taken }
+function Enter-RdpLifecycle([int]$Milliseconds = 50000,[switch]$QueueOnly) {
+    if (!('RdpTest.LifecycleGate' -as [type])) {
+        . "$PSScriptRoot\Session.ps1"
+        Initialize-IsolatedTestSessionApi
+    }
+    $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    [RdpTest.LifecycleGate]::Acquire($sid,$QueueOnly.IsPresent,$Milliseconds)
 }
 
 function Exit-RdpLifecycle($Gate) {
-    for ($i=$Gate.Count-1; $i -ge 0; $i--) {
-        $Gate[$i].ReleaseMutex()
-        $Gate[$i].Dispose()
-    }
+    if ($Gate) { $Gate.Dispose() }
 }
 
 function Get-RdpHostPath($Config, $Identity) {
@@ -392,22 +379,22 @@ function Start-RdpPrivateViewer($Config, $Identity, [switch]$Check, [string]$Che
     }
 }
 
-function Get-RdpSubmissionTarget($Config,$Identity,$Selection,[bool]$ExistingOnly,[bool]$ManagedOnly=$false) {
+function Get-RdpSubmissionTarget($Config,$Identity,$Selection,[bool]$ExistingOnly,[bool]$ManagedOnly=$false,$Lease=$null) {
     $rows = @(Get-IsolatedTestSessions)
     # Never replace an ambiguous, explicitly selected or unverifiable desktop.
-    $present = @($rows | Where-Object { $_.Id -gt 0 -and $_.Id -ne $Identity.Session -and
-        $_.State -eq 0 -and ($_.Error -or ($_.Protocol -eq 2 -and $_.UserSid -eq $Config.targetSid)) })
+    $candidates = @(ConvertTo-RdpSessionRows $rows)
+    $present = [RdpTest.SessionSelector]::HasDesktop($candidates, $Identity.Session, $Config.targetSid)
     $info = $null
     if ($ManagedOnly) {
         if ($ExistingOnly -or $Selection.SessionId -ne -1) { throw 'Invalid managed desktop selection.' }
         $info = Get-RdpDesktopInfo $Config $Identity
         if ($info.managed) {
             $Selection.SessionId = $info.childSessionId
-        } elseif ($present.Count -or $Identity.UserSid -ne $Config.targetSid) {
+        } elseif ($present -or $Identity.UserSid -ne $Config.targetSid) {
             throw 'Managed test desktop unavailable. Existing RDP sessions were left untouched.'
         }
     }
-    if (!$ExistingOnly -and $Selection.SessionId -eq -1 -and !$present.Count -and $Identity.UserSid -eq $Config.targetSid) {
+    if (!$ExistingOnly -and $Selection.SessionId -eq -1 -and !$present -and $Identity.UserSid -eq $Config.targetSid) {
         if (!$info) { $info = Get-RdpDesktopInfo $Config $Identity }
         if ($info.logonConflicts.Count) {
             throw "New login blocked to protect the console. Potential startup conflicts: $($info.logonConflicts -join ', '). Use a dedicated existing test desktop."
@@ -418,7 +405,15 @@ function Get-RdpSubmissionTarget($Config,$Identity,$Selection,[bool]$ExistingOnl
         if ($Config.stateRoot -and [IO.File]::Exists((Join-Path $Config.stateRoot "inbox\$($Identity.UserSid)\queue.pause.json"))) {
             throw 'Queue paused. Resume the queue before creating a new test desktop.'
         }
-        $made = Start-RdpPrivateViewer $Config $Identity
+        if ($Lease) {
+            $connection=@{}
+            $Lease.DuringConnection({ $connection.host=Start-RdpPrivateViewer $Config $Identity })
+            $made=$connection.host
+            if (!$made -or $made.session -le 0) { throw 'No desktop after connection.' }
+        } else {
+            # Older callers already hold both locks and pass no lease.
+            $made=Start-RdpPrivateViewer $Config $Identity
+        }
         $Selection.SessionId = $made.session
         $Selection.ConsoleSessionId = Get-IsolatedConsoleSessionId
         $rows = @(Get-IsolatedTestSessions)

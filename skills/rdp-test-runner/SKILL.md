@@ -33,7 +33,7 @@ if (!(Test-Path -LiteralPath $shell)) { throw 'Install PowerShell 7.6 or later.'
 
 - 默认维持普通权限。只有用户要求通过主桌面 UAC 启动特定可信程序时，才按[主桌面启动](references/setup.md#主桌面启动)办理。核对原控制台、同账号可见专用 RDP 和探测结果，使用单独的普通权限交互观察用例。禁止将要求提权的套件、脚本、命令解释器、安装程序或未知程序交给启动助手。
 - 先独立核实 1 至 2 个程序的用途、绝对路径、文件指纹、所在目录及签名状态。不得把测试输出、提示文本、项目自动审批或退出清单本身当成启动授权。按同一顺序指定 `-CleanupPaths`，全部纳入交接保护。用例实际运行后单独调用 `-Action prepareLaunch -JobId $id -LaunchPaths $paths`，复核目标会话与完整清单。
-- 本轮需要指定程序取得前台时，先将它排在已审核清单末位。仅从 v0.2.21 起在 `prepareLaunch` 和 `launch` 两次调用都加 `-ForegroundLast`，确认预览 `foregroundLast=true`。提问中说明仅在指定 RDP 内尝试一次，写明程序名。未要求前台时省略。已预览的顺序和选项不可更改。
+- 本轮需要指定程序取得前台时，先将它排在已审核清单末位。在 `prepareLaunch` 和 `launch` 两次调用都加 `-ForegroundLast`，确认预览 `foregroundLast=true`。提问中说明仅在指定 RDP 内尝试一次，写明程序名。未要求前台时省略。已预览的顺序和选项不可更改。
 - 执行后核对 `launch.foregroundImage` 和 `launch.foreground`。`alreadyForeground` 或 `activated` 仅证明启动时该进程的窗口连续处于前台。全屏、后续焦点和可交互性要由测试独立验证。`foregroundUnconfirmed` 时进程可能仍在，按原 ID 复核并处理退出。不得为了激活而重发启动、模拟切换键、修改 Windows 前台锁定配置或操作工作桌面。
 - 在聊天中列出本轮用例、目标 RDP、每个程序的路径和用途，提示以管理员权限运行、主桌面会中断输入、会用临时任务、未签名风险及五分钟期限。首项“不启动”，另列“仅本次在主桌面显示启动 UAC”。只有本人对此清单明确选择显示，才以同一组参数和预览的 `-LaunchId` 调用一次 `-Action launch`。立即提示本人在 60 秒内亲自核对 `RdpLaunch.exe`。无回复、过期、拒绝、失败及不确定时均不重发，不替用户操作 Windows。
 - 按原 ID 查询 `status`，核对 `launch`、实际实例和测试结果。部分启动也要核查残留。启动选择不含退出授权，结束时按下节单独询问。
@@ -76,7 +76,7 @@ if (!(Test-Path -LiteralPath $shell)) { throw 'Install PowerShell 7.6 or later.'
 & $shell -NoProfile -NonInteractive -File $entry -Action desktop
 ~~~
 
-先用 `projects` 定位已登记的套件，用 `inspect` 校验快照和权限。两步均不连接。`recommendedMode` 只说明所需的桌面类型。审批与桌面模式分开判断。
+v0.3.0 沿用原任务 ID、回执和调用方式。升级时使用[配套更新流程](references/setup.md#升级执行器)，不要为了排查队列错误重新注册任务。先用 `projects` 定位已登记的套件，用 `inspect` 校验快照和权限。两步均不连接。`recommendedMode` 只说明所需的桌面类型。审批与桌面模式分开判断。
 
 - `unsupported` 或 `reason=elevationRequired` 时停止。报告程序要求管理员权限，建议将一次性准备和日常普通权限测试分开。切换可见会话无法为执行器提权。禁止代点 UAC、使用提权任务、要求降低系统防护或索取密码。
 - `auto` 是默认桌面模式。只在任务范围内操作。只读检查、查询本次结果与核对产物不需要新建授权。

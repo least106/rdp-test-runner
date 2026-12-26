@@ -46,7 +46,7 @@ try {
     foreach ($dir in $source, $install, $config.registryRoot, $config.snapshotRoot, $inbox, (Join-Path $config.stateRoot 'jobs')) {
         [void][IO.Directory]::CreateDirectory($dir)
     }
-    foreach ($scriptName in @('Common.ps1','Session.ps1','AutoDesktop.ps1','DesktopHost.cs','Register-Project.ps1','Queue.ps1','rdp-test.ps1')) {
+    foreach ($scriptName in @('Common.ps1','Session.ps1','Session.cs','Queue.cs','Dispatch.cs','AutoDesktop.ps1','DesktopHost.cs','Register-Project.ps1','Queue.ps1','ExitChoices.ps1','rdp-test.ps1')) {
         [IO.File]::Copy((Join-Path $runner $scriptName), (Join-Path $install $scriptName))
     }
     Write-RdpJson (Join-Path $install 'runner.json') $config

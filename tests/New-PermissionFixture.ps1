@@ -21,7 +21,7 @@ $compiler = Join-Path (Get-RdpFrameworkDirectory) 'csc.exe'
 '@)
 & $compiler /nologo /target:winexe "/win32manifest:$root\Sample.manifest" "/out:$root\RequiresAdmin.exe" "$root\Sample.cs"
 if ($LASTEXITCODE) { throw 'Unable to build administrator test executable.' }
-foreach ($file in 'JobProcess.cs','WorkerSupport.ps1','Session.ps1') {
+foreach ($file in 'JobProcess.cs','WorkerSupport.ps1','Session.ps1','Session.cs','Queue.cs','Dispatch.cs') {
     [IO.File]::Copy("$runner\$file","$root\$file")
 }
 # Negative integration test. Use the exact limited CreateProcess path and
