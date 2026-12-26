@@ -40,7 +40,7 @@ Run only trusted, silent tests. Sessions under one account share file permission
 | Task | Guide |
 | --- | --- |
 | Create or reuse a desktop | [Connection options](docs/installation.en.md#automatic-desktops) |
-| Choose startup apps to skip on managed desktops | [Startup and recovery](docs/installation.en.md#startup-manager) |
+| Review observed startup apps, memory and restrictions, then choose which to skip | [Startup manager and recovery](docs/installation.en.md#startup-manager) |
 | Try the sample or inspect a result | [Usage](docs/usage.en.md) |
 | Share a desktop or handle a fullscreen app | [Queue and handoff](docs/usage.en.md#share-one-desktop-across-projects) |
 | Approve a suite, launch or clean up apps | [Permissions and consent](docs/security.en.md) |

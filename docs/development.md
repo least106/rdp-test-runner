@@ -21,6 +21,8 @@
 
 StartupManager.cs 提供按需界面，StartupStore.cs 和 StartupPolicy.cs 分别负责原始入口、恢复和准入。StartupFilter.cs 只接收已登记入口的内容摘要。回归用内存模拟 Run 项、临时快捷方式和独立的非输入桌面。
 
+StartupObservation.cs 由连接器采样，管理器只读展示。仅处理通过归属校验的自动登录，前 12 秒按连接器约 400 毫秒的轮询间隔采样，随后约每 2 秒一次，约 45 秒后停止。同路径的并发实例先合计工作集，再求各采样中的最大值。仅保留最近一次登录的摘要，按登录时间和会话号与连接器回执匹配。任何一项诊断失败均不改变授权、队列、空闲计时或注销判断。
+
 ## 打包
 
 在源码根目录运行 `.\Install-Skill.ps1 -PackagePath .\rdp-test-runner.zip` 构建便携包。打包只收录指定的运行脚本、说明和许可证。
@@ -34,7 +36,7 @@ $shell = Join-Path $PSHOME 'pwsh.exe'
 if (!(Test-Path -LiteralPath $shell)) { $shell = Join-Path $PSHOME 'powershell.exe' }
 foreach ($name in 'Core','Queue','Worker','Launch','ExitReview','JobProcess','Upgrade','Skill',
     'Registration','Assistance','AutoApproval','AutoDesktop','DesktopHost','DesktopResult','StatusRecovery','ConsoleStartup',
-    'PicPickStartup','StartupDiagnostics','StartupPolicy','StartupStore','StartupManagerUI') {
+    'PicPickStartup','StartupDiagnostics','StartupPolicy','StartupStore','StartupManagerUI','StartupObservation') {
     & $shell -NoProfile -NonInteractive -File ".\tests\Test-$name.ps1"
     if ($LASTEXITCODE) { throw "Failed $name" }
 }

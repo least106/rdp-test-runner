@@ -49,6 +49,10 @@ $probeKey = [guid]::NewGuid().ToString('N')
 
 ### 自启动管理器
 
+从 `desktop.lifecycle` 判断桌面状态。优先告知用户“使用中 / 正在注销 / 已注销 / 外部连接 / 待核实”，会话号只用于定位，不能由编号递增推断残留。仅在 `cleanup.verified=true` 时报告该次自动登录的会话已消失、连接器退出且残留为零。外部会话存在时不要把上次结果归给它。
+
+管理器默认隐藏已禁用项。仅在自动桌面就绪后的约 45 秒内采样，标出会话和采样时间，注销后显示历史。工作集含共享页，短暂运行项显示采样峰值。不要把同名进程当作路径确认，也不要把未观察到当作已跳过。
+
 启动项由用户本人选择。只读检查可用执行器目录的 `Get-StartupDiagnostics.ps1 -Name picpick,explorer -Json`。仅 `scope=managed` 含本次登录的进程数据。来源按名称匹配，留意 `partialSources`。只有 `skipRecorded=true` 才能确认同名程序至少有一次自启动被跳过。
 
 用户需要调整时，提供安装目录下 `StartupManager.exe` 的路径，由本人核对勾选并保存。AI 不修改名单、不代操作窗口、不绕过受保护行。只支持当前用户的普通 Run 项和标准快捷方式。旧 PicPick 规则仍然有效，可手动恢复后重新勾选。移动或卸载前请本人在管理器里全部恢复，或使用 `Restore-Startup.cmd`。备份留在本机。
@@ -78,7 +82,7 @@ Set-Location (Join-Path $env:LOCALAPPDATA 'RdpTestRunner')
 
 等所有任务结束、自动桌面释放，关闭退出授权窗口并备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，默认保留原计划任务、项目和历史结果。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.21 及 v0.3.0 升级。
 
-先更新执行器，再替换 Skill。v0.3.3 会在安装目录生成 `RdpCore.dll`。它负责会话筛选、队列和调度。安装后保留现有项目、历史结果、授权及计划任务。旧 PowerShell 窗口如已加载过调度代码，请关闭后用新进程调用。
+先更新执行器，再替换 Skill。v0.3.4 会在安装目录生成 `RdpCore.dll`。它负责会话筛选、队列和调度。安装后保留现有项目、历史结果、授权及计划任务。旧 PowerShell 窗口如已加载过调度代码，请关闭后用新进程调用。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -86,7 +90,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.3.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.4.0') { throw "Unexpected version of $name" }
 }
 & .\scripts\Invoke-RdpTest.ps1 -Action desktop -InstallRoot $runner
 ~~~

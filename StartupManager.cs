@@ -14,6 +14,9 @@ namespace RdpTest {
         readonly DataGridView grid = new DataGridView();
         readonly ComboBox scope = new ComboBox();
         readonly TextBox search = new TextBox();
+        readonly CheckBox showDisabled = new CheckBox();
+        readonly Label observation = Caption("");
+        readonly TextBox path = new TextBox();
         readonly Label summary = new Label();
         readonly Button refresh, save, restore, restoreAll;
         readonly Color accent = SystemInformation.HighContrast ? SystemColors.Highlight : Color.FromArgb(0,102,110);
@@ -49,12 +52,12 @@ namespace RdpTest {
             Font = SystemFonts.MessageBoxFont;
             BackColor = SystemColors.Window;
             ForeColor = SystemColors.WindowText;
-            ClientSize = new Size(988,594);
-            MinimumSize = new Size(760,420);
+            ClientSize = new Size(1056,636);
+            MinimumSize = new Size(760,480);
             StartPosition = FormStartPosition.CenterScreen;
-            var body = new TableLayoutPanel { Dock=DockStyle.Fill, Padding=new Padding(20,16,20,16), ColumnCount=1, RowCount=5 };
+            var body = new TableLayoutPanel { Dock=DockStyle.Fill, Padding=new Padding(20,16,20,16), ColumnCount=1, RowCount=7 };
             body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-            for (int i=0; i<5; ++i) body.RowStyles.Add(i==3 ? new RowStyle(SizeType.Percent,100) : new RowStyle(SizeType.AutoSize));
+            for (int i=0; i<body.RowCount; ++i) body.RowStyles.Add(i==4 ? new RowStyle(SizeType.Percent,100) : new RowStyle(SizeType.AutoSize));
             var title = Caption(T("测试桌面的自启动程序","Startup apps on test desktops"));
             title.Font = new Font(Font.FontFamily,16,FontStyle.Bold);
             body.Controls.Add(title,0,0);
@@ -63,14 +66,14 @@ namespace RdpTest {
             note.ForeColor = muted;
             body.Controls.Add(note,0,1);
 
-            var tools = Strip(3);
-            tools.Margin = new Padding(0,14,0,12);
+            var tools = Strip(4);
+            tools.Margin = new Padding(0,12,0,4);
             var find = Strip(2);
             find.ColumnStyles[0].SizeType = SizeType.AutoSize;
             find.ColumnStyles[1].SizeType = SizeType.Percent;
             find.ColumnStyles[1].Width = 100;
             search.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-            search.AccessibleName = T("搜索程序或路径","Search app or path");
+            search.AccessibleName = T("搜索程序、路径、运行状态或原因","Search app, path, activity or reason");
             find.Controls.Add(Caption(T("搜索(&F)","&Find")),0,0);
             find.Controls.Add(search,1,0);
             tools.Controls.Add(find,0,0);
@@ -78,18 +81,35 @@ namespace RdpTest {
             scope.AccessibleName = T("筛选启动项","Show startup items");
             scope.Width = 146;
             scope.Anchor = AnchorStyles.Left;
-            scope.Items.AddRange(new object[] { T("全部启动项","All items"), T("可设置","Configurable"),
-                T("已设为跳过","Skip configured"), T("受保护","Protected") });
+            scope.Items.AddRange(new object[] { T("全部类型","All types"), T("可设置","Configurable"),
+                T("已设为跳过","Skip configured"), T("只读","Read only") });
             scope.SelectedIndex = 0;
             tools.Controls.Add(scope,1,0);
+            showDisabled.AutoSize=true;
+            showDisabled.Anchor=AnchorStyles.Left;
+            showDisabled.Margin=new Padding(10,0,8,0);
+            tools.Controls.Add(showDisabled,2,0);
             refresh = Command(T("刷新 (F5)","Refresh (F5)"));
-            tools.Controls.Add(refresh,2,0);
+            tools.Controls.Add(refresh,3,0);
             body.Controls.Add(tools,0,2);
+            observation.ForeColor = muted;
+            observation.UseMnemonic = false;
+            observation.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            observation.Margin = new Padding(0,6,0,8);
+            body.Controls.Add(observation,0,3);
             ConfigureGrid();
-            body.Controls.Add(grid,0,3);
+            body.Controls.Add(grid,0,4);
+            path.ReadOnly = true;
+            path.BorderStyle = BorderStyle.None;
+            path.BackColor = SystemColors.Window;
+            path.ForeColor = muted;
+            path.AccessibleName = T("所选程序的路径","Selected application path");
+            path.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            path.Margin = new Padding(0,8,0,0);
+            body.Controls.Add(path,0,5);
 
             var bar = Strip(4);
-            bar.Margin = new Padding(0,14,0,0);
+            bar.Margin = new Padding(0,8,0,0);
             summary.Anchor = AnchorStyles.Left | AnchorStyles.Right;
             summary.AutoEllipsis = true;
             summary.TextAlign = System.Drawing.ContentAlignment.MiddleLeft;
@@ -105,12 +125,13 @@ namespace RdpTest {
             bar.Controls.Add(restore,1,0);
             bar.Controls.Add(restoreAll,2,0);
             bar.Controls.Add(save,3,0);
-            body.Controls.Add(bar,0,4);
+            body.Controls.Add(bar,0,6);
             Controls.Add(body);
             ResumeLayout(true);
 
             search.TextChanged += delegate { ShowItems(); };
             scope.SelectedIndexChanged += delegate { ShowItems(); };
+            showDisabled.CheckedChanged += delegate { ShowItems(); };
             refresh.Click += delegate { if (Discard()) Run(new StartupItem[0]); };
             save.Click += delegate { Confirm(items.Where(x => edits.Contains(x)).ToArray(),false); };
             restore.Click += delegate { Confirm(grid.SelectedRows.Cast<DataGridViewRow>()
@@ -149,15 +170,19 @@ namespace RdpTest {
             }
             grid.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText=T("跳过","Skip"),
                 AutoSizeMode=DataGridViewAutoSizeColumnMode.ColumnHeader });
-            foreach (string title in new[] {T("程序","Application"),T("来源","Source"),T("状态 / 保护原因","Status or protection reason"),T("路径","Path")}) {
+            foreach (string title in new[] {T("程序","Application"),T("来源","Source"),T("运行状态","Activity"),
+                    T("工作集","Working set"),T("设置与限制原因","Rule or restriction")}) {
                 grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText=title, ReadOnly=true,
                     AutoSizeMode=DataGridViewAutoSizeColumnMode.Fill, SortMode=DataGridViewColumnSortMode.NotSortable });
             }
-            grid.Columns[1].FillWeight=21;
-            grid.Columns[2].FillWeight=15;
-            grid.Columns[3].FillWeight=30;
-            grid.Columns[4].FillWeight=34;
-            grid.Columns[3].DefaultCellStyle.WrapMode=DataGridViewTriState.True;
+            grid.Columns[1].FillWeight=23;
+            grid.Columns[2].FillWeight=12;
+            grid.Columns[3].FillWeight=14;
+            grid.Columns[4].FillWeight=16;
+            grid.Columns[5].FillWeight=35;
+            grid.Columns[4].DefaultCellStyle.Alignment=DataGridViewContentAlignment.MiddleRight;
+            grid.Columns[4].HeaderCell.Style.Alignment=DataGridViewContentAlignment.MiddleRight;
+            grid.DefaultCellStyle.WrapMode=DataGridViewTriState.True;
             grid.AutoSizeRowsMode=DataGridViewAutoSizeRowsMode.DisplayedCellsExceptHeaders;
             grid.CellPainting += PaintProtected;
             grid.CellMouseClick += delegate(object sender, DataGridViewCellMouseEventArgs e) {
@@ -172,7 +197,9 @@ namespace RdpTest {
             grid.SelectionChanged += delegate { if (restore!=null) Actions(); };
         }
 
-        static bool Editable(StartupItem x) { return x.Enabled ? x.CanRestore : x.CanFilter; }
+        static bool Editable(StartupItem x) { return x.Enabled ? x.CanRestore : !x.Disabled && x.CanFilter; }
+        // Recovery must stay discoverable even if Windows disabled the original login item.
+        static bool HiddenByDefault(StartupItem x) { return x.Disabled && !x.Enabled && !x.CanRestore && !x.Unresolved; }
         static string SourceName(StartupItem x) {
             if (x.Source=="Startup") return T("启动文件夹","Startup folder");
             if (x.Source=="Run") return T("用户登录项","User Run");
@@ -194,10 +221,11 @@ namespace RdpTest {
             bool changed=edits.Contains(x);
             row.Cells[0].Value = changed != x.Enabled;
             string text = changed ? (x.Enabled ? T("待恢复","Will restore") : T("待跳过","Will skip")) :
-                !Editable(x) ? T("受保护","Protected") : x.Enabled ? T("已设为跳过","Skip configured") : T("正常启动","Normal startup");
-            if (!String.IsNullOrEmpty(x.Reason)) text+=" · "+x.Reason;
-            row.Cells[3].Value=text;
-            row.Cells[3].Style.ForeColor = changed || x.Enabled ? accent : muted;
+                x.Enabled ? T("已设为跳过","Skip configured") : Editable(x) ? T("正常启动","Normal startup") : "";
+            if (!String.IsNullOrEmpty(x.Reason)) text+=(text.Length==0 ? "" : " · ")+x.Reason;
+            if (text.Length==0) text=x.Disabled ? T("已禁用","Disabled") : T("只读","Read only");
+            row.Cells[5].Value=row.Cells[5].ToolTipText=text;
+            row.Cells[5].Style.ForeColor = changed || x.Enabled ? accent : muted;
         }
         void Toggle(DataGridViewRow row) {
             var x=(StartupItem)row.Tag;
@@ -212,10 +240,13 @@ namespace RdpTest {
             try {
                 grid.Rows.Clear();
                 foreach (var x in items) {
+                    if (!showDisabled.Checked && HiddenByDefault(x)) continue;
                     if ((scope.SelectedIndex==1 && !Editable(x)) || (scope.SelectedIndex==2 && !x.Enabled) ||
                         (scope.SelectedIndex==3 && Editable(x))) continue;
-                    if ((x.Name+"\n"+x.Path+"\n"+x.Reason+"\n"+SourceName(x)).IndexOf(term,StringComparison.CurrentCultureIgnoreCase)<0) continue;
-                    var row = grid.Rows[grid.Rows.Add(x.Enabled,x.Name,SourceName(x),"",x.Path)];
+                    if ((x.Name+"\n"+x.Path+"\n"+x.Reason+"\n"+SourceName(x)+"\n"+x.Activity).IndexOf(term,StringComparison.CurrentCultureIgnoreCase)<0) continue;
+                    var row = grid.Rows[grid.Rows.Add(x.Enabled,x.Name,SourceName(x),
+                        String.IsNullOrEmpty(x.Activity) ? "—" : x.Activity,String.IsNullOrEmpty(x.Memory) ? "—" : x.Memory,"")];
+                    row.Cells[1].ToolTipText=String.IsNullOrEmpty(x.Path) ? x.Name : x.Name+Environment.NewLine+x.Path;
                     row.Tag=x;
                     Describe(row);
                 }
@@ -224,10 +255,14 @@ namespace RdpTest {
             Actions();
         }
         void Actions() {
+            var selected=grid.SelectedRows.Count==1 ? grid.SelectedRows[0].Tag as StartupItem : null;
+            path.Text=selected==null ? T("选中一项查看程序路径","Select an entry to see its path") :
+                String.IsNullOrEmpty(selected.Path) ? T("未能确认程序路径","Path unavailable") : selected.Path;
             save.Enabled = !busy && edits.Count>0;
             save.BackColor = save.Enabled ? accent : SystemColors.Control;
-            restoreAll.Enabled = !busy && edits.Count==0 && items.Any(x => x.CanRestore);
-            restore.Enabled = restoreAll.Enabled && grid.SelectedRows.Cast<DataGridViewRow>().Any(r => r.Tag is StartupItem && ((StartupItem)r.Tag).CanRestore);
+            bool canRestore=!busy && edits.Count==0;
+            restoreAll.Enabled = canRestore && !items.Any(x=>x.Unresolved) && items.Any(x => x.CanRestore);
+            restore.Enabled = canRestore && grid.SelectedRows.Cast<DataGridViewRow>().Any(r => r.Tag is StartupItem && ((StartupItem)r.Tag).CanRestore);
             if (!busy) summary.Text = string.Format(T("显示 {0}/{1}  ·  待保存 {2}","Showing {0}/{1}  ·  {2} pending"),
                 grid.Rows.Count,items.Count,edits.Count);
         }
@@ -279,7 +314,7 @@ namespace RdpTest {
         }
         void Run(StartupItem[] plan, bool restoring = false) {
             busy=true;
-            refresh.Enabled=scope.Enabled=grid.Enabled=search.Enabled=false;
+            refresh.Enabled=scope.Enabled=grid.Enabled=search.Enabled=showDisabled.Enabled=false;
             summary.Text=plan.Length==0 ? T("正在读取启动项…","Reading startup entries…") : T("正在应用更改…","Applying changes…");
             Actions();
             // Shortcut handling needs STA. Read back the effective state even after a partial failure.
@@ -292,9 +327,11 @@ namespace RdpTest {
                     } catch (Exception err) { failures.Add(x.Name+" · "+err.Message); }
                 }
                 var rows = new List<StartupItem>();
+                string note=null;
                 try {
                     rows=store.List().OrderByDescending(x => x.Enabled).ThenByDescending(Editable)
                         .ThenBy(x => x.Name,StringComparer.CurrentCultureIgnoreCase).ToList();
+                    note=store.ObservationNote;
                 } catch (Exception err) { failures.Add(err.Message); }
                 if (!IsHandleCreated || IsDisposed) return;
                 try {
@@ -302,7 +339,14 @@ namespace RdpTest {
                         items=rows;
                         edits.Clear();
                         busy=false;
-                        refresh.Enabled=scope.Enabled=grid.Enabled=search.Enabled=true;
+                        int hidden=items.Count(HiddenByDefault);
+                        showDisabled.Text=String.Format(T("显示已禁用(&D) ({0})","Show &disabled ({0})"),hidden);
+                        observation.Text=String.IsNullOrEmpty(note) ?
+                            T("暂无自动测试桌面采样。破折号表示没有可用数据。","No test desktop sample. Dashes indicate missing data.") : note;
+                        if (items.Any(x=>x.Unresolved))
+                            observation.Text+=Environment.NewLine+T("部分备份或入口异常。请保留安装目录，逐项恢复可用的启动项。",
+                                "Some backups or entries are unavailable. Keep the installation and restore valid entries individually.");
+                        refresh.Enabled=scope.Enabled=grid.Enabled=search.Enabled=showDisabled.Enabled=true;
                         ShowItems();
                         if (failures.Count>0) MessageBox.Show(this,String.Join(Environment.NewLine, failures.Take(8)),
                             T("部分操作未完成，请核对当前状态","Some operations failed. Check the current state."),

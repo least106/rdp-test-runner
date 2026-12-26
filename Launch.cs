@@ -15,7 +15,7 @@ using System.Security.Principal;
 using System.Threading;
 using System.Windows.Automation;
 
-[assembly: AssemblyVersion("0.3.3.0")]
+[assembly: AssemblyVersion("0.3.4.0")]
 [assembly: AssemblyTitle("RdpLaunch")]
 namespace RdpTest {
     [DataContract]

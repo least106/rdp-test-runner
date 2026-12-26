@@ -48,9 +48,19 @@ Only managed connections request the minimal shell. `diagnostics.shellEvidence` 
 
 After Windows accepts sign-out, `desktop.release.state` becomes `pending`. The viewer waits up to 18 seconds and exits. Later `-Action desktop` calls recheck the original logon without signing it out again. Wait for `released` and `canCreate`. A reused session ID gives `replaced`, missing evidence gives `unknown`, and a failed request gives `error`. Leave other connections alone.
 
+Windows can increment or reuse session IDs. Read `lifecycle` in `-Action desktop`. After sign-out, `cleanup.verified=true` confirms that the previous managed session is absent, its viewer is gone and its process count is zero. Missing evidence gives an unknown result. An external desktop can coexist with a cleanup report for the last managed desktop.
+
 ## Startup manager
 
 Open `StartupManager.exe` in the worker installation as a normal user on your work desktop. Nothing is selected on a new installation. Check the entries to skip on automatic test desktops, review their paths and choose **Save changes**. Confirm the list. Uncheck to restore, or select rows and use the restore button.
+
+The manager hides known disabled entries by default. Choose **Show disabled** to include them. Uncertain entries and rules that need recovery stay visible. Save any pending changes before refreshing with F5.
+
+- Only the runner's own viewer samples startup activity for about 45 seconds after the desktop becomes ready. Review the last sample time and desktop status even after sign-out. Manual RDP and the console are excluded.
+- **Sustained** means continuously observed for at least 10 seconds at the last sample. **Brief run** means the app disappeared with less than 5 seconds between its first and last sightings. **Skipped** requires a matching receipt. Short or delayed launches can escape detection.
+- Working sets include shared pages and sum simultaneous instances by image path. The manager shows the latest sample for apps still present and an observed peak for those that disappeared. Name-only matches are uncertain. Samples cannot prove which entry caused a launch or predict memory savings.
+- Process Lasso's GUI and session agent are listed separately. Scheduled tasks stay read-only. Hardware and argument checks still protect Razer utilities.
+- The local file `state\desktops\startup.json` retains only the latest summary with session and timing information, hashed image identifiers and working sets. It contains no raw paths, titles or command lines. It never authorizes an action and can be removed after sign-out.
 
 - Supports enabled current-user `Run` strings and ordinary personal Startup folder shortcuts. Eligible entries point directly to local desktop apps with offline-verifiable signatures, matching product metadata, ordinary privilege manifests and simple switches or no arguments. Scripts, elevated apps, system components, security tools, drivers, input services, hardware controllers and uncertain entries stay read-only. Check the publisher and path because metadata cannot establish every application's purpose.
 - Original commands and shortcut bytes are backed up before replacement. One short-lived `StartupFilter.exe` handles selected entries at logon. A skip requires the matching account, session, logon time, live viewer and unchanged application. Console, manual RDP and uncertain sessions retain normal startup. Existing processes keep running.
@@ -77,7 +87,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.3.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.4.0') { throw "Unexpected version of $name" }
 }
 ~~~
 

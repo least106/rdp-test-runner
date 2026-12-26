@@ -79,9 +79,19 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 
 Windows 接受注销后，`desktop.release.state` 先为 `pending`。18 秒内未完成时，连接器退出，后续 `-Action desktop` 只读复核。等到 `released` 并确认 `canCreate` 后再新建。`replaced` 表示原会话号已换成其他登录，`unknown` 表示证据不足，`error` 表示请求失败。不要重发注销或接管其他连接。
 
+Windows 分配的会话号可能递增或被重复使用。查看 `-Action desktop` 的 `lifecycle` 判断当前状态。最近一次自动桌面已注销时，`cleanup.verified=true` 表示复核时旧会话已消失、连接器已退出、旧会话进程数为零。资料不足时显示未知。手动连接显示 `external`，此时 `cleanup` 如有值仍对应之前的自动桌面。
+
 ## 自启动管理器
 
 在工作桌面用普通权限打开安装目录的 `StartupManager.exe`。新装默认不选任何程序。勾选想在自动测试桌面跳过的程序，核对路径后点“保存并应用”，确认变更清单。取消勾选可以恢复。选中行后也可单独恢复，搜索和筛选不会丢掉尚未保存的勾选。
+
+默认隐藏有明确禁用标记的入口，可勾选“显示已禁用”。无法判断的条目和需要恢复的规则仍然可见。按 F5 刷新前先保存希望保留的选择。
+
+- 只有执行器自动创建的桌面会采样。连接器在就绪后约 45 秒内采集，保留最近一次登录的摘要。标题显示状态与采样时间。注销后仍可回看。工作桌面和手动连接不采样。
+- “持续运行”指末次采样时已连续观察到至少 10 秒。“短暂运行”表示末次未再看到，首次至末次观察间隔不足 5 秒。仅在确认本次跳过回执后显示“已跳过”。未观察到的程序可能在采样间隔内运行过，也可能延迟启动。
+- 工作集按程序路径合计，含共享页。仍在运行时取末次样本，已消失时标出采样峰值。路径无法核实时“同名进程”仅供参考。采样不能证明入口触发了进程，工作集也不能直接换算为可节省内存。
+- Process Lasso 的管理界面与会话代理分开显示，计划任务仍只读。雷蛇外设组件同时受硬件和参数检查保护。不通过修改提权任务或关闭进程来过滤它们。
+- `state\desktops\startup.json` 仅在本机保存会话和时间、映像路径或文件名摘要、工作集等统计，不保存原始路径、窗口标题或命令行。该文件不参与授权，可在自动桌面空闲注销后删除。
 
 - 仅支持当前用户已启用的标准 `Run` 字符串和个人启动文件夹内的普通 `.lnk`。目标须为本地普通 GUI 应用，有可离线验证的签名、匹配的文件信息和普通权限清单。只接受无参数或简单开关。脚本、提权程序、系统、安全、驱动、输入法和硬件控制相关程序会受保护。无法确定的条目只读。程序用途无法完全靠文件信息判断，请核对发布者和路径。
 - 修改前分别备份原命令或快捷方式原始字节。选中项由同一个 `StartupFilter.exe` 在登录时按需处理。仅在账号、会话、登录时间、运行中的连接器及程序文件都匹配时才跳过。工作桌面、手动 RDP 或无法确认会话归属时按原方式启动。已经运行的程序保持原状。不会为追赶启动顺序而结束进程。
@@ -108,11 +118,11 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.3.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.4.0') { throw "Unexpected version of $name" }
 }
 ~~~
 
-五项版本均应为 `0.3.3.0`。将旧 Skill 备份到技能目录以外，把新解压的 `rdp-test-runner` 放到原位置。使用新 PowerShell 进程和新的 Codex 对话。无需重新登记项目或重建计划任务。升级脚本先检查原文件，遇到自定义修改会停止。若报告回滚未完成，保留提示中的备份目录，核对后再继续。
+五项版本均应为 `0.3.4.0`。将旧 Skill 备份到技能目录以外，把新解压的 `rdp-test-runner` 放到原位置。使用新 PowerShell 进程和新的 Codex 对话。无需重新登记项目或重建计划任务。升级脚本先检查原文件，遇到自定义修改会停止。若报告回滚未完成，保留提示中的备份目录，核对后再继续。
 
 ### 无控制台执行器
 

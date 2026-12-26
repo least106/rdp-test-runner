@@ -18,17 +18,22 @@ using System.Windows.Forms;
 using RdpTest;
 namespace RdpTest {
     class StartupWindow : Form { public StartupWindow(StartupStore s){} }
+    static class StartupObservation {
+        public static string Describe(string root,List<StartupItem> rows) {return "";}
+    }
     static class StartupPolicy {
+        public static readonly System.Text.RegularExpressions.Regex CommandHost=new System.Text.RegularExpressions.Regex(@"^cmd\.exe$");
+        public static string Category(string identity) {return identity.Contains("driver") ? "hardware" : null;}
         public static string BlockReason(string name,string exe,string args) {
             return name=="Protected" || !File.Exists(exe) ? "protected" : null;
         }
     }
     class FakeSources : StartupSources {
         public string folder;
-        public bool enabled=true;
+        public StartupState state=StartupState.Allowed;
         public Dictionary<string,string> values=new Dictionary<string,string>();
         public override string Folder { get {return folder;} }
-        public override bool Approved(string source,string name) { return enabled; }
+        public override StartupState State(string source,string name) { return state; }
         public override Dictionary<string,string> Run() {return values;}
         public override void Inventory(List<StartupItem> rows) {rows.Add(StartupStore.Locked("driver","protected"));}
         public override void Change(string name,string expected,string command) {
@@ -64,9 +69,34 @@ class Checks {
             Reject(()=>store.MigratePicPick());
             var sample=pick("Example");
             Need(sample.CanFilter && !sample.Enabled,"Cannot select fixture");
-            provider.enabled=false;
+            var disabled=new byte[12]; disabled[0]=3;
+            Need(StartupSources.Decode(disabled)==StartupState.Disabled && StartupSources.Decode(null)==StartupState.Allowed,"Approval flags");
+            disabled[0]=2;
+            Need(StartupSources.Decode(disabled)==StartupState.Allowed,"Approval");
+            disabled[0]=7;
+            foreach (object raw in new object[]{"3",disabled,new byte[1],new byte[]{3,0,0,0}})
+                Need(StartupSources.Decode(raw)==StartupState.Unknown,"Unknown state hidden");
+            var machine=StartupStore.Locked("driver","Machine Run",app,StartupState.Disabled);
+            Need(machine.Disabled && !machine.CanFilter && machine.Path==app && machine.Reason.Contains("hardware"),"Machine state");
+            provider.values["Unquoted"]=app+" /onboot";
+            provider.state=StartupState.Disabled;
             Reject(()=>store.Apply(sample));
-            provider.enabled=true;
+            var off=pick("Unquoted");
+            Need(off.Disabled && !off.CanFilter && off.Path==app && off.Reason==pick("Example").Reason,"Disabled priority");
+            provider.state=StartupState.Unknown;
+            Need(!pick("Example").Disabled && !pick("Example").CanFilter,"Policy state must stay visible");
+            Reject(()=>store.Apply(sample));
+            provider.state=StartupState.Allowed;
+            Need(!pick("Unquoted").CanFilter && !pick("Unquoted").Disabled,"Guessed path admitted");
+            Reject(()=>store.Apply(pick("Unquoted")));
+            File.WriteAllText(Path.Combine(temp,"Sample.exe"),"competing image");
+            Need(pick("Unquoted").Path=="","Ambiguous path associated");
+            var host=Path.Combine(temp,"cmd.exe");
+            File.WriteAllText(host,"shell");
+            Need(StartupStore.ReadOnlyImage("\""+host+"\" /c \""+app+"\"")=="" &&
+                 StartupStore.ReadOnlyImage(@"relative.exe")=="" &&
+                 StartupStore.ReadOnlyImage(@"\\remote\share\tool.exe")=="","Indirect association");
+            Console.WriteLine("PASS disabled and unknown approvals, read-only paths and ambiguous targets");
             provider.values["Example"]=original+" -different";
             Reject(()=>store.Apply(sample));
             provider.values["Example"]=original;
@@ -75,6 +105,9 @@ class Checks {
             var active=pick("Example");
             string managed=provider.values["Example"];
             Need(active.Enabled && active.CanRestore && !active.CanFilter && managed!=original,"Activation");
+            provider.state=StartupState.Disabled;
+            Need(pick("Example").Disabled && pick("Example").CanRestore,"Disabled filter lost restore path");
+            provider.state=StartupState.Allowed;
             Need(provider.values["Protected"]==original,"Unrelated change");
             var folder=Path.Combine(root,"startup");
             var saved=StartupRecord.Load(folder,active.RecordId,StartupRecord.User());
@@ -104,6 +137,7 @@ class Checks {
             byte[] before=File.ReadAllBytes(path);
             var shortcut=pick("Sample.lnk");
             Need(shortcut.CanFilter && shortcut.Entry.Directory==temp.TrimEnd('\\'),"Unsupported plain link: "+shortcut.Reason);
+            Need(StartupStore.ReadOnlyShortcut(path)==app,"Plain shortcut path");
             store.Apply(shortcut);
             var wrapped=pick("Sample.lnk");
             Need(wrapped.Enabled && wrapped.CanRestore && wrapped.Entry.Arguments=="-minimized","Shortcut not managed");
@@ -126,6 +160,7 @@ class Checks {
             before[21]|=0x20;
             File.WriteAllBytes(path,before);
             Need(!pick("Sample.lnk").CanFilter,"Elevated link accepted");
+            Need(StartupStore.ReadOnlyShortcut(path)=="","Complex shortcut matched");
             Console.WriteLine("PASS link arguments, working directory, external edits, exact repeated restore and run-as protection");
             return 0;
         } catch (Exception e) {Console.Error.WriteLine(e);return 1;}

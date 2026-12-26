@@ -11,7 +11,7 @@ using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("0.3.3.0")]
+[assembly: AssemblyVersion("0.3.4.0")]
 
 namespace RdpTest {
     [DataContract]
@@ -241,6 +241,7 @@ namespace RdpTest {
             report.shellEvidence = minimal ? "handshake" : explorer ? "explorer" : "timeout";
             report.shellWaitMs = startup.ElapsedMilliseconds;
             report.Publish(path,"ready");
+            var observation = new StartupObservation(origin,report.session,report.logonFileTime);
             var idle = Stopwatch.StartNew();
             var poll = Stopwatch.StartNew();
             while (true) {
@@ -249,6 +250,9 @@ namespace RdpTest {
                 if (poll.ElapsedMilliseconds < 400) continue;
                 poll.Restart();
                 if (!viewer.Live(report.session)) throw new InvalidOperationException("Lost the original connection. No logoff requested.");
+                observation.Poll(config.stateRoot,delegate {
+                    return Eligible(report.session,false) && TestSessionApi.LogonTime(report.session)==report.logonFileTime;
+                });
                 if (refresh.WaitOne(0) || Busy()) idle.Restart();
                 if (!stop.WaitOne(0) && idle.Elapsed.TotalSeconds < report.idleSeconds) continue;
                 try { if (!gate.WaitOne(0)) continue; } catch (AbandonedMutexException) {}

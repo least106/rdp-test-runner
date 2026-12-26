@@ -242,6 +242,8 @@ public static class ReceiptLock {
     $accepted = @{state='ready';session=9;token=$nonce;logonFileTime=$stamp;idleSeconds=60}
     Write-RdpJson $path $accepted -Replace
     Require ((Get-RdpLiveHost $path).session -eq 9) 'Matching viewer was lost.'
+    $info = & $actualDesktopInfo $config $caller
+    Require ($info.lifecycle -ceq 'managed' -and $null -eq $info.cleanup) 'Live viewer reported old cleanup.'
     $stamp++
     Require (!(Get-RdpLiveHost $path)) 'A recycled session inherited the live event.'
     $stamp--
@@ -251,6 +253,7 @@ public static class ReceiptLock {
     $pending = [IO.File]::ReadAllText($path)
     $info = & $actualDesktopInfo $config $caller
     Require (!$info.managed -and !$info.canCreate -and $info.release.state -ceq 'pending' -and $info.release.rechecked) 'Active release reused.'
+    Require ($info.lifecycle -ceq 'releasing' -and $null -eq $info.cleanup) 'Pending release misreported.'
     Reject { Submit 9 } '*logging off*'
     $rows[1].State = 4
     $rows[1].Protocol = 0
@@ -286,7 +289,60 @@ public static class ReceiptLock {
     Write-RdpJson $path @{state='released';session=9} -Replace
     $info = & $actualDesktopInfo $config $caller
     Require ($info.release.state -ceq 'released' -and !$info.release.rechecked) 'Legacy successful release misread.'
+    Require ($info.lifecycle -ceq 'unknown' -and $null -eq $info.cleanup.verified) 'Legacy release supplied no viewer identity.'
     'PASS rejected requests, unrelated errors and legacy releases remain distinct'
+
+    # No actual process inspection or session changes. The released number is
+    # allowed to grow or be reused without treating a new login as a leftover.
+    function Get-Process {
+        if ($script:failProcesses) { throw 'process query failed' }
+        $script:processes
+    }
+    $accepted.state = 'released'
+    $accepted.viewerPid = 72
+    Write-RdpJson $path $accepted -Replace
+    $released = [IO.File]::ReadAllText($path)
+    $original = [pscustomobject]@{Id=1;SessionId=1;ProcessName='explorer'}
+    $processes = @($original)
+    $info = & $actualDesktopInfo $config $caller
+    Require ($info.lifecycle -ceq 'released' -and $info.cleanup.verified -and $info.cleanup.session -eq 9 -and
+        $info.cleanup.sessionMissing -and $info.cleanup.viewerGone -and $info.cleanup.remainingProcesses -eq 0 -and
+        $info.canCreate) 'Clean historical desktop misreported.'
+    $processes += [pscustomobject]@{Id=73;SessionId=9;ProcessName='TestApp'}
+    $info = & $actualDesktopInfo $config $caller
+    Require ($info.cleanup.verified -eq $false -and $info.cleanup.remainingProcesses -eq 1 -and
+        $info.release.state -ceq 'released' -and $info.canCreate) 'Residual diagnostics changed dispatch or missed a process.'
+    $viewer = [pscustomobject]@{Id=72;SessionId=1;ProcessName='RdpDesktop';StartTime=[datetime]::UtcNow.AddHours(-1)}
+    $processes = @($original,$viewer)
+    $info = & $actualDesktopInfo $config $caller
+    Require ($info.lifecycle -ceq 'releasing' -and !$info.cleanup.viewerGone -and $info.cleanup.verified -eq $false) 'Original viewer is still running.'
+    $viewer.StartTime = [datetime]::UtcNow
+    Require ((& $actualDesktopInfo $config $caller).cleanup.verified) 'Recycled viewer PID counted as a leftover.'
+    $failProcesses = $true
+    $info = & $actualDesktopInfo $config $caller
+    Require ($info.lifecycle -ceq 'unknown' -and $null -eq $info.cleanup.verified -and $null -eq $info.cleanup.remainingProcesses) 'Failed process snapshot reported zero.'
+    $failProcesses = $false
+    $child.id = 9
+    $rows = @($console,(Row 9))
+    $processes += [pscustomobject]@{Id=74;SessionId=9;ProcessName='AnotherUserApp'}
+    $info = & $actualDesktopInfo $config $caller
+    Require ($info.lifecycle -ceq 'external' -and !$info.managed -and $null -eq $info.cleanup.verified -and
+        $null -eq $info.cleanup.remainingProcesses) 'A new login inherited the old session number.'
+    $unknown = $true
+    Require ($null -eq (& $actualDesktopInfo $config $caller).cleanup.verified) 'Unverified login reported clean.'
+    $unknown = $false
+    $child.id = 19
+    $rows = @($console,(Row 19))
+    $processes = @($original)
+    $info = & $actualDesktopInfo $config $caller
+    Require ($info.lifecycle -ceq 'external' -and $info.cleanup.verified -and !$info.managed) 'External desktop obscured the previous release.'
+    Require ($released -ceq [IO.File]::ReadAllText($path) -and !$stop.WaitOne(0)) 'Diagnostics changed the receipt or signalled a stop.'
+    [IO.File]::Delete($path)
+    $child.id = -1
+    $rows = @($console)
+    $info = & $actualDesktopInfo $config $caller
+    Require ($info.lifecycle -ceq 'idle' -and $null -eq $info.cleanup) 'No history should not count as a verified logoff.'
+    'PASS desktop lifecycle reports historical cleanup without acting on stale, missing or recycled identities'
 } finally {
     if ($stop) { $stop.Dispose() }
     if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }

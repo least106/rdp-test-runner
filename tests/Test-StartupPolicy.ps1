@@ -53,9 +53,24 @@ static class Checks {
         foreach (var name in new [] {"Windows Security","NVIDIA Helper","FanControl","MSI Afterburner",
                 "Process Lasso","HipsTray","Password Manager","SGTool","RazerAppEngine","powershell","cmd.exe",
                 "node.exe","rundll32.exe","StartupManager","rdp-test-runner","AutoHotkey","services.exe","rdpclip.exe","msmpeng.exe"}) {
-            Require(StartupPolicy.BlockReason(name,path,"/startup")=="Protected component","unprotected category " + name);
+            string reason=StartupPolicy.Category(name);
+            Require(!String.IsNullOrEmpty(reason) && StartupPolicy.BlockReason(name,path,"/startup")==reason,"unprotected category " + name);
         }
         Console.WriteLine("PASS protected components and command hosts stay read-only");
+
+        Require(StartupPolicy.Category("Process Lasso Management Console (GUI)")=="Process Lasso interface" &&
+            StartupPolicy.Category("bitsumsessionagent.exe")=="Process Lasso session agent","Lasso interface vs session agent");
+        Require(StartupPolicy.Category("MSIAfterburner.exe")=="Hardware or driver" &&
+            StartupPolicy.Category("HipsTray.exe")=="Security component" &&
+            StartupPolicy.Category("rundll32.exe")=="Command host","Missing category");
+        string complex="--url-params=example.invalid";
+        Require(StartupPolicy.BlockReason("RazerAppEngine",path,complex)=="Hardware or driver \u00b7 Unsupported startup parameters",
+            "Hardware reason hidden by parameters");
+        Thread.CurrentThread.CurrentUICulture=CultureInfo.GetCultureInfo("zh-CN");
+        Require(StartupPolicy.BlockReason("RazerAppEngine",path,complex)=="\u786c\u4ef6\u63a7\u5236\u6216\u9a71\u52a8 \u00b7 \u542f\u52a8\u53c2\u6570\u4e0d\u53d7\u652f\u6301" &&
+            StartupPolicy.Category("ProcessLasso.exe")=="\u8fdb\u7a0b\u7ba1\u7406\u754c\u9762","Localized reasons");
+        Thread.CurrentThread.CurrentUICulture=CultureInfo.GetCultureInfo("en-US");
+        Console.WriteLine("PASS distinct bilingual protection reasons without argument values");
 
         foreach (var value in new [] {"--password=x","/auth","--secret","-Command","/service","--driver",
                 "--url=http://example.invalid","foo.js","/start & extra","--x\nmore","\n"}) {

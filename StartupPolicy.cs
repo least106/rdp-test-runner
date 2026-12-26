@@ -17,14 +17,37 @@ namespace RdpTest {
             return CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh" ? zh : en;
         }
         const RegexOptions Rules = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
-        static readonly Regex Protected = new Regex(
+        static readonly Regex SystemImage = new Regex(
             @"microsoft|windowsapps|system32|winlogon|logonui|lsass|dwm\.exe|csrss|svchost|userinit|explorer\.exe|shellexperience|rdptest|rdp-test|startupfilter|startupmanager|" +
-            @"\b(system|registry|smss|wininit|lsaiso|services|sihost|taskhostw|fontdrvhost|dllhost|conhost|runtimebroker|consent|mstsc|rdpclip|msmpeng|rdpdesktop|rdpcleanup|rdplaunch)\b|" +
-            @"security|protection|antivirus|anti.malware|firewall|defender|anticheat|hipstray|huorong|360safe|qihoo|kaspersky|avast|crowdstrike|sentinel|mcafee|\beset\b|vpn|credential|authenticator|password|smartcard|安全|防护|杀毒|火绒|" +
-            @"\bime\b|input.method|textinput|ctfmon|pinyin|sogou|sgtool|weasel|rime\.|输入法|拼音|搜狗|" +
-            @"driver|hardware|fan.?control|afterburner|hwinfo|process.?lasso|bitsum|nvidia|radeon|\bamd\b|advanced micro devices|intel\b|realtek|corsair|razer|steelseries|logitech|asustek|msi.?center|gigabyte|cooling|rgb.?control|power.?manage|驱动|风扇|显卡|" +
-            @"\b(cmd|powershell(_ise)?|pwsh|wscript|cscript|mshta|rundll32|regsvr32|runas|sudo|mmc|reg|regedit|schtasks|taskmgr|msiexec|wsl|bash|sh|node|dotnet|javaw?|pythonw?[0-9.]*|ruby|perl|php)\b|" +
+            @"\b(system|registry|smss|wininit|lsaiso|services|sihost|taskhostw|fontdrvhost|dllhost|conhost|runtimebroker|consent|mstsc|rdpclip|msmpeng|rdpdesktop|rdpcleanup|rdplaunch)\b", Rules);
+        static readonly Regex SecurityImage = new Regex(
+            @"security|protection|antivirus|anti.malware|firewall|defender|anticheat|hipstray|huorong|360safe|qihoo|kaspersky|avast|crowdstrike|sentinel|mcafee|\beset\b|vpn|credential|authenticator|password|smartcard|安全|防护|杀毒|火绒", Rules);
+        static readonly Regex InputImage = new Regex(
+            @"\bime\b|input.method|textinput|ctfmon|pinyin|sogou|sgtool|weasel|rime\.|输入法|拼音|搜狗", Rules);
+        static readonly Regex HardwareImage = new Regex(
+            @"driver|hardware|fan.?control|afterburner|hwinfo|nvidia|radeon|\bamd\b|advanced micro devices|intel\b|realtek|corsair|razer|steelseries|logitech|asustek|msi.?center|gigabyte|cooling|rgb.?control|power.?manage|驱动|风扇|显卡", Rules);
+        internal static readonly Regex CommandHost = new Regex(
+            @"\b(cmd|powershell(_ise)?|pwsh|wscript|cscript|mshta|rundll32|regsvr32|runas|sudo|mmc|reg|regedit|schtasks|taskmgr|msiexec|wsl|bash|sh|node|dotnet|javaw?|pythonw?[0-9.]*|ruby|perl|php)\b", Rules);
+        static readonly Regex SpecialImage = new Regex(
             @"autohotkey|autoit|installer|updater|launcher|elevat|administra|service\.exe|wallpaper|管理器|更新程序", Rules);
+
+        // The same categories explain a refusal in the editable and read-only lists.
+        // Never expose command arguments, secrets or certificate contents in a label.
+        internal static string Category(string identity) {
+            if (Regex.IsMatch(identity,@"bitsumsessionagent|session agent for process.?lasso",Rules))
+                return Reason("Process Lasso session agent","进程管理会话代理");
+            if (Regex.IsMatch(identity,@"processlasso\.exe|process.?lasso management console",Rules))
+                return Reason("Process Lasso interface","进程管理界面");
+            if (Regex.IsMatch(identity,@"process.?lasso|bitsum",Rules))
+                return Reason("Process management","进程管理组件");
+            if (SecurityImage.IsMatch(identity)) return Reason("Security component","安全组件");
+            if (HardwareImage.IsMatch(identity)) return Reason("Hardware or driver","硬件控制或驱动");
+            if (InputImage.IsMatch(identity)) return Reason("Input method","输入法组件");
+            if (CommandHost.IsMatch(identity)) return Reason("Command host","命令宿主");
+            if (SystemImage.IsMatch(identity)) return Reason("System or RDP component","系统或 RDP 组件");
+            if (SpecialImage.IsMatch(identity)) return Reason("Special startup component","启动器、服务或专用组件");
+            return null;
+        }
 
         static bool UnsafeText(string value) {
             return value.Any(c => Char.IsControl(c) || Char.GetUnicodeCategory(c) == UnicodeCategory.Format);
@@ -153,19 +176,23 @@ namespace RdpTest {
             try {
                 if (String.IsNullOrWhiteSpace(name) || UnsafeText(name) || !LocalImage(exe))
                     return Reason("Unsafe or unavailable path","路径不安全或不可用");
-                if (!OrdinarySwitches(arguments)) return Reason("Unsupported startup parameters","启动参数不受支持");
+                if (!OrdinarySwitches(arguments)) {
+                    string kind = Category(name+" "+Path.GetFileName(exe));
+                    return (kind==null ? "" : kind+" · ")+Reason("Unsupported startup parameters","启动参数不受支持");
+                }
                 using (var input = File.Open(exe,FileMode.Open,FileAccess.Read,FileShare.Read)) {
                     var info = FileVersionInfo.GetVersionInfo(exe);
                     string identity = String.Join(" ",name,exe,info.CompanyName,info.ProductName,info.FileDescription,
                         info.InternalName,info.OriginalFilename);
-                    if (Protected.IsMatch(identity)) return Reason("Protected component","受保护的组件");
+                    string category = Category(identity);
+                    if (category!=null) return category;
                     if (String.IsNullOrWhiteSpace(info.CompanyName) || String.IsNullOrWhiteSpace(info.ProductName) ||
                         !String.Equals(info.OriginalFilename,Path.GetFileName(exe),StringComparison.OrdinalIgnoreCase) ||
                         !DesktopImage(input)) return Reason("Unrecognized desktop app","无法确认普通桌面程序");
                     if (!AsInvoker(exe)) return Reason("Privilege level or manifest","权限要求或清单不符合条件");
                     if (!TrustedFile(exe)) return Reason("Signature not verified offline","离线签名验证未通过");
                     using (var cert = X509Certificate.CreateFromSignedFile(exe)) {
-                        if (String.IsNullOrWhiteSpace(cert.Subject) || Protected.IsMatch(cert.Subject))
+                        if (String.IsNullOrWhiteSpace(cert.Subject) || Category(cert.Subject)!=null)
                             return Reason("Protected or unknown publisher","受保护或未知的发布者");
                     }
                 }

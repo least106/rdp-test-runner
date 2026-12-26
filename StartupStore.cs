@@ -17,11 +17,14 @@ using Microsoft.Win32;
 namespace RdpTest {
     sealed class StartupItem {
         public string Id, Name, Source, Path, Reason;
-        public bool Enabled, CanFilter, CanRestore;
+        public string Activity=null, Memory=null;
+        public bool Enabled, CanFilter, CanRestore, Disabled;
         internal StartupRecord Entry;
         internal string Current, RecordId;
         internal bool Legacy, Unresolved;
     }
+
+    enum StartupState { Allowed, Disabled, Unknown }
 
     // Only existing, direct HKCU Run values and ordinary current-user shortcuts
     // are writable. Machine and task inventory is deliberately separate.
@@ -35,14 +38,26 @@ namespace RdpTest {
             }
             return result;
         }
-        public virtual bool Approved(string source,string name) {
-            string path=@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\"+
-                (source=="Run" ? "Run" : "StartupFolder");
-            using (var key=Registry.CurrentUser.OpenSubKey(path)) {
-                object data=key==null ? null : key.GetValue(name);
-                var bytes=data as byte[];
-                return data==null || (bytes!=null && bytes.Length>=4 && BitConverter.ToUInt32(bytes,0)==2);
-            }
+        internal static StartupState Decode(object data) {
+            // Recognize only the known disabled format. Never hide a malformed or
+            // policy-managed value, and never treat it as permission to filter.
+            if (data==null) return StartupState.Allowed;
+            var bytes=data as byte[];
+            if (bytes==null || bytes.Length<4) return StartupState.Unknown;
+            uint flag=BitConverter.ToUInt32(bytes,0);
+            if (flag==2) return StartupState.Allowed;
+            if (flag==3 && bytes.Length==12) return StartupState.Disabled;
+            return StartupState.Unknown;
+        }
+        static StartupState ReadState(RegistryKey hive,string source,string name) {
+            try {
+                string path=@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\"+
+                    (source=="Run" ? "Run" : "StartupFolder");
+                using (var key=hive.OpenSubKey(path)) return Decode(key==null ? null : key.GetValue(name));
+            } catch (Exception) { return StartupState.Unknown; }
+        }
+        public virtual StartupState State(string source,string name) {
+            return ReadState(Registry.CurrentUser,source,name);
         }
         public virtual void Change(string name,string expected,string command) {
             using (var key=Registry.CurrentUser.OpenSubKey(StartupRecord.RunKey,true)) {
@@ -54,13 +69,21 @@ namespace RdpTest {
         }
         public virtual void Inventory(List<StartupItem> rows) {
             using (var machine=Registry.LocalMachine.OpenSubKey(StartupRecord.RunKey)) {
-                if (machine!=null) foreach (string name in machine.GetValueNames())
-                    rows.Add(StartupStore.Locked(name,StartupStore.Text("计算机登录项","Machine Run")));
+                if (machine!=null) foreach (string name in machine.GetValueNames()) {
+                    string image="";
+                    try { image=StartupStore.ReadOnlyImage(machine.GetValue(name) as string); }
+                    catch (Exception) { /* Preserve an unverified row without assigning processes. */ }
+                    rows.Add(StartupStore.Locked(name,StartupStore.Text("计算机登录项","Machine Run"),
+                        image,ReadState(Registry.LocalMachine,"Run",name)));
+                }
             }
             string common=Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup);
             if (!String.IsNullOrEmpty(common) && StartupRecord.Local(common))
-                foreach (var link in Directory.GetFiles(common,"*.lnk"))
-                    rows.Add(StartupStore.Locked(Path.GetFileName(link),StartupStore.Text("公共启动文件夹","Common startup")));
+                foreach (var link in Directory.GetFiles(common,"*.lnk")) {
+                    string name=Path.GetFileName(link);
+                    rows.Add(StartupStore.Locked(name,StartupStore.Text("公共启动文件夹","Common startup"),
+                        StartupStore.ReadOnlyShortcut(link),ReadState(Registry.LocalMachine,"Startup",name)));
+                }
             dynamic scheduler=Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service",true));
             try {
                 scheduler.Connect();
@@ -72,9 +95,25 @@ namespace RdpTest {
                         if (!String.Equals(sub.Path,@"\Microsoft",StringComparison.OrdinalIgnoreCase)) folders.Push(sub);
                     foreach (dynamic task in folder.GetTasks(1)) {
                         if (!task.Enabled) continue;
-                        foreach (dynamic trigger in task.Definition.Triggers)
+                        dynamic definition=task.Definition;
+                        foreach (dynamic trigger in definition.Triggers)
                             if (trigger.Type==9 && trigger.Enabled) {
-                                rows.Add(StartupStore.Locked(task.Name,StartupStore.Text("登录计划任务","Logon task")));
+                                string image="";
+                                string reason=StartupStore.Text("登录任务","Logon task");
+                                try {
+                                    reason+=definition.Principal.RunLevel==1 ?
+                                        StartupStore.Text(" · 最高权限"," · Highest privileges") :
+                                        StartupStore.Text(" · 普通权限"," · Least privileges");
+                                    dynamic actions=definition.Actions;
+                                    if (actions.Count==1) foreach (dynamic action in actions) {
+                                        if (action.Type==0) {
+                                            string path=Environment.ExpandEnvironmentVariables((string)action.Path);
+                                            image=StartupStore.DirectImage(path.Trim('"'));
+                                        }
+                                    }
+                                    if (image.Length==0) reason+=StartupStore.Text(" · 目标未核实"," · Unverified target");
+                                } catch (Exception) { reason+=StartupStore.Text(" · 无法核实动作"," · Unverified action"); }
+                                rows.Add(StartupStore.Locked((string)task.Name,reason,image));
                                 break;
                             }
                     }
@@ -97,6 +136,7 @@ namespace RdpTest {
     sealed class StartupStore {
         readonly string root, folder, filter, sid;
         readonly StartupSources entries;
+        public string ObservationNote { get; set; }
         public StartupStore() : this(AppDomain.CurrentDomain.BaseDirectory,new StartupSources()) {}
         internal StartupStore(string baseDirectory,StartupSources sources) {
             root=baseDirectory.TrimEnd('\\');
@@ -112,8 +152,49 @@ namespace RdpTest {
             return new InvalidOperationException(Text("启动项已变化，请刷新。","Startup item changed. Refresh and review."));
         }
         static string Hash(string text) { return StartupRecord.Digest(Encoding.UTF8.GetBytes(text)); }
-        internal static StartupItem Locked(string name,string reason) {
-            return new StartupItem {Id=Hash(reason+"|"+name),Name=name,Source="Protected",Path="",Reason=reason};
+        static string StateReason(StartupState state) {
+            if (state==StartupState.Disabled) return Text("已禁用","Disabled");
+            if (state==StartupState.Unknown) return Text("状态未知或由策略管理","Unknown or managed by policy");
+            return null;
+        }
+        internal static StartupItem Locked(string name,string reason,string image="",StartupState state=StartupState.Allowed) {
+            string category=StartupPolicy.Category(name+" "+Path.GetFileName(image));
+            string prefix=StateReason(state);
+            return new StartupItem {Id=Hash(reason+"|"+name),Name=name,Source="Protected",Path=image,
+                Disabled=state==StartupState.Disabled,
+                Reason=(prefix==null ? "" : prefix+" · ")+reason+(category==null ? "" : " · "+category)};
+        }
+        // These display-only parsers never supply a command for writing or execution.
+        internal static string DirectImage(string image) {
+            try {
+                if (String.IsNullOrEmpty(image) || !image.EndsWith(".exe",StringComparison.OrdinalIgnoreCase) ||
+                    !StartupRecord.Local(image) || !File.Exists(image) ||
+                    StartupPolicy.CommandHost.IsMatch(Path.GetFileName(image))) return "";
+                return image;
+            } catch (Exception) { return ""; }
+        }
+        internal static string ReadOnlyImage(string command) {
+            string args;
+            string image=Direct(command,out args);
+            if (image!=null) return DirectImage(image);
+            // A path containing spaces may lack quotes. Only display a single
+            // existing local candidate with no competing executable prefix.
+            var match=Regex.Match(command??"", @"\A([a-z]:\\[^""\r\n]+?\.exe)(?:[ \t]+[^\r\n]+)?\z",
+                                  RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
+            if (!match.Success) return "";
+            image=DirectImage(match.Groups[1].Value);
+            for (int i=0;i<image.Length;i++) if (Char.IsWhiteSpace(image[i])) {
+                string prefix=image.Substring(0,i);
+                if (File.Exists(prefix) || File.Exists(prefix+".exe")) return "";
+            }
+            return image;
+        }
+        internal static string ReadOnlyShortcut(string file) {
+            try {
+                var entry=new StartupRecord();
+                InspectLink(file,StartupRecord.Read(file),entry);
+                return DirectImage(entry.Image);
+            } catch (Exception) { return ""; }
         }
         static string Direct(string command,out string arguments) {
             arguments="";
@@ -164,11 +245,11 @@ namespace RdpTest {
                 !String.Equals(Path.GetExtension(name),".lnk",StringComparison.OrdinalIgnoreCase)) throw Changed();
             return Path.Combine(directory,name);
         }
-        string Policy(StartupRecord e) {
+        string Policy(StartupRecord e,StartupState state) {
+            if (state!=StartupState.Allowed) return StateReason(state);
             if (String.IsNullOrWhiteSpace(e.Name) || e.Name.Length>255 || e.Name.Any(Char.IsControl) ||
                 String.IsNullOrEmpty(e.Image) || e.Image.StartsWith(root+"\\",StringComparison.OrdinalIgnoreCase))
                 return Text("非标准登录项","Unsupported login entry");
-            if (!entries.Approved(e.Source,e.Name)) return Text("已禁用或由策略管理","Disabled or managed");
             if (!String.IsNullOrEmpty(e.Directory) && (!StartupRecord.Local(e.Directory) || !Directory.Exists(e.Directory)))
                 return Text("工作目录不可确认","Unverified working directory");
             if (e.Source=="Run" && StartupRecord.RunCommand(root,new string('0',64)).Length>259)
@@ -178,6 +259,8 @@ namespace RdpTest {
         StartupItem Inspect(string source,string name,string command) {
             var row=new StartupItem {Id=Hash(source+"|"+name),Name=name,Source=source,Path=""};
             try {
+                var state=entries.State(source,name);
+                row.Disabled=state==StartupState.Disabled;
                 var e=new StartupRecord {Version=1,Sid=sid,Source=source,Name=name,Directory=""};
                 if (source=="Run") {
                     row.Current=command;
@@ -204,14 +287,15 @@ namespace RdpTest {
                     row.Entry=saved;
                     row.Enabled=row.CanRestore=true;
                     row.Unresolved=false;
+                    row.Reason=StateReason(state);
                     if (!File.Exists(saved.Image) || !StartupRecord.Local(saved.Image) ||
                         saved.ImageHash!=StartupRecord.FileHash(saved.Image))
                         row.Reason=Text("应用已变化，恢复后重新选择","App changed. Restore and review.");
                     return row;
                 }
                 row.Entry=e;
-                row.Path=e.Image??"";
-                row.Reason=Policy(e);
+                row.Path=source=="Run" && e.Image==null ? ReadOnlyImage(e.Command) : DirectImage(e.Image);
+                row.Reason=Policy(e,state);
                 row.Enabled=row.CanRestore=row.Legacy;
                 row.CanFilter=!row.Legacy && String.IsNullOrEmpty(row.Reason);
                 if (row.Legacy) row.Reason=Text("旧版 PicPick 规则","Legacy PicPick rule");
@@ -233,6 +317,8 @@ namespace RdpTest {
                     rows.Add(Inspect("Startup",Path.GetFileName(file),null));
             try { entries.Inventory(rows); }
             catch (Exception) { rows.Add(Locked(Text("只读来源","Read-only inventory"),Text("部分条目不可用","Some entries unavailable"))); }
+            try { ObservationNote=StartupObservation.Describe(root,rows); }
+            catch (Exception) { ObservationNote=Text("采样不可用","Observation unavailable"); }
             return rows.OrderByDescending(r=>r.Enabled).ThenByDescending(r=>r.CanFilter).ThenBy(r=>r.Name).ToList();
         }
 
@@ -309,14 +395,14 @@ namespace RdpTest {
                     Directory.CreateDirectory(folder);
                     if (!StartupRecord.Local(folder)) throw Changed();
                     using (var pin=File.OpenRead(e.Image)) {
-                        if (!String.IsNullOrEmpty(Policy(e))) throw Changed();
+                        if (!String.IsNullOrEmpty(Policy(e,entries.State(e.Source,e.Name)))) throw Changed();
                         e.ImageHash=StartupRecord.FileHash(e.Image);
                         byte[] bytes=e.Bytes();
                         string id=StartupRecord.Digest(bytes);
                         Save(Path.Combine(folder,id+".backup.json"),bytes);
                         Save(Path.Combine(folder,id+".json"),bytes);
                         StartupRecord.Load(folder,id,sid);
-                        if (!entries.Approved(row.Source,row.Name)) throw Changed();
+                        if (entries.State(row.Source,row.Name)!=StartupState.Allowed) throw Changed();
                         if (row.Source=="Run") entries.Change(row.Name,row.Current,StartupRecord.RunCommand(root,id));
                         else ReplaceLink(row,FilterLink(id,e.Directory));
                     }

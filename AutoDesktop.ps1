@@ -61,6 +61,7 @@ function New-RdpStartupTools([string]$Destination) {
     New-RdpFrameworkImage "$Destination\StartupManager.exe" @(
         ("#define STARTUP_MANAGER"+[Environment]::NewLine+$shared)
         [IO.File]::ReadAllText("$PSScriptRoot\StartupStore.cs")
+        ("#define OBSERVER_UI"+[Environment]::NewLine+[IO.File]::ReadAllText("$PSScriptRoot\StartupObservation.cs"))
         [IO.File]::ReadAllText("$PSScriptRoot\StartupPolicy.cs")
         [IO.File]::ReadAllText("$PSScriptRoot\StartupManager.cs")
     ) -ComBinding
@@ -68,14 +69,14 @@ function New-RdpStartupTools([string]$Destination) {
 
 function New-RdpCoreBinary([string]$Destination) {
     . "$PSScriptRoot\Session.ps1"
-    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.3.0")]'
+    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.4.0")]'
     New-RdpFrameworkImage -Destination $Destination -Sources (@($stamp) + @(Get-RdpCoreSources) + @([IO.File]::ReadAllText("$PSScriptRoot\DesktopHost.cs"))) -Target library
 }
 
 function New-RdpDesktopBinary([string]$Destination,[switch]$ExitReview,[string]$LaunchPlan) {
     . "$PSScriptRoot\Session.ps1"
     if ($LaunchPlan -and ($ExitReview -or $LaunchPlan -cnotmatch '\A[A-Za-z0-9+/]+=*\z')) { throw 'Invalid launch payload.' }
-    $files = if ($LaunchPlan) { 'ProcessActivity.cs','Launch.cs' } elseif ($ExitReview) { 'ProcessActivity.cs','ExitReview.cs' } else { 'DesktopHost.cs','Viewer.cs','HostMain.cs' }
+    $files = if ($LaunchPlan) { 'ProcessActivity.cs','Launch.cs' } elseif ($ExitReview) { 'ProcessActivity.cs','ExitReview.cs' } else { 'DesktopHost.cs','Viewer.cs','StartupObservation.cs','HostMain.cs' }
     $sources = [string[]]@((Get-IsolatedTestSessionSource); foreach ($file in $files) { [IO.File]::ReadAllText("$PSScriptRoot\$file").Replace('@@LAUNCH_PLAN@@',$LaunchPlan) })
     New-RdpFrameworkImage $Destination $sources -Automation:([bool]$LaunchPlan)
 }
@@ -407,6 +408,43 @@ function Get-RdpLogonConflicts($Identity) {
     }
 }
 
+# Historical session numbers and PIDs can both be reused. These checks are
+# informational only. They must never authorize a release or a new connection.
+function Get-RdpReleasedDesktopCheck($Record,$Child,[int]$Origin) {
+    $check = [pscustomobject]@{session=$Record.session;sessionMissing=$null;viewerGone=$null;remainingProcesses=$null;verified=$null}
+    if ($Record.session -le 0 -or $Record.session -eq $Origin -or $Record.logonFileTime -le 0 -or
+        $Record.viewerPid -le 0 -or !$Record.releaseRequestedUtc -or $Record.token -cnotmatch '^[a-f0-9]{32}$') { return $check }
+    try {
+        $sessions = @(Get-IsolatedTestSessions)
+        if (!($sessions.Id -contains $Origin)) { return $check }
+        if ($sessions.Id -contains $Record.session) {
+            if ((Get-RdpChildLogonStamp $Record.session) -eq $Record.logonFileTime) {
+                $check.sessionMissing = $false
+                $check.verified = $false
+            }
+            return $check
+        }
+        if (!$Child.reserved -and $Child.id -eq $Record.session) { return $check }
+        $check.sessionMissing = $true
+        $processes = @(Get-Process -ErrorAction Stop)
+        if (!$processes.Count -or $processes.SessionId -contains $null) { return $check }
+        $viewer = $processes | Where-Object Id -eq $Record.viewerPid
+        $gone = !$viewer -or $viewer.SessionId -ne $Origin -or $viewer.ProcessName -ine 'RdpDesktop' -or
+            [datetimeoffset]$viewer.StartTime -gt [datetimeoffset]$Record.releaseRequestedUtc
+        $count = @($processes | Where-Object SessionId -eq $Record.session).Count
+        # Discard a possible match if another login appeared during the scan.
+        if ($count -and (Get-IsolatedTestSessions).Id -contains $Record.session) {
+            $check.sessionMissing = $null
+            return $check
+        }
+        $check.viewerGone = $gone
+        $check.remainingProcesses = $count
+        $check.verified = $gone -and !$count
+    } catch { # An unavailable snapshot is not a clean desktop.
+    }
+    $check
+}
+
 function Get-RdpDesktopInfo($Config, $Identity) {
     $child = Get-RdpChildSnapshot
     $enabled = $child.enabled
@@ -425,7 +463,16 @@ function Get-RdpDesktopInfo($Config, $Identity) {
     $idleError = $null
     try { $configured = [RdpTest.DesktopIdle]::Read($PSScriptRoot) }
     catch { $idleError = $_.Exception.GetBaseException().Message }
+    $cleanup = if ($release.state -ceq 'released') { Get-RdpReleasedDesktopCheck $record $child $Identity.Session }
+    $lifecycle = if ($owned) { 'managed' }
+        elseif ($release.state -ceq 'pending' -and ($id -le 0 -or $reserved -or $id -eq $record.session)) { 'releasing' }
+        elseif ($id -gt 0 -and !$reserved -and $release.state -cne 'unknown' -and $cleanup.sessionMissing -ne $false) { 'external' }
+        elseif ($cleanup.verified) { 'released' }
+        elseif ($cleanup.verified -eq $false) { 'releasing' }
+        elseif (!$record) { 'idle' }
+        else { 'unknown' }
     [pscustomobject]@{enabled=$enabled; originSessionId=$Identity.Session; childSessionId=$id; reserved=$reserved; managed=$owned
+        lifecycle=$lifecycle; cleanup=$cleanup
         viewerPid=$(if ($owned) { $live.viewerPid } else { $null }); shell=$(if ($owned) { $live.shell } else { $null })
         idleSeconds=$(if ($owned) { $live.idleSeconds } else { $null }); logonConflicts=$conflicts
         configuredIdleSeconds=$configured; idleConfigError=$idleError; release=$release
