@@ -88,7 +88,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.6.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.7.0') { throw "Unexpected version of $name" }
 }
 & .\scripts\Invoke-RdpTest.ps1 -Action desktop -InstallRoot $runner
 ~~~
@@ -191,10 +191,10 @@ $key = [guid]::NewGuid().ToString('N')
 
 退出助手仅处理本轮退出，启动需要单独核对和确认。执行器先绑定原任务、测试登录、进程及选择。普通权限的主桌面助手只在测试端准备好后向 Windows 请求本次确认。提权助手独立重新核验，并要求仍在线的测试端再核对窗口。全程不搬移窗口、不代点、不关闭安全桌面。命令可能会等待本人响应。
 
-默认由用户在套件运行期间手动启动专用程序，也可使用上面的主桌面启动流程。用例通过、正常返回正的失败码或缺少声明的产物时，执行器只为本次新观察到且仍可见的匹配实例返回 `exitReview.state=awaitingChoice`。原任务立即返回结果，存在可用选择时按上节等待交接。测试 RDP 不显示退出说明或倒计时，也没有后台进程等回复。
+默认由用户在套件运行期间手动启动专用程序，也可使用上面的主桌面启动流程。用例通过、正常返回正的失败码或缺少声明的产物时，执行器只为本次新观察到且仍可见的匹配实例提供选择。跟踪任务先返回 `pendingDelivery`，确认送达后变为 `awaitingChoice`。原任务立即返回结果，存在可用选择时按上节等待交接。测试 RDP 不显示退出说明或倒计时，也没有后台进程等回复。
 
-1. 用原 ID 等待用例终态。`testFailed` 仍返回非零，保留错误并解析 JSON。清理不会改变测试结果。超时、取消、控制台中断或环境异常不提供此流程。仅当 `reviewPending=true` 时，Codex 在当前对话中提问一次，说明会话、用途、程序、PID、为何退出和强制退出可能丢失未保存内容。默认选项为保留程序。
-2. 不回答就不运行后续命令。自用例生成选择起 5 分钟内可选择一次，超时后查询会显示 `expired`。选择保留时立即提交 `keep`，回执为 `kept`。两者都不会请求 UAC。
+1. 用原 ID 等待用例终态。`testFailed` 仍返回非零，保留错误并解析 JSON。清理不会改变测试结果。超时、取消、控制台中断或环境异常不提供此流程。跟踪任务先[领取，提问后确认送达](#跨对话恢复)，旧任务只处理本次刚返回的 `reviewPending=true`。Codex 在当前对话中提问一次，说明会话、用途、程序、PID、为何退出和强制退出可能丢失未保存内容。默认选项为保留程序。
+2. 不回答就保留程序。跟踪任务自确认送达起、旧任务自生成选择起 5 分钟内可选择一次，超时后查询会显示 `expired`。选择保留时提交 `keep`，回执为 `kept`。两者都不会请求 UAC。
 3. 仅当本人明确选择「我已在测试 RDP，现在显示 Windows UAC」后才发送 `showUac`。若原会话忙碌，按下文等待空闲提醒，不延迟弹窗。请求成功后在本次选定的会话亲自核对 Windows 显示的 `RdpCleanup.exe`。同意后助手再次核验任务、登录、进程创建时间、项目、路径、文件哈希和系统进程保护，只能结束列出的实例。拒绝则保留程序。
 4. 提问和回复由 Skill 处理，命令行无法验证对话来源。同账号能调用执行器的其他程序也能发起显示请求。选择、描述和一次性编号都不授予管理员权限。Windows 仍要求本人确认。仅在可信的本机使用。
 
@@ -230,6 +230,7 @@ if ($reply.exitReview.reviewJobId -ceq $offer -and $offer) {
 
 | `stage` | 含义和处理 |
 | --- | --- |
+| `pendingDelivery` | 首次问题尚未确认送达。只凭本次有效领取提问，不能提交选择。 |
 | `notReceived` | 尚无执行器接收记录。核对平台原始提示，不能据此断定命令未执行。 |
 | `received`、`preparing` | 已留有接收记录或正在准备。不要重发，查看原任务回执。 |
 | `windowsRequested` | 助手尝试调用了 Windows。本人在所选桌面处理。 |
@@ -241,7 +242,7 @@ if ($reply.exitReview.reviewJobId -ceq $offer -and $offer) {
 
 用原测试 ID 查询 `status` 的 `exitReview`。收到 `state=requested` 只说明退出任务已提交，校验可能仍在进行。等退出任务结束再核对最终结果。不要重发、代点或切换前台窗口。
 
-- **执行器接收**　从记录本次选择到执行器取得任务锁须少于 15 秒。耗时见 `dispatchMs`，超时为 `dispatchTimeout`。
+- **执行器接收**　接单与后续准备共用从记录选择开始的 60 秒，接单不会重新计时。接单耗时 `dispatchMs` 分为记录选择至生成请求的 `choiceToRequestMs`，以及生成请求至执行器领取的 `requestToClaimMs`。后者包含系统调度和进程启动。接单超时记为 `dispatchTimeout`。v0.3.6 的独立接单上限为 15 秒。已经接收的选择不能按平台审核超时重发。
 - **准备和核验**　从记录选择到尝试调用 Windows 须少于 60 秒。执行器完整复核快照和目标文件，耗时见 `snapshotMs`、`targetMs`。从取得任务锁到建立临时授权的总准备耗时见 `preparationMs`。超时为 `preparationTimeout`。校验失败时检查 `stage`、`reason` 和可用的 `error`，例如 `snapshotFailed`、`targetsFailed` 或 `helperValidationFailed`。
 - **Windows 确认**　`uacRequested=false` 表示尚无调用 Windows 的记录。为 `true` 时，`uacRequestedAt` 和 `helperCheckMs` 标记尝试调用的时间和助手校验耗时，不能证明本人看到了提示。旧版记录缺少字段时按未知处理。`windowsRequestFailed` 表示调用失败，`consentDeclined` 表示 Windows 返回取消，`consentTimeout` 表示已过期。临时授权仍从助手启动前建立授权锁起算，最长 60 秒。`-CleanupGraceSeconds` 只控制等待首次选择时的队列交接。
 
@@ -257,16 +258,26 @@ if ($notice.reminderClaimed) {
 }
 ~~~
 
-- 等待使用临时文件监听，结合计划任务和共享锁检查。其他项目照常进入 FIFO。等待本身不占队列位置、不保留桌面、不启动退出助手。队列连续空闲 3 秒后才核对账号、登录、登记、原程序及创建时间。只有一个等待方能收到新提问。工作桌面无法直接查询管理员进程时，仅用本机 CIM 核对该实例的进程号、会话、映像名和创建时间。实际退出前仍由专用 RDP 中的助手复核完整路径、文件哈希和进程句柄。
+- 等待使用临时文件监听，结合计划任务和共享锁检查。其他项目照常进入 FIFO。等待本身不占队列位置、不保留桌面、不启动退出助手。队列空闲，或仅原任务的交接保护挡住队首，且执行器和共享锁连续空闲 3 秒后才核对账号、登录、登记、原程序及创建时间。只有一个等待方能收到新提问。工作桌面无法直接查询管理员进程时，仅用本机 CIM 核对该实例的进程号、会话、映像名和创建时间。实际退出前仍由专用 RDP 中的助手复核完整路径、文件哈希和进程句柄。
 - 最长自首次忙碌等 2 小时。`-WaitSeconds` 可缩短当前调用，0 只查询，等待超时返回 3。关闭对话后不会自动新开对话。下次使用 Skill 时可以自动接管尚未发出的提醒。原生命令为 `remind ID --wait SECONDS`。
 - 下方送达确认成功后，新编号有效 5 分钟。只在补问得到明确答复后按上文提交新选择。再次忙碌、无回复、保留、拒绝、目标已退出或无法确认时，不再补问或重试。已经显示的 Windows UAC 仍需本人处理。正常测试有优先权，已经发起的 UAC 处理期间，后来提交的测试需等桌面安全交接。
 
 #### 跨对话恢复
 
-在新对话首次使用 Skill 时后台执行一次 `& $entry -Action recover`。它检查当前账号、当前 Windows 调度会话在同一安装中的各项目，只接管首次明确选择显示、却因桌面忙碌而被跳过的未发提醒。无需任务 ID。不会扫描聊天历史，也不会创建计划任务或后台服务。
+跟踪新任务时在 `run` 或 `resume` 的 `-CleanupPaths` 或 `-ConfirmCleanup` 参数旁加 `-TrackDelivery`（原生 `--delivery tracked`）。只用于同账号的可见专用测试桌面。用例结束后若 `initialPending=true`，用 `& $entry -Action claim -JobId $id`（原生 `claim ID`）立即领取首次提问。普通状态查询不会领取，原始提问编号不能用于同意退出。未启用跟踪的旧任务保留原有行为，不补发历史首问。
+
+新对话首次使用时后台调用一次 `& $entry -Action recover`。只读取同一安装、同一账号、原调度会话内的记录。无需任务 ID，不读取聊天记录，不需要常驻服务。
+
+| `kind` | 可领取的条件 |
+| --- | --- |
+| `initial` | 首次提问未确认送达，距原任务生成选择不足两小时。允许直接领取，不延长队列保留时间。 |
+| `busy` | 第一次选择因桌面忙碌跳过。原任务仍在等待补问。 |
+| `preWindowsTimeout` | 仅跟踪任务。上次执行器已结束并释放锁，完整回执证明在请求 Windows 前接单或准备超时。`reminderKind` 和 `reminderTarget` 用于复核。 |
+
+后两类共用一次补问机会，从首次选择计时两小时。只有 `reminderPending=true` 才按原 ID 后台等待。单独看到 `uacRequested=false` 不足以补问。出现 Windows 请求痕迹、状态未知、用户拒绝或已经手动放行，都不再请求。
 
 - **原监听者优先**。按 ID 等待与自动恢复共用每个任务的 Windows 互斥量。等待进程结束或被中断时系统自动释放。原进程仍在时，其他恢复调用跳过该项。没有可接管项时立即返回。最初的两小时期限不会重置。
-- **领取 60 秒**。仅处理 `reminderClaimed=true` 的 `items` 或按 ID 等待的 `reminderClaim`。按 `claimExpiresAt` 核对时间。领取期间普通状态仍为 `busy`。新会话可后台等到领取到期后自动接管，重新核对目标，换发新编号。过期客户端既不能确认送达，也不能提交选择。领取不占用测试桌面。
+- **领取 60 秒**。仅处理 `reminderClaimed=true` 的 `items` 或按 ID 等待的 `reminderClaim`。按 `claimExpiresAt` 核对时间。领取不改变原任务结果。新会话可后台等到领取到期后自动接管，重新核对目标，换发新编号。过期客户端既不能确认送达，也不能提交选择。领取不占用测试桌面。
 - **提问后立即确认**。只有异步提问工具已接受问题（如 `accepted=true`）时，才对实际问到的每项立即运行 `& $entry -Action delivered -JobId $item.id -OfferId $item.offerId`，原生命令为 `delivered ID --offer OFFER`。确认 `delivered=true` 和相同编号，之后才可按本次答复继续。无需等到本人回复才写回执，重传同一确认不会延长选择期限。普通查询、后台通知和本地领取均不算提问。没有异步提问接口时只查数量。
 - **送达边界**。这里只记录宿主接受提问，无法证明本人已经阅读。宿主已接收而确认尚未写入时若发生崩溃，后续仍可能补问。确认成功后，无论是否答复都不会再发。确认失败时不要请求退出。已发出的旧版提醒不会再次领取。
 - **一次汇总，逐项选择**。每项带原任务 `id`、项目、用例、RDP 会话、程序名、PID、创建时间、用途、原编号和新编号。按原 ID 查询并核对。用一次多项提问分别确认，每项都要本人重新明确选择。用该项的 `id` 和全新 `offerId` 提交选择。每个任务独立处理，一个任务的多个实例按上文整批核对。恢复本身不会派发退出任务或请求 UAC。
@@ -325,8 +336,8 @@ if ($job.state -in 'queued','running') {
 执行器运行期间会独占任务文件。校验任务绑定后，观察者可用占用状态确认任务仍待完成，只有已验证的启动记录能证明测试已启动。文件锁无法证明成功。缺少结果且文件锁已释放时，恢复逻辑仍会核对计划任务实例。当前环境无法核对时，保留 ID，从有权查询的普通权限环境重新等待。不要重提测试。
 
 - 默认等到终态或需要人工处理，返回一次 JSON 和相应退出码。需要单独确认启动时加 `-Until started`，以执行器的 `running` 回执为准。若先收到终态，直接处理该结果。只有 `running` 时才继续等待完成。
-- `& $entry -Action wait -JobId $key -Until review` 现在等待用例结束。`reviewPending=true` 表示本轮有可供用户选择的实例，按[一次确认](#一次确认)处理。直接查询旧任务时不要重复提问。
-- 只在本次显示请求遇到占用且 `reminderPending=true` 时，用 `-Until reminder` [等待一次空闲提醒](#队列空闲后补问一次)。下方后台示例中，在 `-Action wait` 后加上 `-Until reminder`。收到结果只在 `reminderClaimed=true` 时核对和补问。
+- `& $entry -Action wait -JobId $key -Until review` 现在等待用例结束。`initialPending=true` 时先领取。旧任务的 `reviewPending=true` 表示本轮有可供用户选择的实例，按[一次确认](#一次确认)处理。直接查询旧任务时不要重复提问。
+- 只在本次显示请求遇到占用或满足上述 Windows 请求前超时条件，且 `reminderPending=true` 时，用 `-Until reminder` [等待一次空闲提醒](#队列空闲后补问一次)。下方后台示例中，在 `-Action wait` 后加上 `-Until reminder`。收到结果只在 `reminderClaimed=true` 时核对和补问。
 - `wait` 默认最多等 86400 秒，`-WaitSeconds 0` 只查一次。等候到期返回 3 和 `waitExpired=true`，原任务继续。用原 ID 重新等待。测试本身也可能返回 3，要核对回执。人工待办立即返回 4，先处理人工步骤。
 - 在有 `functions.exec`、`notify` 和后台命令会话的 Codex 环境里，替换下面的 ID，在一个后台调用内运行。示例使用默认安装位置的 PowerShell 7 和默认 Skill 路径。5.1 环境用系统目录下的 `powershell.exe`。自定义目录时沿用原入口与 `-InstallRoot`。只把任务 ID 带入命令，不拼接测试输出。 外层 PowerShell 用 `exit $LASTEXITCODE` 保留具体退出码。
 

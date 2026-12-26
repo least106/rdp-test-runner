@@ -88,6 +88,25 @@ try {
     Write-RdpJson "$inbox\$id.choice.json" @{id=$id;offerId=$offer;choice='showUac'}
     Write-RdpJson "$inbox\$offer.json" @{id=$offer;mode='review';reviewOf=$id}
     [void][IO.Directory]::CreateDirectory($dir)
+    & {
+        function Get-RdpStatus {
+            [pscustomobject]@{exitCode=0;jobDirectory=$dir;reviewOf=$id;exitReview=[pscustomobject]@{
+                state='expired';stage='binding';reason='dispatchTimeout';reviewJobId=$offer
+                dispatchMs=60000;uacRequested=$false}}
+        }
+        $s=Read-RdpJson $result
+        Update-RdpReviewStatus $config @{} $inbox $s $s
+        Add-RdpReviewDelivery $config $inbox $s
+        Require ($s.exitDelivery.stage -ceq 'expired' -and $s.exitDelivery.reason -ceq 'dispatchTimeout' -and
+            $s.exitDelivery.windowsRequestAttempted -is [bool] -and !$s.exitDelivery.windowsRequestAttempted -and
+            $s.exitDelivery.notify -and $s.exitCode -eq 0) 'Expired worker claim lost or marked undelivered.'
+        foreach ($retry in $false,$true) {
+            $reply=& $race $root $lab $id $offer $gate $retry
+            Require ($reply -like '*already consumed*') 'A late dispatch with no Windows prompt could be replayed.'
+        }
+        Require (!(Test-Path "$dir\uac.request") -and (Get-FileHash $result).Hash -ceq $hash) 'Timeout changed the test result or requested Windows.'
+    }
+    'PASS expired dispatch notifies without replaying an already delivered choice'
     [IO.File]::WriteAllText("$dir\uac.request",'')
     function Get-RdpStatus { [pscustomobject]@{exitCode=1;jobDirectory=$dir;reason='workerLost'} }
     $s=Read-RdpJson $result

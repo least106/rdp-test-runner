@@ -525,6 +525,7 @@ function New-RdpExitOffer($Context) {
         $review.batchId=[guid]::NewGuid().ToString('N')
     }
     $review.state='awaitingChoice'
+    if ($Context.Request.trackDelivery) { $review.trackDelivery=$true }
     $review.offerId=[guid]::NewGuid().ToString('N')
     $review.logon=[string][RdpTest.TestSessionApi]::LogonTime($a.session)
     $review.offeredAt=[DateTime]::UtcNow.ToString('o')
@@ -612,6 +613,25 @@ function Invoke-RdpExitConfirmation($Context) {
     return $review
 }
 
+# A choice must be timely when recorded. Startup and all subsequent
+# validation consume the same 60 seconds, including a slow PowerShell launch.
+# Mirror ExitConfirmation.Timely in the independently checking helper.
+function Set-RdpReviewDispatchTiming($Review,[datetime]$Offered,[datetime]$Chosen,[datetime]$Requested,[datetime]$Accepted) {
+    $Review.dispatchMs=[long]($Accepted-$Chosen).TotalMilliseconds
+    if ($Chosen -lt $Offered -or ($Chosen-$Offered).TotalSeconds -ge 300) {
+        throw 'Exit choice outside the original offer window.'
+    }
+    if ($Requested -lt $Chosen -or $Accepted -lt $Requested) {
+        throw 'Inconsistent review dispatch timestamps.'
+    }
+    $Review.choiceToRequestMs=[long]($Requested-$Chosen).TotalMilliseconds
+    $Review.requestToClaimMs=[long]($Accepted-$Requested).TotalMilliseconds
+    if (($Accepted-$Chosen).TotalSeconds -ge 60) {
+        $Review.state='expired'
+        $Review.reason='dispatchTimeout'
+    }
+}
+
 function Start-RdpExitReview($Context,$Review) {
     $request=$Context.Request
     $inbox=Join-Path $Context.Config.stateRoot "inbox\$($Context.SubmitterSid)"
@@ -627,19 +647,22 @@ function Start-RdpExitReview($Context,$Review) {
         $request.consoleLogon -cne [string][RdpTest.TestSessionApi]::LogonTime($request.originSessionId))) {
         throw 'The original console login changed.'
     }
-    $chosen=[DateTimeOffset]::Parse($decision.chosenAt).UtcDateTime
-    $accepted=[IO.File]::GetCreationTimeUtc((Join-Path $dir 'claimed'))
-    $age=$accepted-$chosen
-    $review.dispatchMs=[long]$age.TotalMilliseconds
-    if (!(Test-RdpExitOffer $job $source $Context.SubmitterSid $request.originSessionId $Context.JobId) -or
+    if (!(Test-RdpExitBinding $job $source $Context.SubmitterSid $request.originSessionId $Context.JobId) -or
         $decision.id -cne $original -or $decision.offerId -cne $Context.JobId -or $decision.choice -cne 'showUac' -or
         [IO.File]::Exists("$inbox\$original.cancel") -or
         $job.project -cne $request.project -or $job.suite -cne $request.suite -or $job.snapshot -cne $request.snapshot -or
         $job.session -ne $Context.Identity.Session -or $job.exitReview.logon -cne [string][RdpTest.TestSessionApi]::LogonTime($job.session)) {
         throw 'Expired or mismatched review. No Windows confirmation requested.'
     }
-    if ($age.TotalSeconds -lt 0 -or $age.TotalSeconds -ge 15) {
-        $review.state='expired'; $review.reason='dispatchTimeout'; return
+    $offered=(ConvertTo-RdpTime $job.exitReview.offeredAt).UtcDateTime
+    $chosen=(ConvertTo-RdpTime $decision.chosenAt).UtcDateTime
+    $requested=(ConvertTo-RdpTime $request.requestedAt).UtcDateTime
+    $accepted=[IO.File]::GetCreationTimeUtc((Join-Path $dir 'claimed'))
+    Set-RdpReviewDispatchTiming $review $offered $chosen $requested $accepted
+    if ($review.state -ceq 'expired') { return }
+    $deadline=$chosen.AddSeconds(60)
+    if ([datetime]::UtcNow -ge $deadline) {
+        $review.state='expired'; $review.reason='preparationTimeout'; return
     }
     $review.image=$job.exitReview.image
     $review.pid=$job.exitReview.pid
@@ -650,6 +673,9 @@ function Start-RdpExitReview($Context,$Review) {
         $suite=Resolve-RdpSuite $Context.Config $job.project $job.suite $Context.SubmitterSid $source.overrides
         if ($suite.Snapshot -cne $job.snapshot) { throw 'The test snapshot changed.' }
     } finally { $review.snapshotMs=$timer.ElapsedMilliseconds }
+    if ([datetime]::UtcNow -ge $deadline) {
+        $review.state='expired'; $review.reason='preparationTimeout'; return
+    }
     $review.stage='targets'
     $timer.Restart()
     try {
@@ -660,7 +686,7 @@ function Start-RdpExitReview($Context,$Review) {
     } finally { $review.targetMs=$timer.ElapsedMilliseconds }
     $review.stage='desktop'
     $review.preparationMs=[long]([datetime]::UtcNow-$accepted).TotalMilliseconds
-    if (([datetime]::UtcNow-$chosen).TotalSeconds -ge 60) {
+    if ([datetime]::UtcNow -ge $deadline) {
         $review.state='expired'; $review.reason='preparationTimeout'; return
     }
     Initialize-RdpActivity
@@ -681,7 +707,7 @@ function Start-RdpExitReview($Context,$Review) {
     try {
         $issued=[IO.File]::GetCreationTimeUtc($path)
         $review.preparationMs=[long]($issued-$accepted).TotalMilliseconds
-        if ($issued -lt $accepted -or ($issued-$chosen).TotalSeconds -ge 60) {
+        if ($issued -lt $accepted -or $issued -ge $deadline) {
             $review.state='expired'; $review.reason='preparationTimeout'; return
         }
         $review.requestedAt=$issued.ToString('o')
@@ -825,6 +851,10 @@ function Invoke-RdpWorker {
              $identity.UserSid -ne $submission.Sid -or $request.requireAutoApproval)) {
             throw 'Cleanup notices require a dedicated same-account interactive test.'
         }
+        if ($request.PSObject.Properties['trackDelivery'] -and
+            ($request.trackDelivery -isnot [bool] -or !$request.trackDelivery -or !$request.confirmCleanup)) {
+            throw 'Tracking requires explicit interactive cleanup.'
+        }
         if ($request.PSObject.Properties['confirmCleanup']) {
             $c=$request.confirmCleanup
             if ($c -isnot [pscustomobject] -or $request.PSObject.Properties['promptForCleanup'] -or
@@ -928,7 +958,17 @@ function Invoke-RdpWorker {
             catch { $result.handoffGuard=@{instances=@();observationError='handoffCheckFailed'} }
         }
         if ($result.confirmCleanup) {
-            try { $result.exitReview=New-RdpExitOffer $context }
+            try {
+                $offer=New-RdpExitOffer $context
+                if ($offer.trackDelivery) {
+                    # Index only opted-in offers. An interrupted write without
+                    # a matching terminal result is never a valid notification.
+                    Write-RdpJson ([IO.Path]::ChangeExtension($submission.Path,'notice.json')) @{
+                        id=$JobId;offerId=$offer.offerId;offeredAt=$offer.offeredAt
+                    }
+                }
+                $result.exitReview=$offer
+            }
             catch { $result.exitReview=@{state='unavailable';error=$_.Exception.GetBaseException().Message} }
         }
         if ($result.mode -eq 'review' -and $result.state -eq 'passed') {

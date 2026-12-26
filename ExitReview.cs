@@ -24,7 +24,7 @@ using EventAccess = System.Threading.EventWaitHandleAcl;
 using EventAccess = System.Threading.EventWaitHandle;
 #endif
 
-[assembly: AssemblyVersion("0.3.6.0")]
+[assembly: AssemblyVersion("0.3.7.0")]
 namespace RdpTest {
     [DataContract]
     sealed class Seen {
@@ -43,6 +43,33 @@ namespace RdpTest {
     [DataContract]
     sealed class Submitted {
         [DataMember] public Companion confirmCleanup { get; set; }
+        [DataMember] public object trackDelivery { get; set; }
+        [DataMember] public string id { get; set; }
+        [DataMember] public string reviewOf { get; set; }
+        [DataMember] public string mode { get; set; }
+        [DataMember] public int targetSessionId { get; set; }
+        [DataMember] public int originSessionId { get; set; }
+        [DataMember] public string targetUserSid { get; set; }
+        [DataMember] public string targetAccount { get; set; }
+        [DataMember] public string consoleLogon { get; set; }
+        [DataMember] public string project { get; set; }
+        [DataMember] public string suite { get; set; }
+        [DataMember] public string snapshot { get; set; }
+        [DataMember] public string approvalId { get; set; }
+    }
+    [DataContract]
+    sealed class ReviewAttempt {
+        [DataMember] public string id { get; set; }
+        [DataMember] public string offerId { get; set; }
+        [DataMember] public string batchId { get; set; }
+        [DataMember] public string desktop { get; set; }
+        [DataMember] public object retry { get; set; }
+        [DataMember] public string receivedAt { get; set; }
+    }
+    [DataContract]
+    sealed class ReviewDispatch {
+        [DataMember] public string instance { get; set; }
+        [DataMember] public string error { get; set; }
     }
     [DataContract]
     sealed class Companion {
@@ -69,11 +96,12 @@ namespace RdpTest {
         [DataMember] public string offerId { get; set; }
         [DataMember] public string choice { get; set; }
         [DataMember] public string chosenAt { get; set; }
-        [DataMember] public bool remind { get; set; }
+        [DataMember] public object remind { get; set; }
         [DataMember] public string batchId { get; set; }
     }
     [DataContract]
     sealed class IdleReminder {
+        [DataMember] public string kind { get; set; }
         [DataMember] public string id { get; set; }
         [DataMember] public string state { get; set; }
         [DataMember] public string original { get; set; }
@@ -85,6 +113,21 @@ namespace RdpTest {
     }
     [DataContract]
     sealed class ExitOffer {
+        [DataMember] public object trackDelivery { get; set; }
+        [DataMember] public string reviewJobId { get; set; }
+        [DataMember] public string stage { get; set; }
+        [DataMember] public string reason { get; set; }
+        [DataMember] public string handoff { get; set; }
+        [DataMember] public string consentDesktop { get; set; }
+        [DataMember] public string finished { get; set; }
+        [DataMember] public object uacRequested { get; set; }
+        // A pre-Windows receipt omits these fields entirely. Even a null
+        // value is ambiguous and must rule out another prompt.
+        internal bool HasHelperEvidence { get; private set; }
+        [DataMember] object requestedAt { get { return null; } set { HasHelperEvidence=true; } }
+        [DataMember] object uacRequestedAt { get { return null; } set { HasHelperEvidence=true; } }
+        [DataMember] object helperExitCode { get { return null; } set { HasHelperEvidence=true; } }
+        [DataMember] object helperCheckMs { get { return null; } set { HasHelperEvidence=true; } }
         [DataMember] public string state { get; set; }
         [DataMember] public string offerId { get; set; }
         [DataMember] public string offeredAt { get; set; }
@@ -93,7 +136,9 @@ namespace RdpTest {
         [DataMember] public Seen[] instances { get; set; }
         [DataMember] public string created { get; set; }
         [DataMember] public string image { get; set; }
-        [DataMember] public int pid { get; set; }
+        // A batch timeout can explicitly serialize a null scalar PID.
+        // Each Seen entry still requires its own verified process identity.
+        [DataMember] public int? pid { get; set; }
     }
     [DataContract]
     sealed class Run {
@@ -107,6 +152,8 @@ namespace RdpTest {
         [DataMember(IsRequired=true)] public bool interactive { get; set; }
         [DataMember] public bool? managed { get; set; }
         [DataMember] public string userSid { get; set; }
+        [DataMember] public string account { get; set; }
+        [DataMember] public string approvalId { get; set; }
         [DataMember] public string submitterSid { get; set; }
         [DataMember] public int originSessionId { get; set; }
         [DataMember] public string consoleLogon { get; set; }
@@ -114,6 +161,7 @@ namespace RdpTest {
         [DataMember] public string project { get; set; }
         [DataMember] public string suite { get; set; }
         [DataMember] public string started { get; set; }
+        [DataMember] public string finished { get; set; }
         [DataMember] public string rootStartedAt { get; set; }
         [DataMember] public string observedAt { get; set; }
         [DataMember] public int rootPid { get; set; }
@@ -501,12 +549,17 @@ namespace RdpTest {
                 var r=Check(id);
                 string digest=Read(dir,"console.ready");
                 var inbox=Run.Child(Run.Child(Run.Child(ReviewSession.Root,"state"),"inbox"),ReviewSession.Sid);
-                var choice=Run.ReadRecord<ExitChoice>(inbox,r.reviewOf+".choice.json");
-                if (choice.choice=="busy" && choice.remind)
-                    choice=Run.ReadRecord<ExitChoice>(inbox,r.reviewOf+".reply.json");
-                var age=DateTime.UtcNow-Catalog.Utc(choice.chosenAt);
-                if (!Regex.IsMatch(digest,@"\A[A-F0-9]{64}\z") || choice.id!=r.reviewOf || choice.offerId!=id ||
-                    choice.consoleLogon!=r.consoleLogon || choice.choice!="showUac" || choice.remind ||
+                var jobs=Run.Child(Run.Child(ReviewSession.Root,"state"),"jobs");
+                var source=Run.Read(Run.Child(jobs,r.reviewOf),"result.json");
+                DateTime offered;
+                string binding;
+                var choice=ExitConfirmation.Decision(inbox,jobs,source,r,out offered,out binding);
+                if (choice==null) return 5;
+                var chosen=Catalog.Utc(choice.chosenAt);
+                var age=DateTime.UtcNow-chosen;
+                if (!Regex.IsMatch(digest,@"\A[A-F0-9]{64}\z") ||
+                    !ExitConfirmation.Timely(offered,chosen,File.GetCreationTimeUtc(Run.Child(dir,"claimed")),
+                        File.GetCreationTimeUtc(Run.Child(dir,"finish.claim"))) ||
                     age<TimeSpan.Zero || age.TotalSeconds>=60 || File.Exists(Path.Combine(inbox,id+".cancel")) ||
                     File.Exists(Path.Combine(inbox,r.reviewOf+".cancel"))) return 5;
                 int code=ExitConfirmation.Prompt(id,digest,true);
@@ -580,12 +633,140 @@ namespace RdpTest {
             return targets;
         }
 
-        // The locked worker claim is created on dispatch, before the snapshot
-        // scan. The separate finish lease begins only after validation.
+        // A timely choice starts one preparation deadline. Worker startup
+        // and snapshot checks share it. Only then can the finish lease begin.
         internal static bool Timely(DateTime offered,DateTime chosen,DateTime accepted,DateTime issued) {
             return offered<=chosen && (chosen-offered).TotalSeconds<300 &&
-                chosen<=accepted && (accepted-chosen).TotalSeconds<15 &&
-                accepted<=issued && (issued-chosen).TotalSeconds<60;
+                chosen<=accepted && accepted<=issued && (issued-chosen).TotalSeconds<60;
+        }
+
+        static bool PriorReview(Run record,Submitted request,string sid) {
+            return record.id==request.id && record.reviewOf==request.reviewOf && record.mode=="review" &&
+                record.workerPid>0 && record.interactive && record.managed==false &&
+                record.session==request.targetSessionId && record.originSessionId==request.originSessionId &&
+                record.userSid==request.targetUserSid && record.account==request.targetAccount &&
+                record.submitterSid==sid && record.consoleLogon==request.consoleLogon &&
+                record.project==request.project && record.suite==request.suite && record.snapshot==request.snapshot &&
+                record.approvalId==request.approvalId;
+        }
+
+        // A retry is a new question, never a second use of the first consent.
+        // Verify the completed worker's receipt independently of the dispatcher.
+        static string TimeoutBinding(string inbox,string jobs,Run source,ExitChoice first,DateTime claimed) {
+            string key=first.offerId;
+            foreach (string leaf in new [] {key+".cancel",key+".recovered.json",key+".not-started.json",
+                source.id+".cancel",source.id+".allow.json"}) {
+                string path=Path.Combine(inbox,leaf);
+                if (File.Exists(path) || Directory.Exists(path)) return null;
+            }
+            foreach (string leaf in new [] {key+".json",key+".review-attempt.json",key+".dispatch.json"})
+                if (!File.Exists(Path.Combine(inbox,leaf))) return null;
+            foreach (string leaf in new [] {"claimed","started.json","result.json"})
+                if (!File.Exists(Path.Combine(jobs,key,leaf))) return null;
+            var dir=Run.Child(jobs,key);
+            if (Catalog.Locked(dir,"claimed")) return null;
+            foreach (string path in Directory.EnumerateFileSystemEntries(dir)) {
+                string name=Path.GetFileName(path);
+                if (name.Equals("finish.claim",IgnoreCase) || name.Equals("uac.request",IgnoreCase) ||
+                    name.StartsWith("console.",IgnoreCase)) return null;
+            }
+            var attempt=Run.ReadRecord<ReviewAttempt>(inbox,key+".review-attempt.json");
+            var dispatch=Run.ReadRecord<ReviewDispatch>(inbox,key+".dispatch.json");
+            var request=Run.ReadRecord<Submitted>(inbox,key+".json");
+            Guid instance;
+            if (attempt.id!=source.id || attempt.offerId!=key || (attempt.batchId??"")!=(first.batchId??"") ||
+                !(attempt.retry is bool) || attempt.desktop!=(first.consoleLogon==null ? "rdp" : "console") ||
+                attempt.receivedAt==null || Catalog.Utc(attempt.receivedAt)>Catalog.Utc(first.chosenAt) ||
+                !String.IsNullOrEmpty(dispatch.error) || !Guid.TryParse(dispatch.instance,out instance) || instance==Guid.Empty ||
+                request.id!=key || request.mode!="review" || request.reviewOf!=source.id ||
+                request.targetSessionId!=source.session || request.targetUserSid!=source.userSid ||
+                request.originSessionId!=source.originSessionId || request.consoleLogon!=first.consoleLogon ||
+                request.project!=source.project || request.suite!=source.suite || request.snapshot!=source.snapshot) return null;
+            var begin=Run.Read(dir,"started.json");
+            var old=Run.Read(dir,"result.json");
+            var r=old.exitReview;
+            if (!PriorReview(begin,request,source.submitterSid) || !PriorReview(old,request,source.submitterSid) ||
+                begin.state!="running" || begin.workerPid!=old.workerPid || begin.started!=old.started ||
+                old.state!="passed" || old.exitCode!=0 || old.stage!="complete" ||
+                r==null || r.reviewJobId!=key || r.state!="expired" || r.handoff!="ready" ||
+                !Object.Equals(r.uacRequested,false) || r.HasHelperEvidence ||
+                r.consentDesktop!=attempt.desktop ||
+                (first.consoleLogon!=null && !Regex.IsMatch(first.consoleLogon,@"\A[1-9][0-9]{0,18}\z"))) return null;
+            if (!(r.reason=="dispatchTimeout" && r.stage=="binding") &&
+                !(r.reason=="preparationTimeout" && (r.stage=="binding" || r.stage=="snapshot" || r.stage=="desktop"))) return null;
+            if (old.started==null || old.finished==null || r.finished==null ||
+                Catalog.Utc(old.started)<Catalog.Utc(first.chosenAt) || Catalog.Utc(r.finished)<Catalog.Utc(old.started) ||
+                Catalog.Utc(old.finished)<Catalog.Utc(r.finished) || claimed<Catalog.Utc(old.finished)) return null;
+            return String.Join("\n",new [] {r.reason,r.stage,r.consentDesktop,first.consoleLogon,dispatch.instance,
+                attempt.receivedAt,attempt.retry.ToString(),old.workerPid.ToString(),old.started,r.finished,old.finished});
+        }
+
+        static bool Delivered(IdleReminder note,DateTime since,int quietSeconds) {
+            if (note.state!="delivered" || note.claimedAt==null || note.offeredAt==null) return false;
+            var claimed=Catalog.Utc(note.claimedAt);
+            var offered=Catalog.Utc(note.offeredAt);
+            return (claimed-since).TotalSeconds>=quietSeconds && claimed<=offered &&
+                (offered-claimed).TotalSeconds<60 && (offered-since).TotalSeconds<7200;
+        }
+
+        // Both the RDP observer and the console dispatcher must resolve exactly
+        // the same offer. A claim alone cannot authorize a Windows prompt.
+        internal static ExitChoice Decision(string inbox,string jobs,Run source,Run review,out DateTime offered,out string binding) {
+            string id=review.reviewOf;
+            var offer=source.exitReview;
+            offered=DateTime.MinValue;
+            binding=null;
+            if (source.id!=id || offer==null || !Catalog.ValidKey(offer.offerId) ||
+                (offer.trackDelivery!=null && !(offer.trackDelivery is bool))) return null;
+            bool tracked=Object.Equals(offer.trackDelivery,true);
+            string firstId=offer.offerId;
+            binding=firstId;
+            offered=Catalog.Utc(offer.offeredAt);
+            if (tracked) {
+                if (!File.Exists(Path.Combine(inbox,id+".initial.json")) ||
+                    !Object.Equals(Run.ReadRecord<Submitted>(inbox,id+".json").trackDelivery,true)) return null;
+                var initial=Run.ReadRecord<IdleReminder>(inbox,id+".initial.json");
+                if (initial.kind!="initial" || initial.id!=id || initial.original!=firstId ||
+                    initial.batchId!=offer.batchId || initial.busyAt!=offer.offeredAt ||
+                    !Catalog.ValidKey(initial.offerId) || initial.offerId==firstId || initial.offerId==id ||
+                    initial.offerId==offer.batchId || review.id==firstId || !Delivered(initial,offered,0)) return null;
+                firstId=initial.offerId;
+                offered=Catalog.Utc(initial.offeredAt);
+                binding+="\ninitial\n"+initial.busyAt+"\n"+initial.claimedAt+"\n"+initial.offeredAt+"\n"+firstId;
+            }
+            if (!File.Exists(Path.Combine(inbox,id+".choice.json"))) return null;
+            var choice=Run.ReadRecord<ExitChoice>(inbox,id+".choice.json");
+            if (choice.id!=id || choice.offerId!=firstId || choice.batchId!=offer.batchId) return null;
+            if (review.id!=firstId) {
+                bool busy=choice.choice=="busy" && Object.Equals(choice.remind,true);
+                bool retry=tracked && choice.choice=="showUac" && Object.Equals(choice.remind,false);
+                if (!busy && !retry) return null;
+                var since=Catalog.Utc(choice.chosenAt);
+                if (since<offered || (since-offered).TotalSeconds>=300) return null;
+                if (!File.Exists(Path.Combine(inbox,id+".reminder.json")) || !File.Exists(Path.Combine(inbox,id+".reply.json"))) return null;
+                var note=Run.ReadRecord<IdleReminder>(inbox,id+".reminder.json");
+                if (note.id!=id || note.batchId!=offer.batchId || note.original!=firstId ||
+                    note.offerId!=review.id || note.busyAt!=choice.chosenAt) return null;
+                if (retry ? note.kind!="preWindowsTimeout" : (note.kind!=null && note.kind!="busy")) return null;
+                offered=Catalog.Utc(note.offeredAt);
+                if (note.state=="delivered") {
+                    if (!Delivered(note,since,3)) return null;
+                    if (retry) {
+                        var prior=TimeoutBinding(inbox,jobs,source,choice,Catalog.Utc(note.claimedAt));
+                        if (prior==null) return null;
+                        binding+="\npreWindowsTimeout\n"+prior;
+                    }
+                    binding+="\n"+note.claimedAt;
+                } else if (tracked || note.state!="issued" || note.claimedAt!=null || offer.batchId!=null ||
+                    (offered-since).TotalSeconds<3 || (offered-since).TotalSeconds>=7200) return null;
+                binding+="\n"+note.busyAt+"\n"+note.offeredAt;
+                choice=Run.ReadRecord<ExitChoice>(inbox,id+".reply.json");
+            }
+            if (choice.id!=id || choice.offerId!=review.id || choice.batchId!=offer.batchId || choice.choice!="showUac" ||
+                ((tracked || choice.remind!=null) && !Object.Equals(choice.remind,false)) ||
+                review.consoleLogon!=choice.consoleLogon) return null;
+            if (tracked) binding+="\n"+review.originSessionId+"\n"+review.session+"\n"+(choice.consoleLogon==null?"rdp":"console");
+            return choice;
         }
 
         internal static ExitConfirmation Match(string root,string reviewId,string sid,int session,long logon,Catalog catalog) {
@@ -606,7 +787,6 @@ namespace RdpTest {
             var source=Run.Read(dir,"result.json");
             var offer=source.exitReview;
             var inbox=Run.Child(Run.Child(state,"inbox"),sid);
-            var choice=Run.ReadRecord<ExitChoice>(inbox,id+".choice.json");
             var request=start.confirmCleanup;
             if (request==null || !Catalog.ValidKey(request.registration) || !SafeText(request.description)) return null;
             bool temporary=request.targets!=null;
@@ -625,13 +805,12 @@ namespace RdpTest {
                 source.snapshot!=start.snapshot || source.project!=start.project || source.suite!=start.suite ||
                 offer==null || !Catalog.ValidKey(offer.offerId) || offer.offerId==id || offer.state!="awaitingChoice" ||
                 offer.logon!=logon.ToString(CultureInfo.InvariantCulture) || offer.image!=request.image ||
-                choice.id!=id || choice.offerId!=offer.offerId || choice.batchId!=offer.batchId ||
                 File.Exists(Path.Combine(inbox,reviewId+".cancel"))) return null;
             if (items.Length==1) {
                 if (offer.instances!=null || offer.batchId!=null || offer.pid!=app.pid || offer.created!=app.created) return null;
             } else {
                 if (!Catalog.ValidKey(offer.batchId) || offer.batchId==id || offer.batchId==reviewId || offer.batchId==offer.offerId ||
-                    offer.pid!=0 || offer.created!=null || offer.instances==null || offer.instances.Length!=items.Length) return null;
+                    offer.pid.GetValueOrDefault()!=0 || offer.created!=null || offer.instances==null || offer.instances.Length!=items.Length) return null;
                 for (int i=0;i<items.Length;i++) {
                     var expected=offer.instances[i];
                     var row=items[i];
@@ -640,30 +819,11 @@ namespace RdpTest {
                         (i>0 && row.App.pid<=items[i-1].App.pid)) return null;
                 }
             }
-            var offered=Catalog.Utc(offer.offeredAt);
-            if (offered<Catalog.Utc(job.rootExitedAt)) return null;
-            string binding=offer.offerId;
-            if (offer.offerId!=reviewId) {
-                // A busy choice only permits one new question. It can never
-                // stand in for a fresh reply to that exact question.
-                if (choice.choice!="busy" || !choice.remind) return null;
-                var busy=Catalog.Utc(choice.chosenAt);
-                if (busy<offered || (busy-offered).TotalSeconds>=300) return null;
-                var note=Run.ReadRecord<IdleReminder>(inbox,id+".reminder.json");
-                if (note.id!=id || note.batchId!=offer.batchId || note.original!=offer.offerId ||
-                    note.offerId!=reviewId || note.busyAt!=choice.chosenAt) return null;
-                offered=Catalog.Utc(note.offeredAt);
-                if (note.state=="delivered") {
-                    var claimed=Catalog.Utc(note.claimedAt);
-                    if ((claimed-busy).TotalSeconds<3 || offered<claimed || (offered-claimed).TotalSeconds>=60) return null;
-                    binding+="\n"+note.claimedAt;
-                } else if (note.state!="issued" || note.claimedAt!=null || offer.batchId!=null) return null;
-                if ((offered-busy).TotalSeconds<3 || (offered-busy).TotalSeconds>=7200) return null;
-                binding+="\n"+note.busyAt+"\n"+note.offeredAt;
-                choice=Run.ReadRecord<ExitChoice>(inbox,id+".reply.json");
-            }
-            if (choice.id!=id || choice.offerId!=reviewId || choice.batchId!=offer.batchId || choice.choice!="showUac" || choice.remind) return null;
-            if (review.consoleLogon!=choice.consoleLogon) return null;
+            if (Catalog.Utc(offer.offeredAt)<Catalog.Utc(job.rootExitedAt)) return null;
+            DateTime offered;
+            string binding;
+            var choice=Decision(inbox,jobs,source,review,out offered,out binding);
+            if (choice==null) return null;
             if (review.consoleLogon!=null) {
                 if (!Regex.IsMatch(review.consoleLogon,@"\A[1-9][0-9]{0,18}\z")) return null;
                 binding+="\nconsole\n"+review.originSessionId+"\n"+review.consoleLogon+"\n"+session;

@@ -4,6 +4,8 @@
 
 ## Requirements
 
+For [exit questions across chats](security.en.md#recovery-across-chats), update both the runner and the Skill to v0.3.7. Add `-TrackDelivery` to new interactive cleanup runs. Existing manifests remain valid and previous jobs do not generate new first questions.
+
 Use [PowerShell 7.6 or later in the 7.x series](https://learn.microsoft.com/en-us/powershell/scripting/install/install-powershell-on-windows) for Windows. Install the 64-bit version for all users in `%ProgramFiles%\PowerShell\7`. Windows PowerShell 5.1 is optional. The Windows .NET Framework compiler builds the local helpers without an SDK or package download.
 
 The windowless worker prefers that machine-wide `pwsh.exe` and falls back to the system Windows PowerShell executable only when a compatible machine-wide 7.x installation is absent. A failed job is never retried under another shell. Script suites and the drawing probe run in the worker edition. The queue coordinator follows the submitting shell. Read `workerEdition` and `workerPowerShell` in `started.json` or `result.json` to verify the worker. Updating files preserves existing direct Windows PowerShell task actions. Use the `-WorkerHost Windowless` migration below to switch one explicitly.
@@ -87,7 +89,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.6.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.7.0') { throw "Unexpected version of $name" }
 }
 ~~~
 

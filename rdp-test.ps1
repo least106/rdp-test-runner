@@ -19,7 +19,8 @@ function Add-RdpCleanupStatus($Status,$Request,[switch]$Stop) {
     if (!$Stop -and !$Status.activity.interactive) { return }
     Update-RdpReviewStatus $config $identity $inbox $Status $Request
     Add-RdpGuardStatus $Status $inbox
-    if ($Status.handoffOverridden -and $Status.exitReview.state -ceq 'awaitingChoice') {
+    if ($Status.handoffOverridden -and $Status.exitReview.state -cin 'awaitingChoice','pendingDelivery') {
+        if ($Status.initialPending) { $Status.initialPending=$false }
         $Status.exitReview.state='kept'
         $Status.reviewPending=$false
         $Status.reminderPending=$false
@@ -28,19 +29,33 @@ function Add-RdpCleanupStatus($Status,$Request,[switch]$Stop) {
         $cleanup = Get-RdpCleanup $Status $Request $identity $inbox -Stop:$Stop
         $Status | Add-Member -MemberType NoteProperty -Name cleanup -Value $cleanup
         # A later application exit must not erase an expired or kept choice.
-        $pendingReply=$Status.exitReview.reminded -and $Status.exitReview.state -ceq 'awaitingChoice'
-        if (($Status.reviewPending -or $Status.reminderPending -or $pendingReply) -and
+        $pendingReply=($Status.exitReview.reminded -or $Status.exitReview.trackDelivery) -and $Status.exitReview.state -ceq 'awaitingChoice'
+        if (($Status.reviewPending -or $Status.initialPending -or $Status.reminderPending -or $pendingReply) -and
             (Test-RdpExitObserved $Status.exitReview $cleanup)) {
+            if ($Status.initialPending) { $Status.initialPending=$false }
             $Status.reviewPending=$false
             $Status.reminderPending=$false
             $Status.exitReview.state='unavailable'
+        }
+        if ($Request.trackDelivery -and !$identity.Elevated -and $Status.exitReview.state -ceq 'expired' -and
+            $Status.exitReview.reason -cin 'dispatchTimeout','preparationTimeout') {
+            $pending=Get-RdpPendingReminder $config $identity $inbox $Status.id
+            if ($pending.kind -ceq 'preWindowsTimeout' -and !(Test-RdpExitObserved $pending.job.exitReview $cleanup)) {
+                $Status.reminderPending=$true
+                $Status | Add-Member NoteProperty reminderKind $pending.kind
+                $Status | Add-Member NoteProperty reminderTarget $pending.job.exitReview
+            }
         }
     } catch {
         if ($Stop) { throw }
         $Status | Add-Member -MemberType NoteProperty -Name cleanupError -Value $_.Exception.Message
     }
-    if ($Status.reviewPending) {
-        $until=Get-RdpHandoffUntil $Status $Request $inbox
+    if ($Status.reviewPending -or $Status.initialPending) {
+        # A claim or a later delivery cannot extend the original FIFO deadline.
+        $original=if ($Status.initialPending) {
+            @{id=$Status.id;exitReview=@{state='awaitingChoice';offeredAt=$Status.exitReview.offeredAt}}
+        } else { $Status }
+        $until=Get-RdpHandoffUntil $original $Request $inbox
         if ($until) { $Status.exitReview | Add-Member NoteProperty handoffUntil $until }
     }
     Add-RdpReviewDelivery $config $inbox $Status
@@ -87,8 +102,8 @@ try {
         Write-RdpReply @{state='verified';version=[RdpTest.QueueStore].Assembly.GetName().Version.ToString()}
         exit 0
     }
-    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumequeue','allowhandoff','run','resume','status','cancel','stop','review','remind','recover','delivered','drain','preparelaunch','launch') {
-        throw 'Usage: rdp-test sessions | projects | desktop | queue | resources | pause | resumeQueue | allowHandoff ID | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300]] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300]] | prepareLaunch ID --paths PATHS [--foreground-last] | launch ID --paths PATHS --launch-id DIGEST [--foreground-last] | status ID | cancel ID | stop ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac|showConsoleUac [--batch ID]'
+    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumequeue','allowhandoff','run','resume','status','cancel','stop','review','remind','claim','recover','delivered','drain','preparelaunch','launch') {
+        throw 'Usage: rdp-test sessions | projects | desktop | queue | resources | pause | resumeQueue | allowHandoff ID | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300] [--delivery tracked]] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300] [--delivery tracked]] | prepareLaunch ID --paths PATHS [--foreground-last] | launch ID --paths PATHS --launch-id DIGEST [--foreground-last] | status ID | cancel ID | stop ID | claim ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac|showConsoleUac [--batch ID]'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -164,6 +179,11 @@ try {
     if ($command -eq 'drain') {
         if ($args.Count -ne 1) { throw 'Unexpected coordinator arguments.' }
         Invoke-RdpCoordinator $config $identity $inbox
+        exit 0
+    }
+    if ($command -eq 'claim') {
+        if ($args.Count -ne 2 -or $args[1] -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Expected claim ID.' }
+        Write-RdpReply (Receive-RdpReminders $config $identity $inbox 1 $args[1] -InitialOnly)
         exit 0
     }
     if ($command -eq 'recover') {
@@ -274,7 +294,7 @@ try {
     $pending = $null
     $first = 1
     $allowed = @('--session','--wait','--desktop','--request-id')
-    if ($command -eq 'run') { $allowed += @('--project','--suite','--set','--mode','--approval','--cleanup','--cleanup-app','--cleanup-paths','--cleanup-description','--cleanup-grace','--high-load-apps') }
+    if ($command -eq 'run') { $allowed += @('--project','--suite','--set','--mode','--approval','--cleanup','--cleanup-app','--cleanup-paths','--cleanup-description','--cleanup-grace','--delivery','--high-load-apps') }
     if ($command -eq 'refresh') { $allowed = @('--project','--suite') }
     if ($command -eq 'inspect') { $allowed = @('--project','--suite','--set') }
     if ($command -eq 'resume') {
@@ -287,7 +307,7 @@ try {
             throw 'Job is not waiting in this origin session.'
         }
         $first = 2
-        $allowed = @('--session','--wait','--cleanup','--cleanup-app','--cleanup-paths','--cleanup-description','--cleanup-grace','--high-load-apps')
+        $allowed = @('--session','--wait','--cleanup','--cleanup-app','--cleanup-paths','--cleanup-description','--cleanup-grace','--delivery','--high-load-apps')
     }
     for ($i=$first; $i -lt $args.Count; $i+=2) {
         $key = $args[$i]
@@ -354,6 +374,10 @@ try {
     $promptForCleanup=$options['--cleanup'] -ceq 'prompt'
     $perRun=$options['--cleanup'] -ceq 'paths'
     $confirmCleanup=$perRun -or $options['--cleanup'] -ceq 'confirm'
+    $tracked=$options.ContainsKey('--delivery')
+    if ($tracked -and (!$confirmCleanup -or $options['--delivery'] -cne 'tracked')) {
+        throw '--delivery tracked requires --cleanup confirm or paths.'
+    }
     $grace=60
     if ($options.ContainsKey('--cleanup-grace')) {
         if (!$confirmCleanup -or $options['--cleanup-grace'] -cnotmatch '\A(?:0|[1-9][0-9]{0,2})\z' -or
@@ -467,6 +491,7 @@ try {
             if ($perRun) { $intent=Get-RdpIntent @($intent,'cleanup-paths',$plan) }
             elseif ($confirmCleanup) { $intent=Get-RdpIntent @($intent,'cleanup-confirm',$bound.CleanupTarget,$options['--cleanup-description']) }
             if ($confirmCleanup) { $intent=Get-RdpIntent @($intent,'cleanup-grace',$grace) }
+            if ($tracked) { $intent=Get-RdpIntent @($intent,'tracked-delivery') }
             if ($heavyNames) { $intent=Get-RdpIntent @($intent,'high-load',$options['--high-load-apps']) }
             $known=if ([IO.File]::Exists("$inbox\$id.json")) { Read-RdpJson "$inbox\$id.json" }
                 elseif ([IO.File]::Exists("$inbox\$id.turn.json")) { (Read-RdpJson "$inbox\$id.turn.json").request }
@@ -507,6 +532,7 @@ try {
             if ($heavyNames) { $request | Add-Member NoteProperty highLoadApps $heavyNames }
             if ($promptForCleanup) { $request | Add-Member NoteProperty promptForCleanup $true }
             if ($confirmCleanup) { $request | Add-Member NoteProperty cleanupGraceSeconds $grace }
+            if ($tracked) { $request | Add-Member NoteProperty trackDelivery $true }
             if ($perRun) { $request | Add-Member NoteProperty confirmCleanup $plan }
             elseif ($confirmCleanup) {
                 $request | Add-Member NoteProperty confirmCleanup ([pscustomobject]@{

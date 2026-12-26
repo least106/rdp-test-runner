@@ -604,6 +604,10 @@ function Test-RdpExitInstances($Job) {
 # An offer is a short-lived reference to a completed test, never an exit permit.
 function Test-RdpExitBinding($Job,$Source,[string]$Sid,[int]$Origin,[string]$OfferId) {
     $r=$Job.exitReview
+    if ($r.trackDelivery -or $Source.trackDelivery) {
+        if ($r.trackDelivery -isnot [bool] -or !$r.trackDelivery -or
+            $Source.trackDelivery -isnot [bool] -or !$Source.trackDelivery) { return $false }
+    }
     if ($OfferId -cnotmatch '\A[a-f0-9]{32}\z' -or $OfferId -eq ('0'*32) -or $OfferId -ceq $Job.id -or
         $r.state -cne 'awaitingChoice' -or $r.offerId -cne $OfferId -or !(Test-RdpReviewableResult $Job) -or
         $Job.mode -cne 'run' -or $Job.id -cne $Source.id -or
@@ -626,24 +630,131 @@ function Test-RdpExitOffer($Job,$Source,[string]$Sid,[int]$Origin,[string]$Offer
     return $age.TotalSeconds -ge 0 -and $age.TotalSeconds -lt 300
 }
 
-# Return the effective decision, projecting a single idle reminder onto the
-# in-memory offer only. Original results and both choices are write-once.
+# Delivery records never authorize a program. Project a fresh, acknowledged
+# offer onto this read only. The test and its original deadlines stay intact.
+function Read-RdpInitialDelivery($Job,$Inbox) {
+    $r=$Job.exitReview
+    $id=$Job.id
+    $path="$Inbox\$id.initial.json"
+    if (![IO.File]::Exists($path)) { return }
+    if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked delivery.' }
+    $note=Read-RdpJson $path
+    if ($note.kind -cne 'initial' -or $note.id -cne $id -or $note.original -cne $r.offerId -or
+        $note.busyAt -cne $r.offeredAt -or [string]$note.batchId -cne [string]$r.batchId) { throw 'Invalid initial delivery.' }
+    if ($note.state -ceq 'unavailable') { return $note }
+    $start=[DateTimeOffset]::Parse($note.busyAt)
+    $claimed=[DateTimeOffset]::Parse($note.claimedAt)
+    $sent=[DateTimeOffset]::Parse($note.offeredAt)
+    if ($note.state -cne 'delivered' -or $note.offerId -cnotmatch '\A[a-f0-9]{32}\z' -or
+        $note.offerId -in $id,$r.offerId,$r.batchId,('0'*32) -or
+        $claimed -lt $start -or $sent -lt $claimed -or $sent -gt [DateTimeOffset]::UtcNow -or
+        ($sent-$claimed).TotalSeconds -ge 60 -or ($sent-$start).TotalSeconds -ge 7200) {
+        throw 'Invalid initial claim.'
+    }
+    $r | Add-Member NoteProperty initialOfferedAt $r.offeredAt
+    $r | Add-Member NoteProperty initialId $r.offerId
+    $r.offerId=$note.offerId
+    $r.offeredAt=$note.offeredAt
+    return $note
+}
+
+# Only a finished, released worker that stopped before the helper was
+# launched can lead to one new question. Missing evidence is not a timeout.
+# Re-read the immutable records on discovery, delivery and use.
+function Get-RdpPreWindowsTimeout($Job,$Inbox,$First) {
+    $id=$Job.id
+    $key=$First.offerId
+    $r=$Job.exitReview
+    if (!$r.trackDelivery -or !$r.initialId -or $First.choice -cne 'showUac' -or
+        $First.remind -isnot [bool] -or $First.remind -or $key -cne $r.offerId -or
+        $key -cnotmatch '\A[a-f0-9]{32}\z' -or $First.id -cne $id -or
+        [string]$First.batchId -cne [string]$r.batchId) { return }
+    $state=[IO.Directory]::GetParent($Inbox).Parent.FullName
+    $dir="$state\jobs\$key"
+    foreach ($path in "$Inbox\$key.cancel","$Inbox\$key.recovered.json","$Inbox\$key.not-started.json",
+        "$Inbox\$id.cancel","$Inbox\$id.allow.json","$dir\finish.claim","$dir\uac.request") {
+        if ([IO.File]::Exists($path) -or [IO.Directory]::Exists($path)) { return }
+    }
+    if ([IO.Directory]::GetFileSystemEntries($dir,'console.*').Length) { return }
+    foreach ($path in $dir,"$dir\claimed","$dir\started.json","$dir\result.json","$Inbox\$key.json",
+        "$Inbox\$key.dispatch.json","$Inbox\$key.review-attempt.json") {
+        if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { return }
+    }
+    if (!(Test-RdpClaimReleased $dir)) { return }
+    $req=Read-RdpJson "$Inbox\$key.json"
+    $dispatch=Read-RdpJson "$Inbox\$key.dispatch.json"
+    $attempt=Read-RdpJson "$Inbox\$key.review-attempt.json"
+    $started=Read-RdpJson "$dir\started.json"
+    $done=Read-RdpJson "$dir\result.json"
+    $e=$done.exitReview
+    $desktop=if ($First.consoleLogon) { 'console' } else { 'rdp' }
+    if ($dispatch.error -or [guid]$dispatch.instance -eq [guid]::Empty -or
+        $attempt.id -cne $id -or $attempt.offerId -cne $key -or $attempt.desktop -cne $desktop -or
+        [string]$attempt.batchId -cne [string]$r.batchId -or $attempt.retry -isnot [bool] -or
+        $req.id -cne $key -or $req.mode -cne 'review' -or $req.reviewOf -cne $id -or
+        $req.targetSessionId -ne $Job.session -or $req.targetUserSid -cne $Job.userSid -or
+        $req.originSessionId -ne $Job.originSessionId -or $req.project -cne $Job.project -or
+        $req.suite -cne $Job.suite -or $req.snapshot -cne $Job.snapshot -or
+        [string]$req.consoleLogon -cne [string]$First.consoleLogon) { return }
+    foreach ($record in $started,$done) {
+        Assert-RdpRecordBinding $record $req $Job.submitterSid
+        if ($record.reviewOf -cne $id -or $record.workerPid -le 0 -or
+            $record.interactive -isnot [bool] -or !$record.interactive -or $record.managed -isnot [bool] -or $record.managed -or
+            [string]$record.consoleLogon -cne [string]$First.consoleLogon) { return }
+    }
+    if ($started.state -cne 'running' -or $started.workerPid -ne $done.workerPid -or $started.started -cne $done.started -or
+        $done.state -cne 'passed' -or $done.stage -cne 'complete' -or !(Test-IsolatedInteger $done.exitCode) -or $done.exitCode -ne 0 -or
+        $e.reviewJobId -cne $key -or $e.state -cne 'expired' -or $e.handoff -cne 'ready' -or $e.consentDesktop -cne $desktop -or
+        $e.uacRequested -isnot [bool] -or $e.uacRequested -or
+        !(($e.reason -ceq 'dispatchTimeout' -and $e.stage -ceq 'binding') -or
+          ($e.reason -ceq 'preparationTimeout' -and $e.stage -cin 'binding','snapshot','desktop'))) { return }
+    foreach ($name in 'uacRequestedAt','requestedAt','helperExitCode','helperCheckMs') {
+        if ($e.PSObject.Properties[$name]) { return }
+    }
+    $chosen=[DateTimeOffset]::Parse($First.chosenAt)
+    $choiceAge=($chosen-[DateTimeOffset]::Parse($r.offeredAt)).TotalSeconds
+    $begin=[DateTimeOffset]::Parse($done.started)
+    $end=[DateTimeOffset]::Parse($e.finished)
+    $finished=[DateTimeOffset]::Parse($done.finished)
+    if ($choiceAge -lt 0 -or $choiceAge -ge 300 -or [DateTimeOffset]::Parse($attempt.receivedAt) -gt $chosen -or
+        $chosen -gt $begin -or $begin -gt $end -or $end -gt $finished -or $finished -gt [DateTimeOffset]::UtcNow) { return }
+    return $finished
+}
+
 function Read-RdpExitChoice($Job,$Inbox) {
     $r=$Job.exitReview
     $id=$Job.id
     $path="$Inbox\$id.choice.json"
+    if ($r.trackDelivery) {
+        $delivery=Read-RdpInitialDelivery $Job $Inbox
+        if (!$delivery) {
+            if ([IO.File]::Exists($path)) { throw 'Missing initial delivery.' }
+            return [pscustomobject]@{choice='pendingDelivery'}
+        }
+        if ($delivery.state -ceq 'unavailable') { return [pscustomobject]@{choice='unavailable'} }
+    }
     if (![IO.File]::Exists($path)) { return }
     $first=Read-RdpJson $path
+    if ($r.trackDelivery -and $first.choice -ceq 'showUac' -and
+        ($first.remind -isnot [bool] -or $first.remind)) { throw 'Invalid initial exit choice.' }
     if ($first.id -cne $id -or $first.offerId -cne $r.offerId -or [string]$first.batchId -cne [string]$r.batchId -or
         $r.offerId -cnotmatch '\A[a-f0-9]{32}\z') { throw 'Mismatched exit decision.' }
-    if ($first.choice -cne 'busy' -or $first.remind -isnot [bool] -or !$first.remind) { return $first }
+    $notePath="$Inbox\$id.reminder.json"
+    $timeout=$r.trackDelivery -and $first.choice -ceq 'showUac' -and [IO.File]::Exists($notePath)
+    if (!$timeout -and ($first.choice -cne 'busy' -or $first.remind -isnot [bool] -or !$first.remind)) { return $first }
 
     $busyAt=[DateTimeOffset]::Parse($first.chosenAt)
     $delay=($busyAt-[DateTimeOffset]::Parse($r.offeredAt)).TotalSeconds
     if ($delay -lt 0 -or $delay -ge 300) { throw 'Invalid initial choice time.' }
-    $notePath="$Inbox\$id.reminder.json"
     if (![IO.File]::Exists($notePath)) { return $first }
     $note=Read-RdpJson $notePath
+    if ($timeout) {
+        if ($note.kind -cne 'preWindowsTimeout' -or $note.state -ceq 'unavailable') { return $first }
+        $finished=Get-RdpPreWindowsTimeout $Job $Inbox $first
+        if (!$finished -or $note.state -cne 'delivered' -or [DateTimeOffset]::Parse($note.claimedAt) -lt $finished) {
+            throw 'Prior Windows request cannot be excluded.'
+        }
+    } elseif ($note.kind -and $note.kind -cne 'busy') { throw 'Invalid reminder kind.' }
     $age=([DateTimeOffset]::Parse($note.offeredAt)-$busyAt).TotalSeconds
     if ($note.id -cne $id -or $note.original -cne $r.offerId -or $note.busyAt -cne $first.chosenAt -or
         $age -lt 3 -or $age -ge 7200) { throw 'Invalid reminder binding.' }
@@ -656,18 +767,20 @@ function Read-RdpExitChoice($Job,$Inbox) {
         $lease=([DateTimeOffset]::Parse($note.offeredAt)-$claimed).TotalSeconds
         if (($claimed-$busyAt).TotalSeconds -lt 3 -or $lease -lt 0 -or $lease -ge 60 -or
             [string]$note.batchId -cne [string]$r.batchId) { throw 'Invalid reminder delivery.' }
-    } elseif ($note.state -cne 'issued' -or $r.batchId -or $note.claimedAt) {
+    } elseif ($note.state -cne 'issued' -or $r.trackDelivery -or $r.batchId -or $note.claimedAt) {
         throw 'Unknown reminder format.'
     }
     if ($note.offerId -cnotmatch '\A[a-f0-9]{32}\z' -or
-        $note.offerId -in $id,$r.offerId,('0'*32)) { throw 'Invalid reminder ID.' }
+        $note.offerId -in $id,$r.offerId,$r.initialId,$r.batchId,('0'*32)) { throw 'Invalid reminder ID.' }
     $r.offerId=$note.offerId
     $r.offeredAt=$note.offeredAt
     $r | Add-Member NoteProperty reminded $true
+    if ($timeout) { $r | Add-Member NoteProperty previousReviewId $first.offerId }
     $reply="$Inbox\$id.reply.json"
     if (![IO.File]::Exists($reply)) { return }
     $decision=Read-RdpJson $reply
     if ($decision.id -cne $id -or $decision.offerId -cne $r.offerId -or $decision.remind -or
+        ($r.trackDelivery -and $decision.remind -isnot [bool]) -or
         [string]$decision.batchId -cne [string]$r.batchId) {
         throw 'Mismatched reminder reply.'
     }
@@ -684,11 +797,18 @@ function Update-RdpReviewStatus($Config,$Identity,$Inbox,$Status,$Request) {
     $decision=Read-RdpExitChoice $Status $Inbox
     $owner=$Status.originSessionId -eq $Identity.Session -and !$Identity.Elevated -and
         $Identity.UserSid -ceq $Status.submitterSid -and $Identity.UserSid -ceq $Status.userSid
+    if ($decision.choice -ceq 'pendingDelivery') {
+        $r.state='pendingDelivery'
+        $age=([DateTimeOffset]::UtcNow-[DateTimeOffset]::Parse($r.offeredAt)).TotalSeconds
+        if ($age -lt 0 -or $age -ge 7200) { $r.state='expired' }
+        elseif ($owner) { $Status | Add-Member NoteProperty initialPending $true }
+        return
+    }
     if (!$decision) {
         if (!$owner) { return }
         if (!(Test-RdpExitOffer $Status $Request $Identity.UserSid $Identity.Session $r.offerId)) {
             $r.state='expired'
-        } elseif (!$r.reminded) { $Status.reviewPending=$true }
+        } elseif (!$r.reminded -and !$r.trackDelivery) { $Status.reviewPending=$true }
         return
     }
     if ($decision.choice -ceq 'busy') {

@@ -56,52 +56,93 @@ function Enter-RdpReminderOwner($Inbox,$Key,[int]$Milliseconds=0) {
     } finally { if ($mutex) { $mutex.Dispose() } }
 }
 
-function Test-RdpReminderOpen($Inbox,$Id,$BusyAt) {
+function Test-RdpReminderOpen($Inbox,$Id,$BusyAt,$Kind='busy') {
     $age=([DateTimeOffset]::UtcNow-$BusyAt).TotalSeconds
-    return $age -ge 0 -and $age -lt 7200 -and ![IO.File]::Exists("$Inbox\$Id.reminder.json") -and
-        ![IO.File]::Exists("$Inbox\$Id.reply.json") -and ![IO.File]::Exists("$Inbox\$Id.cancel")
+    if ($age -lt 0 -or $age -ge 7200) { return $false }
+    foreach ($suffix in 'allow.json','cancel','reply.json','reminder.json') {
+        if ([IO.File]::Exists("$Inbox\$Id.$suffix")) { return $false }
+    }
+    return $Kind -cne 'initial' -or
+        (![IO.File]::Exists("$Inbox\$Id.initial.json") -and ![IO.File]::Exists("$Inbox\$Id.choice.json"))
 }
 
-# Look only at completed jobs. Discovery cannot recover a lost worker, dispatch
-# a test, or turn an unanswered offer into a new question.
+# Discover only a tracked, undelivered first question or an eligible one-time
+# follow-up. An index is never sufficient evidence on its own.
 function Get-RdpPendingReminder($Config,$Identity,$Inbox,$Id) {
-    $path="$Inbox\$Id.choice.json"
-    if ([IO.File]::Exists("$Inbox\$Id.reminder.json") -or
-        ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) { return }
-    $first=Read-RdpJson $path
-    if ($first.id -cne $Id -or $first.choice -cne 'busy' -or $first.remind -isnot [bool] -or !$first.remind) { return }
-    $busyAt=[DateTimeOffset]::Parse($first.chosenAt)
-    if (!(Test-RdpReminderOpen $Inbox $Id $busyAt)) { return }
+    $choice="$Inbox\$Id.choice.json"
+    $index="$Inbox\$Id.notice.json"
+    $tracked=[IO.File]::Exists($index)
+    $finished=$null
+    if ([IO.File]::Exists($choice)) {
+        if ([IO.File]::Exists("$Inbox\$Id.reminder.json") -or
+            ([IO.File]::GetAttributes($choice) -band [IO.FileAttributes]::ReparsePoint)) { return }
+        $first=Read-RdpJson $choice
+        if ($first.id -cne $Id -or $first.remind -isnot [bool]) { return }
+        if ($first.choice -ceq 'busy' -and $first.remind) { $kind='busy' }
+        elseif ($tracked -and $first.choice -ceq 'showUac' -and !$first.remind) { $kind='preWindowsTimeout' }
+        else { return }
+        $at=$first.chosenAt
+        $slot='reminder'
+    } elseif ($tracked -and ![IO.File]::Exists("$Inbox\$Id.initial.json")) {
+        $kind='initial'
+        $slot='initial'
+    } else { return }
+    if ($tracked) {
+        if ([IO.File]::GetAttributes($index) -band [IO.FileAttributes]::ReparsePoint) { return }
+        $notice=Read-RdpJson $index
+        if ($notice.id -cne $Id) { return }
+        if ($kind -ceq 'initial') { $at=$notice.offeredAt }
+    }
+    $busyAt=[DateTimeOffset]::Parse($at)
+    if (!(Test-RdpReminderOpen $Inbox $Id $busyAt $kind)) { return }
     $dir="$($Config.stateRoot)\jobs\$Id"
     foreach ($file in "$Inbox\$Id.json",$dir,"$dir\result.json") {
         if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) { return }
     }
     $source=Read-RdpJson "$Inbox\$Id.json"
     if ($source.id -cne $Id -or $source.targetUserSid -cne $Identity.UserSid -or
-        $source.originSessionId -ne $Identity.Session -or !$source.confirmCleanup) { return }
+        $source.originSessionId -ne $Identity.Session -or !$source.confirmCleanup -or
+        [bool]$source.trackDelivery -ne $tracked) { return }
     $job=Get-RdpTerminalStatus (Read-RdpJson "$dir\result.json") $source $Identity.UserSid $dir
-    # Validate the original response within its five-minute window, not against
-    # today's clock. Only the unissued busy reminder can live for two hours.
-    if (!(Test-RdpExitBinding $job $source $Identity.UserSid $Identity.Session $first.offerId) -or
+    $r=$job.exitReview
+    if (!(Test-RdpExitBinding $job $source $Identity.UserSid $Identity.Session $r.offerId) -or
         !(Test-RdpCleanupDescription $job.confirmCleanup.description) -or !$job.activity.interactive) { return }
+    if ($tracked -and ($notice.offerId -cne $r.offerId -or $notice.offeredAt -cne $r.offeredAt)) { return }
+    if ([IO.File]::Exists("$Inbox\$Id.cleanup.json")) {
+        $seen=Read-RdpJson "$Inbox\$Id.cleanup.json"
+        if ($seen.id -cne $Id -or $seen.session -ne $job.session -or $seen.rootPid -ne $job.activity.rootPid -or
+            (Test-RdpExitObserved $r $seen)) { return }
+    }
     $decision=Read-RdpExitChoice $job $Inbox
-    if ($decision.choice -cne 'busy' -or $decision.chosenAt -cne $first.chosenAt -or !$decision.remind) { return }
-    [pscustomobject]@{id=$Id;source=$source;job=$job;busyAt=$busyAt;chosenAt=$first.chosenAt;valid=$false;error=$null}
+    if ($kind -ceq 'initial') {
+        if ($decision.choice -cne 'pendingDelivery') { return }
+    } elseif ($decision.chosenAt -cne $at -or $decision.offerId -cne $first.offerId) { return }
+    elseif ($kind -ceq 'busy') {
+        if ($decision.choice -cne 'busy' -or !$decision.remind) { return }
+    } else {
+        $finished=Get-RdpPreWindowsTimeout $job $Inbox $decision
+        if (!$finished) { return }
+    }
+    [pscustomobject]@{id=$Id;source=$source;job=$job;busyAt=$busyAt;chosenAt=$at;kind=$kind
+        slot=$slot;finished=$finished;valid=$false;error=$null}
 }
 
 # The in-process mutex ends as the CLI returns. A short durable claim covers
 # the gap between returning to Codex and the host accepting the question.
 function Read-RdpReminderClaim($Inbox,$Item) {
-    $path="$Inbox\$($Item.id).reminder-claim.json"
+    $path="$Inbox\$($Item.id).$($Item.slot)-claim.json"
     if (![IO.File]::Exists($path)) { return }
     if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked reminder claim.' }
     $claim=Read-RdpJson $path
     $r=$Item.job.exitReview
     $start=[DateTimeOffset]::Parse($claim.claimedAt)
+    $minimum=if ($Item.kind -ceq 'initial') { 0 } else { 3 }
     if ($claim.id -cne $Item.id -or $claim.original -cne $r.offerId -or $claim.busyAt -cne $Item.chosenAt -or
+        ($claim.kind -cne $Item.kind -and ($claim.kind -or $r.trackDelivery -or $Item.kind -cne 'busy')) -or
         $claim.state -cne 'claimed' -or [string]$claim.batchId -cne [string]$r.batchId -or
-        $claim.offerId -cnotmatch '\A[a-f0-9]{32}\z' -or $claim.offerId -in $r.offerId,$Item.id,('0'*32) -or
-        ($start-$Item.busyAt).TotalSeconds -lt 3 -or $start -gt [DateTimeOffset]::UtcNow) { throw 'Invalid reminder claim.' }
+        $claim.offerId -cnotmatch '\A[a-f0-9]{32}\z' -or $claim.offerId -in $r.offerId,$r.initialId,$r.batchId,$Item.id,('0'*32) -or
+        ($Item.finished -and $start -lt $Item.finished) -or ($start-$Item.busyAt).TotalSeconds -lt $minimum -or
+        $start -gt [DateTimeOffset]::UtcNow) { throw 'Invalid reminder claim.' }
     if (([DateTimeOffset]::UtcNow-$start).TotalSeconds -lt 60) { return $claim }
 }
 
@@ -110,27 +151,87 @@ function Confirm-RdpReminderDelivery($Config,$Identity,$Inbox,$Id,$OfferId) {
         $Id -cnotmatch '\A[a-f0-9]{32}\z' -or $OfferId -cnotmatch '\A[a-f0-9]{32}\z') { throw 'Invalid delivery identity.' }
     $gate=Enter-RdpLifecycle
     try {
-        $path="$Inbox\$Id.reminder.json"
-        if ([IO.File]::Exists($path)) {
+        foreach ($slot in 'initial','reminder') {
+            $path="$Inbox\$Id.$slot.json"
+            if (![IO.File]::Exists($path)) { continue }
             $note=Read-RdpJson $path
+            if ($note.offerId -cne $OfferId) { continue }
             $source=Read-RdpJson "$Inbox\$Id.json"
-            if ($note.id -cne $Id -or $note.state -cne 'delivered' -or $note.offerId -cne $OfferId -or
+            if ($note.id -cne $Id -or $note.state -cne 'delivered' -or $source.id -cne $Id -or
                 $source.originSessionId -ne $Identity.Session -or $source.targetUserSid -cne $Identity.UserSid) {
                 throw 'Not the delivered reminder.'
             }
-        } else {
-            $item=Get-RdpPendingReminder $Config $Identity $Inbox $Id
-            if (!$item) { throw 'Reminder no longer pending.' }
-            $note=Read-RdpReminderClaim $Inbox $item
-            $now=[DateTimeOffset]::UtcNow
-            if (!$note -or $note.offerId -cne $OfferId -or ($now-[DateTimeOffset]::Parse($note.claimedAt)).TotalSeconds -ge 60 -or
-                !(Test-RdpReminderOpen $Inbox $Id $item.busyAt)) { throw 'Stale or mismatched reminder claim.' }
-            $note.state='delivered'
-            $note | Add-Member NoteProperty offeredAt $now.ToString('o')
-            Write-RdpJson $path $note
+            return [pscustomobject]@{id=$Id;offerId=$OfferId;delivered=$true;offeredAt=$note.offeredAt}
         }
+        $item=Get-RdpPendingReminder $Config $Identity $Inbox $Id
+        if (!$item) { throw 'Reminder no longer pending.' }
+        $note=Read-RdpReminderClaim $Inbox $item
+        $now=[DateTimeOffset]::UtcNow
+        if (!$note -or $note.offerId -cne $OfferId -or ($now-[DateTimeOffset]::Parse($note.claimedAt)).TotalSeconds -ge 60 -or
+            !(Test-RdpReminderOpen $Inbox $Id $item.busyAt $item.kind)) { throw 'Stale or mismatched reminder claim.' }
+        $note.state='delivered'
+        $note | Add-Member NoteProperty offeredAt $now.ToString('o')
+        Write-RdpJson "$Inbox\$Id.$($item.slot).json" $note
         [pscustomobject]@{id=$Id;offerId=$OfferId;delivered=$true;offeredAt=$note.offeredAt}
     } finally { Exit-RdpLifecycle $gate }
+}
+
+# Called under the lifecycle gate, after checking the live targets outside it.
+function New-RdpReminderClaim($Config,$Identity,$Inbox,$Item) {
+    $id=$Item.id
+    $fresh=Get-RdpPendingReminder $Config $Identity $Inbox $id
+    if (!$fresh -or $fresh.kind -cne $Item.kind -or $fresh.chosenAt -cne $Item.chosenAt -or
+        $fresh.job.exitReview.offerId -cne $Item.job.exitReview.offerId -or
+        (Read-RdpReminderClaim $Inbox $fresh)) { return }
+    $job=$Item.job
+    $r=$job.exitReview
+    $now=[DateTimeOffset]::UtcNow
+    $note=@{id=$id;kind=$Item.kind;original=$r.offerId;busyAt=$Item.chosenAt;batchId=$r.batchId}
+    if (!$Item.valid) {
+        $note.state='unavailable'
+        $note.offeredAt=$now.ToString('o')
+        if ($Item.error) { $note.error=$Item.error }
+        Write-RdpJson "$Inbox\$id.$($Item.slot).json" $note
+        return
+    }
+    $note.state='claimed'
+    $note.claimedAt=$now.ToString('o')
+    $note.offerId=[guid]::NewGuid().ToString('N')
+    $path="$Inbox\$id.$($Item.slot)-claim.json"
+    Write-RdpJson $path $note -Replace:([IO.File]::Exists($path))
+    $expires=$now.AddSeconds(60)
+    if ($expires -gt $Item.busyAt.AddHours(2)) { $expires=$Item.busyAt.AddHours(2) }
+    [pscustomobject]@{id=$id;kind=$Item.kind;project=$job.project;suite=$job.suite;session=$job.session
+        image=$r.image;pid=$r.pid;created=$r.created;description=$job.confirmCleanup.description
+        testState=$job.state;testExitCode=$job.exitCode
+        instances=$r.instances;batchId=$r.batchId;originalOfferId=$r.offerId;offerId=$note.offerId
+        claimedAt=$note.claimedAt;claimExpiresAt=$expires.ToString('o')}
+}
+
+# A guarded run cannot wait for its own ticket to disappear. Only that
+# completed run may be reminded while it holds the queue. Never use the
+# manual pause exception to let a different reminder overtake queued work.
+function Get-RdpReminderScope($Turns,[int]$Origin) {
+    if (!$Turns.Count) { return 'idle' }
+    $head=$Turns[0].queueTicket
+    if (!$head.Blocked -or !$head.Published -or !$head.Completed -or $head.Origin -ne $Origin) { return }
+    $tickets=@($Turns | ForEach-Object { $_.queueTicket })
+    if ([RdpTest.QueueStore]::Review($tickets,$head.Id,$true,$false) -eq [RdpTest.ReviewSlot]::Reserved) {
+        return $head.Id
+    }
+}
+
+# A first question never needs a queue slot. This also applies when a lease
+# expires while another client is already waiting for recovery.
+function Receive-RdpInitialClaims($Config,$Identity,$Inbox,$Pending) {
+    foreach ($item in $Pending) {
+        if ($item.kind -cne 'initial' -or (Read-RdpReminderClaim $Inbox $item)) { continue }
+        try { $item.valid=Test-RdpReminderTarget $Config $Identity $item.job $item.source }
+        catch { $item.valid=$false;$item.error=$_.Exception.GetBaseException().Message }
+        $gate=Enter-RdpLifecycle
+        try { New-RdpReminderClaim $Config $Identity $Inbox $item }
+        finally { Exit-RdpLifecycle $gate }
+    }
 }
 
 # Reuse one watcher and quiet interval for the whole batch. Activation, WTS,
@@ -138,17 +239,24 @@ function Confirm-RdpReminderDelivery($Config,$Identity,$Inbox,$Id,$OfferId) {
 function Wait-RdpIdleReminders($Config,$Identity,$Inbox,$Pending,$Timer,[int]$Seconds) {
     $task=Get-RdpTask $Config
     $quiet=[Diagnostics.Stopwatch]::new()
+    $scope=$null
     $events='RdpIdle.'+[guid]::NewGuid().ToString('N')
     $watch=[IO.FileSystemWatcher]::new($Inbox,'*.turn.json')
     try {
         $null=Register-ObjectEvent -InputObject $watch -EventName Renamed -SourceIdentifier $events
         $watch.EnableRaisingEvents=$true
         while ($Timer.Elapsed.TotalSeconds -lt $Seconds) {
-            $pending=@($pending | Where-Object { Test-RdpReminderOpen $Inbox $_.id $_.busyAt })
+            $pending=@($pending | Where-Object { Test-RdpReminderOpen $Inbox $_.id $_.busyAt $_.kind })
             if (!$pending.Count) { return }
+            if ($pending.kind -ccontains 'initial') {
+                $initial=@(Receive-RdpInitialClaims $Config $Identity $Inbox $pending)
+                if ($initial.Count) { return $initial }
+            }
             $ready=$quiet.Elapsed.TotalSeconds -ge 3
             if ($ready) {
                 $available=@(foreach ($item in $pending) {
+                    if ($item.kind -ceq 'initial') { continue }
+                    if ($scope -cne 'idle' -and $scope -cne $item.id) { continue }
                     try { if (!(Read-RdpReminderClaim $Inbox $item)) { $item } }
                     catch { continue }
                 })
@@ -165,37 +273,20 @@ function Wait-RdpIdleReminders($Config,$Identity,$Inbox,$Pending,$Timer,[int]$Se
                 try {
                     $changed=Get-Event -SourceIdentifier $events -ErrorAction SilentlyContinue
                     if ($changed) { Remove-Event -SourceIdentifier $events }
-                    if ($changed -or !(Test-RdpDispatchAvailable $Config $task) -or @(Get-RdpTurns $Config $Identity $Inbox).Count) {
-                        $quiet.Reset()
-                    } elseif (!$quiet.IsRunning) { $quiet.Start() }
+                    $nextScope=if (!$changed -and (Test-RdpDispatchAvailable $Config $task)) {
+                        Get-RdpReminderScope @(Get-RdpTurns $Config $Identity $Inbox) $Identity.Session
+                    }
+                    # Recheck under the gate after validating targets. A new
+                    # owner or a transition to idle needs its own quiet period.
+                    if (!$nextScope) { $quiet.Reset() }
+                    elseif (!$quiet.IsRunning -or $scope -cne $nextScope) {
+                        $scope=$nextScope
+                        $quiet.Restart()
+                    }
                     elseif ($ready -and $available.Count) {
                         foreach ($item in $available) {
                             if ($Timer.Elapsed.TotalSeconds -ge $Seconds) { return }
-                            $id=$item.id
-                            if (!(Test-RdpReminderOpen $Inbox $id $item.busyAt)) { continue }
-                            $job=$item.job
-                            $r=$job.exitReview
-                            $now=[DateTimeOffset]::UtcNow
-                            $note=@{id=$id;original=$r.offerId;busyAt=$item.chosenAt;batchId=$r.batchId}
-                            if (!$item.valid) {
-                                $note.state='unavailable'
-                                $note.offeredAt=$now.ToString('o')
-                                if ($item.error) { $note.error=$item.error }
-                                Write-RdpJson "$Inbox\$id.reminder.json" $note
-                                continue
-                            }
-                            $note.state='claimed'
-                            $note.claimedAt=$now.ToString('o')
-                            $note.offerId=[guid]::NewGuid().ToString('N')
-                            $path="$Inbox\$id.reminder-claim.json"
-                            Write-RdpJson $path $note -Replace:([IO.File]::Exists($path))
-                            $expires=$now.AddSeconds(60)
-                            if ($expires -gt $item.busyAt.AddHours(2)) { $expires=$item.busyAt.AddHours(2) }
-                            [pscustomobject]@{id=$id;project=$job.project;suite=$job.suite;session=$job.session
-                                image=$r.image;pid=$r.pid;created=$r.created;description=$job.confirmCleanup.description
-                                testState=$job.state;testExitCode=$job.exitCode
-                                instances=$r.instances;batchId=$r.batchId;originalOfferId=$r.offerId;offerId=$note.offerId
-                                claimedAt=$note.claimedAt;claimExpiresAt=$expires.ToString('o')}
+                            New-RdpReminderClaim $Config $Identity $Inbox $item
                         }
                         return
                     }
@@ -211,7 +302,7 @@ function Wait-RdpIdleReminders($Config,$Identity,$Inbox,$Pending,$Timer,[int]$Se
     }
 }
 
-function Receive-RdpReminders($Config,$Identity,$Inbox,[int]$Seconds,[string]$JobId) {
+function Receive-RdpReminders($Config,$Identity,$Inbox,[int]$Seconds,[string]$JobId,[switch]$InitialOnly) {
     $reply=[pscustomobject]@{reminderClaimed=$false;reminderIssued=$false;count=0;items=@();pendingCount=0;ownedElsewhere=0;waitExpired=$false}
     if ($Identity.Elevated -or $Identity.UserSid -cne $Config.targetSid) { return $reply }
     $timer=[Diagnostics.Stopwatch]::StartNew()
@@ -226,18 +317,24 @@ function Receive-RdpReminders($Config,$Identity,$Inbox,[int]$Seconds,[string]$Jo
             if (!$scan) { return $reply }
         }
         try {
-            $paths=if ($JobId) { "$Inbox\$JobId.choice.json" } else { [IO.Directory]::EnumerateFiles($Inbox,'*.choice.json') }
-            foreach ($path in $paths) {
-                if ([IO.Path]::GetFileName($path) -cnotmatch '\A([a-f0-9]{32})\.choice\.json\z') { continue }
-                $id=$Matches[1]
+            $ids=if ($JobId) { $JobId } else {
+                $seen=[Collections.Generic.HashSet[string]]::new()
+                foreach ($suffix in 'choice','notice') {
+                    foreach ($path in [IO.Directory]::EnumerateFiles($Inbox,"*.$suffix.json")) {
+                        $name=[IO.Path]::GetFileName($path)
+                        if ($name -cmatch '\A([a-f0-9]{32})\.(choice|notice)\.json\z' -and $seen.Add($Matches[1])) { $Matches[1] }
+                    }
+                }
+            }
+            foreach ($id in $ids) {
                 try { $item=Get-RdpPendingReminder $Config $Identity $Inbox $id }
                 catch { if ($JobId) { throw };continue } # A damaged record cannot block unrelated tests.
-                if (!$item) { continue }
-                try { $claim=Read-RdpReminderClaim $Inbox $item }
+                if (!$item -or ($InitialOnly -and $item.kind -cne 'initial')) { continue }
+                try { $null=Read-RdpReminderClaim $Inbox $item }
                 catch { if ($JobId) { throw };continue }
                 $reply.pendingCount++
                 if (!$Seconds) { continue }
-                $ms=if ($JobId) { [Math]::Max(0,($Seconds*1000-[int]$timer.ElapsedMilliseconds)) } else { 0 }
+                $ms=if ($JobId -and !$InitialOnly) { [Math]::Max(0,($Seconds*1000-[int]$timer.ElapsedMilliseconds)) } else { 0 }
                 $owner=Enter-RdpReminderOwner $Inbox $id $ms
                 if (!$owner) {
                     if ($JobId) { $reply.waitExpired=$true } else { $reply.ownedElsewhere++ }
@@ -249,7 +346,11 @@ function Receive-RdpReminders($Config,$Identity,$Inbox,[int]$Seconds,[string]$Jo
             }
         } finally { if ($scan) { $scan.ReleaseMutex();$scan.Dispose() } }
         if ($pending.Count) {
-            $reply.items=@(Wait-RdpIdleReminders $Config $Identity $Inbox $pending.ToArray() $timer $Seconds)
+            if ($InitialOnly) {
+                $reply.items=@(Receive-RdpInitialClaims $Config $Identity $Inbox $pending)
+            } else {
+                $reply.items=@(Wait-RdpIdleReminders $Config $Identity $Inbox $pending.ToArray() $timer $Seconds)
+            }
             $reply.count=$reply.items.Count
             $reply.reminderClaimed=$reply.count -gt 0
             $reply.waitExpired=!$reply.reminderClaimed -and $timer.Elapsed.TotalSeconds -ge $Seconds
@@ -298,6 +399,7 @@ function Add-RdpReviewDelivery($Config,$Inbox,$Status) {
             if ($a.retry) { $receipt.codexApproval='timeoutReported' }
         }
         switch -CaseSensitive ($r.state) {
+            'pendingDelivery' { $receipt.stage='pendingDelivery' }
             'awaitingChoice' {
                 if ($receipt.receivedAt) { $receipt.stage='received'; $receipt.reason='decisionNotRecorded' }
                 elseif ($Status.cleanupError -or (Test-RdpReviewTrace $Config $Inbox $id $offer $Status)) {

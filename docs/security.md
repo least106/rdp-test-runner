@@ -43,6 +43,16 @@ if ($pending.state -eq 'waitingForUser') {
 2. 结束时核对原任务、程序和 PID。本人选择显示后仍需在 Windows 确认。批量结束只作用于这次列出的实例，可能丢失未保存内容。用途和风险见[一次确认](../skills/rdp-test-runner/references/setup.md#一次确认)。
 3. 无法确认归属时[手动核对](../skills/rdp-test-runner/references/setup.md#手动核对)。未回答、拒绝或过期时保留程序，不重发 UAC。另一个项目正在使用桌面时，按[空闲提醒](../skills/rdp-test-runner/references/setup.md#队列空闲后补问一次)处理。退出结果与测试结果分别记录。
 
+## 对话中断后继续处理
+
+给同账号交互测试的 `-CleanupPaths` 或 `-ConfirmCleanup` 加上 `-TrackDelivery`。`initialPending=true` 时，先用 `-Action claim -JobId $id` 领取首次提问，宿主接受提问后再确认送达。未送达的领取在 60 秒后失效，新对话可在原两小时内接管。送达后即使未回答也不再重复。若宿主接受后、写入回执前中断，仍可能重复提问。
+
+桌面忙碌和请求 Windows 前超时共用一次补问机会。后者要求 `reminderPending=true`、`reminderKind=preWindowsTimeout`，用 `reminderTarget` 核对原实例。仅有 `uacRequested=false` 不够。执行器须已结束并释放锁，旧记录完整且没有请求 Windows 的痕迹。必须重新选择，不能沿用原回答或默认沿用上次的确认桌面。
+
+原任务因自己的残留停在队首时，执行器和共享锁连续空闲 3 秒后可处理自己的补问。不会自动解除暂停或放行其他项目。
+
 ## 诊断
+
+退出选择须在提问有效期内被记录。接单、校验和尝试请求 Windows 共用从记录选择开始的 60 秒。接单超时报 `dispatchTimeout`，接单后准备超时报 `preparationTimeout`。二者都不会自动重发。Windows 确认另有 60 秒有效期，从建立临时授权锁开始。请按原任务 ID 核对退出回执和实例，不能仅凭进程号判断残留。
 
 [没有看到退出提示](../skills/rdp-test-runner/references/setup.md#未看到退出-uac) · [恢复未送达的提醒](../skills/rdp-test-runner/references/setup.md#跨对话恢复) · [全屏或高负载残留](../skills/rdp-test-runner/references/setup.md#测试桌面交接保护)

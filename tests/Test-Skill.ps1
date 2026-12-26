@@ -208,6 +208,16 @@ exit 0
     $null=Call-Entry ($run+@('-CleanupGraceSeconds','1')) 1
     $null=Call-Entry ($cliPair+@('-CleanupGraceSeconds','301')) 1
     'PASS cleanup grace is bounded, optional and forwarded only with an exit target'
+    foreach ($tracked in @($confirmArgs,(@('-Action','resume','-JobId',$id,'-SessionId',"$remote")+$pair))) {
+        $reply=Call-Entry ($tracked+@('-TrackDelivery')) 0 | ConvertFrom-Json
+        Require (($reply.tokens -join ' ') -like '*--delivery tracked*') 'Tracked delivery was dropped.'
+    }
+    $null=Call-Entry ($run+@('-TrackDelivery')) 1
+    $reply=Call-Entry @('-Action','claim','-JobId',$id) 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "claim $id") 'Claim should not wait or dispatch.'
+    $null=Call-Entry @('-Action','claim') 1
+    $null=Call-Entry @('-Action','claim','-JobId',$id,'-Choice','showUac','-OfferId',$offer) 1
+    'PASS opt-in delivery requires specific cleanup targets and claim carries no decision'
     $null=Call-Entry ($cliPair+@('-ConfirmCleanup','First.exe')) 1
     $null=Call-Entry ($cliPair+'-PromptForCleanup') 1
     $null=Call-Entry ($run+$pair) 1

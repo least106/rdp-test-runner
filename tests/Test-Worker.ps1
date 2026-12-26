@@ -184,6 +184,26 @@ exit 0
         Require ($script:reviews -eq 1 -and $null -eq $r.processExitCode -and !$r.activity -and
             $r.exitReview.state -eq 'declined' -and $r.exitReview.handoff -eq 'ready') 'Review reran the test or lost a decline.'
     }
+    Check 'slow review admission consumes the original preparation budget and never grants a retry' {
+        $chosen=[datetime]::UtcNow
+        $offered=$chosen.AddSeconds(-299)
+        $request=$chosen.AddMilliseconds(510)
+        foreach ($delay in 15000,29785,59999,60000,61000) {
+            $r=[ordered]@{state='unavailable';stage='binding';uacRequested=$false}
+            Set-RdpReviewDispatchTiming $r $offered $chosen $request $chosen.AddMilliseconds($delay)
+            Require ($r.dispatchMs -eq $delay -and $r.choiceToRequestMs -eq 510 -and
+                $r.requestToClaimMs -eq ($delay-510) -and !$r.uacRequested) 'Dispatch timing was misattributed.'
+            if ($delay -lt 60000) {
+                Require ($r.state -ceq 'unavailable' -and !$r.reason) 'Timely choice expired before validation.'
+            } else {
+                Require ($r.state -ceq 'expired' -and $r.reason -ceq 'dispatchTimeout') 'Expired claim could proceed.'
+            }
+        }
+        Reject { Set-RdpReviewDispatchTiming @{} $chosen.AddSeconds(-300) $chosen $request $request } '*offer window*'
+        Reject { Set-RdpReviewDispatchTiming @{} $chosen.AddTicks(1) $chosen $request $request } '*offer window*'
+        Reject { Set-RdpReviewDispatchTiming @{} $offered $chosen $chosen.AddTicks(-1) $request } '*timestamps*'
+        Reject { Set-RdpReviewDispatchTiming @{} $offered $chosen $request $request.AddTicks(-1) } '*timestamps*'
+    }
     Check 'a late consent refusal is expired, without rewriting successful or declined outcomes' {
         $early=[timespan]::FromMilliseconds(59999)
         $edge=[timespan]::FromSeconds(60)
@@ -552,6 +572,35 @@ exit 0
         }
         New-Submission; $next = Run-Submitted 'passed'
         Require ($next.id -ne $r.id -and !$next.activity.externalProcesses.Count) 'Observation crossed job boundaries.'
+    }
+    Check 'only eligible opt-in offers get a durable discovery index' {
+        $interactiveFixture=$true
+        $reg=[guid]::NewGuid().ToString('N')
+        $pick=@{image='TestWindow.exe';registration=$reg;description='Test window'}
+        $companionFixture=@{image=$pick.image;registration=$reg}
+        foreach ($invalid in @(@{trackDelivery=$true},@{trackDelivery='true';confirmCleanup=$pick})) {
+            New-Submission (@{managed=$false;interactive=$true}+$invalid)
+            $r=Run-Submitted 'environmentFailed'
+            Require (!$r.exitReview -and !(Test-Path "$root\inbox\$sid\$script:job.notice.json")) 'Invalid tracking produced an offer.'
+        }
+        # Stub only the live window inspection. The worker publishes both files.
+        function New-RdpExitOffer($Context) {
+            @{state='awaitingChoice';offerId=[guid]::NewGuid().ToString('N');offeredAt=[DateTime]::UtcNow.ToString('o')
+                trackDelivery=$Context.Request.trackDelivery}
+        }
+        foreach ($tracked in $false,$true) {
+            $change=@{managed=$false;interactive=$true;confirmCleanup=$pick}
+            if ($tracked) { $change.trackDelivery=$true }
+            New-Submission $change
+            $r=Run-Submitted 'passed'
+            $file="$root\inbox\$sid\$script:job.notice.json"
+            Require ((Test-Path $file) -eq $tracked) 'Incorrect discovery index scope.'
+            if ($tracked) {
+                $index=Read-RdpJson $file
+                Require ($index.id -ceq $r.id -and $index.offerId -ceq $r.exitReview.offerId -and
+                    $index.offeredAt -ceq $r.exitReview.offeredAt) 'Index and terminal receipt diverged.'
+            }
+        }
     }
     Check 'ordinary nonzero test results remain failures but can offer a scoped review' {
         $fixtureState='fail'

@@ -1,13 +1,170 @@
 # Model the operator gate and exercise the pinned handles on two silent, locally built
 # throwaway processes. Never launch the review window, elevate or touch any installed task.
 #requires -Version 5.1
-param([switch]$SlowPreparation)
+param([switch]$SlowPreparation,[switch]$SlowDispatch)
 $ErrorActionPreference='Stop'
+if ($SlowPreparation -and $SlowDispatch) { throw 'Exercise the two delays in separate runs.' }
 $src=Split-Path $PSScriptRoot -Parent
 . "$src\Common.ps1"
 . "$src\Session.ps1"
 function Require($value,$message) { if (!$value) { throw $message } }
 function Reject([scriptblock]$action) { try { $null=& $action } catch { return }; throw 'Unsafe request accepted.' }
+
+# Exercise the same binding used by RDP and console with the two-image fixture.
+# The timestamps are synthetic. No dispatcher, desktop or prompt is started.
+function Test-TrackedReview {
+    Write-RdpJson "$inbox\$key.json" @{confirmCleanup=$plan;trackDelivery=$true} -Replace
+    $tracked=Read-RdpJson "$active\result.json"
+    $seed=[guid]::NewGuid().ToString('N')
+    $tracked.exitReview.offerId=$seed
+    $tracked.exitReview | Add-Member NoteProperty trackDelivery $true
+    Write-RdpJson "$active\result.json" $tracked -Replace
+    $decision=$choice.Clone()
+    $decision.remind=$false
+    Write-RdpJson "$inbox\$key.choice.json" $decision -Replace
+    Require (!(Get-Match)) 'Missing initial delivery accepted.'
+    $delivery=@{kind='initial';state='claimed';id=$key;original=$seed;batchId=$batchId;offerId=$offer
+        busyAt=$issued.ToString('o');claimedAt=$issued.ToString('o');offeredAt=$issued.ToString('o')}
+    Write-RdpJson "$inbox\$key.initial.json" $delivery
+    Require (!(Get-Match)) 'A claim alone opened the first prompt.'
+    $delivery.state='delivered'
+    Write-RdpJson "$inbox\$key.initial.json" $delivery -Replace
+    $bound=Get-Match
+    Require ($bound -cmatch '^[A-F0-9]{64}$' -and $bound -cne $mixed) 'Tracked delivery lost the mixed-image binding.'
+    foreach ($bad in @(@{original=$key},@{offerId=$seed},@{kind='busy'},@{batchId=$key},@{id=$offer},
+            @{busyAt=$issued.AddSeconds(-1).ToString('o')},@{claimedAt=$issued.AddSeconds(-1).ToString('o')},
+            @{offeredAt=$issued.AddSeconds(60).ToString('o')})) {
+        $copy=$delivery.Clone()
+        foreach ($name in $bad.Keys) { $copy[$name]=$bad[$name] }
+        Write-RdpJson "$inbox\$key.initial.json" $copy -Replace
+        Require (!(Get-Match)) "Initial delivery accepted invalid $($bad.Keys)."
+    }
+    Write-RdpJson "$inbox\$key.initial.json" $delivery -Replace
+    $decision.offerId=$seed
+    Write-RdpJson "$inbox\$key.choice.json" $decision -Replace
+    Require (!(Get-Match)) 'The raw offer ID could still be used for consent.'
+    'PASS tracked mixed-image cleanup requires the delivered initial question and matching batch'
+
+    $old=[guid]::NewGuid().ToString('N')
+    $delivery.offerId=$old
+    Write-RdpJson "$inbox\$key.initial.json" $delivery -Replace
+    $decision.offerId=$old
+    $decision.choice='busy'
+    $decision.remind=$true
+    Write-RdpJson "$inbox\$key.choice.json" $decision -Replace
+    $after=$issued.AddSeconds(3).ToString('o')
+    $reminder=@{kind='busy';state='delivered';id=$key;original=$old;batchId=$batchId;offerId=$offer
+        busyAt=$decision.chosenAt;claimedAt=$after;offeredAt=$after}
+    Write-RdpJson "$inbox\$key.reminder.json" $reminder -Replace
+    $answer=$choice.Clone()
+    $answer.remind=$false
+    $answer.chosenAt=$after
+    Write-RdpJson "$inbox\$key.reply.json" $answer -Replace
+    $busyDigest=Get-Match
+    Require ($busyDigest -cmatch '^[A-F0-9]{64}$' -and $busyDigest -cne $bound) 'Tracked busy reminder rejected.'
+    $decision.choice='showUac'
+    $decision.remind=$false
+    $decision.consoleLogon='123'
+    Write-RdpJson "$inbox\$key.choice.json" $decision -Replace
+    Require (!(Get-Match)) 'An earlier consent was treated as a busy reminder.'
+    $reminder.kind='preWindowsTimeout'
+    Write-RdpJson "$inbox\$key.reminder.json" $reminder -Replace
+    Require (!(Get-Match)) 'Missing timeout evidence accepted.'
+    $prior="$lab\state\jobs\$old"
+    [void][IO.Directory]::CreateDirectory($prior)
+    $receipt=$reviewStart.Clone()
+    $receipt.id=$old
+    $receipt.consoleLogon='123'
+    $receipt.state='passed'
+    $receipt.stage='complete'
+    $receipt.exitCode=0
+    $receipt.started=$issued.AddMilliseconds(100).ToString('o')
+    $receipt.finished=$issued.AddSeconds(2).ToString('o')
+    $begin=$reviewStart.Clone()
+    $begin.id=$old
+    $begin.started=$receipt.started
+    $begin.consoleLogon='123'
+    Write-RdpJson "$prior\started.json" $begin
+    Write-RdpJson "$inbox\$old.json" @{id=$old;reviewOf=$key;mode='review';targetSessionId=$session;targetUserSid=$identity.UserSid
+        originSessionId=$begin.originSessionId;consoleLogon='123';project=$begin.project;suite=$begin.suite;snapshot=$begin.snapshot}
+    $attempt=@{id=$key;offerId=$old;batchId=$batchId;desktop='console';retry=$false;receivedAt=$issued.ToString('o')}
+    Write-RdpJson "$inbox\$old.review-attempt.json" $attempt
+    $dispatch=@{instance=[guid]::NewGuid().ToString('D')}
+    Write-RdpJson "$inbox\$old.dispatch.json" $dispatch
+    $receipt.exitReview=@{reviewJobId=$old;reason='dispatchTimeout';state='expired';stage='binding'
+        uacRequested=$false;handoff='ready';consentDesktop='console';finished=$issued.AddSeconds(1).ToString('o')}
+    Write-RdpJson "$prior\result.json" $receipt
+    $lock=[IO.File]::Open("$prior\claimed",'CreateNew','Write','None')
+    try { Require (!(Get-Match)) 'A still-running review permitted a retry.' } finally { $lock.Dispose() }
+    $retryDigest=Get-Match
+    Require ($retryDigest -cmatch '^[A-F0-9]{64}$' -and $retryDigest -cne $busyDigest) 'A fresh timeout answer was lost.'
+    foreach ($marker in @("$inbox\$old.cancel","$inbox\$key.allow.json","$inbox\$old.not-started.json",
+            "$inbox\$old.recovered.json","$prior\finish.claim","$prior\uac.request","$prior\console.ready",
+            "$prior\console.result","$prior\console.guard")) {
+        [IO.File]::WriteAllText($marker,'')
+        try { Require (!(Get-Match)) "Prior attempt marker ignored: $marker" } finally { [IO.File]::Delete($marker) }
+    }
+    Write-RdpJson "$inbox\$old.dispatch.json" @{instance=$dispatch.instance;error='unknown'} -Replace
+    Require (!(Get-Match)) 'A failed dispatch permitted a retry.'
+    Write-RdpJson "$inbox\$old.dispatch.json" $dispatch -Replace
+    $attempt.desktop='rdp'
+    Write-RdpJson "$inbox\$old.review-attempt.json" $attempt -Replace
+    Require (!(Get-Match)) 'A mismatched earlier desktop permitted a retry.'
+    $attempt.desktop='console'
+    Write-RdpJson "$inbox\$old.review-attempt.json" $attempt -Replace
+    foreach ($bad in @(@{id=$offer},@{reviewOf=$offer},@{mode='run'},@{exitCode=1},@{stage='binding'},
+            @{originSessionId=$session},@{session=($session+1)},@{userSid='other'},@{submitterSid='other'},
+            @{snapshot=('c'*64)},@{project='other'},@{suite='other'},@{consoleLogon='124'},@{managed=$true},
+            @{state='running'},@{finished=$issued.AddSeconds(4).ToString('o')})) {
+        $copy=$receipt.Clone()
+        foreach ($name in $bad.Keys) { $copy[$name]=$bad[$name] }
+        Write-RdpJson "$prior\result.json" $copy -Replace
+        Require (!(Get-Match)) "Retry accepted mismatched review $($bad.Keys)."
+    }
+    foreach ($bad in @(@{reviewJobId=$key},@{stage='windows'},@{reason='consentTimeout'},@{state='declined'},
+            @{consentDesktop='rdp'},@{handoff='desktopUnavailable'},@{uacRequested=$true},@{uacRequested='false'},
+            @{uacRequestedAt=$after},@{requestedAt=$after},@{helperExitCode=0},@{helperCheckMs=0},
+            @{helperExitCode=$null},@{finished=$null})) {
+        $copy=$receipt.Clone()
+        $copy.exitReview=$receipt.exitReview.Clone()
+        foreach ($name in $bad.Keys) { $copy.exitReview[$name]=$bad[$name] }
+        Write-RdpJson "$prior\result.json" $copy -Replace
+        Require (!(Get-Match)) "Retry accepted conflicting receipt $($bad.Keys)."
+    }
+    $receipt.exitReview.Remove('uacRequested')
+    Write-RdpJson "$prior\result.json" $receipt -Replace
+    Require (!(Get-Match)) 'Missing explicit uacRequested=false treated as proof.'
+    $receipt.exitReview.uacRequested=$false
+    $receipt.exitReview.reason='preparationTimeout'
+    foreach ($stage in @('binding','snapshot','desktop','helper')) {
+        $receipt.exitReview.stage=$stage
+        # Once binding completes the worker writes all three scalar fields.
+        # In a batch the identities live in the original offer's instances.
+        if ($stage -ne 'binding') {
+            $receipt.exitReview.image=$null
+            $receipt.exitReview.pid=$null
+            $receipt.exitReview.created=$null
+        }
+        Write-RdpJson "$prior\result.json" $receipt -Replace
+        $match=Get-Match
+        if ($stage -eq 'helper') { Require (!$match) 'Uncertain helper state permitted retry.' }
+        else { Require ($match -cmatch '^[A-F0-9]{64}$' -and $match -cne $retryDigest) "Missing retry binding for $stage." }
+    }
+    foreach ($field in 'pid','image','created') { $receipt.exitReview.Remove($field) }
+    $receipt.exitReview.stage='binding'
+    $receipt.exitReview.reason='dispatchTimeout'
+    Write-RdpJson "$prior\result.json" $receipt -Replace
+    Require ((Get-Match) -ceq $retryDigest) 'Restored timeout receipt failed.'
+    Write-RdpJson "$inbox\$key.reply.json" $decision -Replace
+    Require (!(Get-Match)) 'Replaying the previous answer permitted another prompt.'
+    [IO.File]::Delete("$inbox\$key.reply.json")
+    Require (!(Get-Match)) 'A retry without a fresh reply opened a prompt.'
+    Write-RdpJson "$inbox\$key.json" @{confirmCleanup=$plan} -Replace
+    Write-RdpJson "$active\result.json" $failed -Replace
+    Write-RdpJson "$inbox\$key.choice.json" $choice -Replace
+    Require ((Get-Match) -ceq $mixed) 'Legacy binding failed after tracked tests.'
+    'PASS one new answer after a verified pre-Windows timeout, no consent replay or contradictory receipts'
+}
 . "$src\AutoDesktop.ps1"
 $lab=Join-Path ([IO.Path]::GetTempPath()) ('rdp-exit-'+[guid]::NewGuid().ToString('N'))
 $null=[IO.Directory]::CreateDirectory($lab)
@@ -40,7 +197,12 @@ namespace RdpTest {
             Check(ExitConfirmation.Timely(t,t,t.AddMilliseconds(450),t.AddMilliseconds(16904)),"Slow snapshot rejected.");
             Check(ExitConfirmation.Timely(t,t,t.AddMilliseconds(540),t.AddMilliseconds(26416)),"Second slow snapshot rejected.");
             Check(ExitConfirmation.Timely(t,t,t.AddMilliseconds(14999),t.AddMilliseconds(59999)),"Valid near-limit review lost.");
-            Check(!ExitConfirmation.Timely(t,t,t.AddSeconds(15),t.AddSeconds(16)),"Stale dispatch accepted.");
+            Check(ExitConfirmation.Timely(t,t,t.AddSeconds(15),t.AddSeconds(16)),"Legacy 15 s cutoff still applies.");
+            Check(ExitConfirmation.Timely(t.AddSeconds(-299),t,t.AddMilliseconds(29785),t.AddSeconds(47)),
+                "Valid choice lost during worker startup.");
+            Check(ExitConfirmation.Timely(t,t,t.AddMilliseconds(59998),t.AddMilliseconds(59999)),"Late but valid dispatch lost.");
+            Check(!ExitConfirmation.Timely(t,t,t.AddSeconds(60),t.AddSeconds(60)),"Expired dispatch accepted.");
+            Check(!ExitConfirmation.Timely(t,t,t.AddMilliseconds(29785),t.AddSeconds(60)),"Dispatch restarted the preparation clock.");
             Check(!ExitConfirmation.Timely(t,t,t,t.AddSeconds(60)),"Late preparation accepted.");
             Check(!ExitConfirmation.Timely(t,t,t.AddSeconds(-1),t),"Worker predates consent.");
             Check(!ExitConfirmation.Timely(t,t,t.AddSeconds(1),t),"Preparation predates worker.");
@@ -232,9 +394,11 @@ namespace RdpTest {
         Write-RdpJson "$inbox\$key.choice.json" $choice
         function Get-Match { [RdpTest.GuardFixture]::Match($lab,$session,$logon,$offer) }
         # Both the initial choice and the synthetic reminder precede worker admission.
-        Start-Sleep -Milliseconds 3100
+        $waitMs=if ($SlowDispatch) { 29785 } else { 3100 }
+        Start-Sleep -Milliseconds $waitMs
         $activeClaim=[IO.File]::Open("$review\claimed",'CreateNew','Write','None')
         if ($SlowPreparation) { Start-Sleep -Seconds 24 }
+        if ($SlowDispatch) { Start-Sleep -Seconds 3 }
         $lease=[IO.File]::Open("$review\finish.claim",'CreateNew','Write','None')
         try {
             Require (!(Get-Match)) 'Keep opened consent.'
@@ -269,10 +433,12 @@ namespace RdpTest {
             Write-RdpJson "$review\started.json" $reviewStart -Replace
             Require ((Get-Match) -ceq $digest) 'Default consent changed.'
             'PASS the one-time console choice must match the review and cannot switch desktops'
-            if ($SlowPreparation) {
+            if ($SlowPreparation -or $SlowDispatch) {
                 $delay=([IO.File]::GetCreationTimeUtc("$review\finish.claim")-$issued).TotalSeconds
-                Require ($delay -gt 26 -and !(Test-Path "$review\uac.request")) 'Did not exercise the slow path without elevation.'
-                "PASS actual locked claims still bind after $delay seconds of simulated preparation, no UAC"
+                $admission=([IO.File]::GetCreationTimeUtc("$review\claimed")-$issued).TotalSeconds
+                Require ($delay -gt 26 -and $delay -lt 60 -and !(Test-Path "$review\uac.request")) 'Did not exercise the slow path without elevation.'
+                if ($SlowDispatch) { Require ($admission -gt 29 -and $delay -gt 32) 'Expected late admission.' }
+                "PASS actual locked claims still bind after $admission seconds to dispatch and $delay seconds total, no UAC"
             }
             # Bind a second question to the original busy choice, never to a
             # previous consent, another job, or an expired/replayed selection.
@@ -392,6 +558,7 @@ namespace RdpTest {
                 Write-RdpJson "$active\activity.json" $observed -Replace
                 $mixed=Get-Match
                 Require ($mixed -cmatch '^[A-F0-9]{64}$' -and $mixed -cne $multiDigest) 'Unregistered mixed pair unavailable.'
+                Test-TrackedReview
                 $observed.rootTerminationRequested=$true
                 Write-RdpJson "$active\activity.json" $observed -Replace
                 Require (!(Get-Match)) 'Termination treated as an ordinary failure.'

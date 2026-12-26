@@ -16,7 +16,7 @@ function Initialize-IsolatedTestSessionApi {
         $clock=[Diagnostics.Stopwatch]::StartNew()
         while ($true) {
             if ([IO.File]::GetAttributes($dll) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked RdpCore.dll.' }
-            if ([Reflection.AssemblyName]::GetAssemblyName($dll).Version -eq [version]'0.3.6.0') { break }
+            if ([Reflection.AssemblyName]::GetAssemblyName($dll).Version -eq [version]'0.3.7.0') { break }
             if ($clock.ElapsedMilliseconds -ge 1500) { throw 'Unexpected RdpCore.dll. Check the installed runner.' }
             Start-Sleep -Milliseconds 50
         }

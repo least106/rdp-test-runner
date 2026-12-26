@@ -399,6 +399,54 @@ finally { Exit-RdpLocalTurn $slot }
     Wait-ForFile "$lab\state\jobs\$($p.id)\result.json"
     'PASS pause on empty queue and explicit review of a guarded turn during pause, with refusal'
 
+    # An external lock can defer the guarded owner's first choice. Its own
+    # queue ticket and a waiting probe must not prevent the one idle reminder.
+    $heavy=New-BlockedRun
+    $null=Invoke-TestCli @('pause')
+    $p=Submit-Probe ([guid]::NewGuid().ToString('N'))
+    $lock=[IO.File]::Open("$lab\external.lock",'Open','ReadWrite','None')
+    try {
+        $deferred=Invoke-TestCli @('review',$heavy.id,'--offer',$heavy.exitReview.offerId,'--choice','showUac') 4
+        $waiting=Invoke-TestCli @('recover','--wait','4') 3
+        Require ($deferred.reminderPending -and !$waiting.reminderClaimed -and $waiting.waitExpired) 'Shared lock bypassed during guard recovery.'
+    } finally { $lock.Dispose();$lock=$null }
+    $free=[DateTimeOffset]::UtcNow
+    $batch=Invoke-TestCli @('recover','--wait','15')
+    $own=$batch.items[0]
+    Require ($batch.reminderClaimed -and $batch.count -eq 1 -and $own.id -ceq $heavy.id -and
+        ([DateTimeOffset]::Parse($own.claimedAt)-$free).TotalSeconds -ge 2.9 -and
+        !(Test-Path "$inbox\$busyId.reminder-claim.json") -and !(Test-Path "$inbox\$($own.offerId).json") -and
+        !(Test-Path "$inbox\$($p.id).json")) 'Wrong, early or unsolicited reminder for a protected head.'
+    $null=Invoke-TestCli @('delivered',$own.id,'--offer',$own.offerId)
+    $v=Invoke-TestCli @('review',$own.id,'--offer',$own.offerId,'--choice','showUac')
+    Require ($v.exitReview.state -ceq 'declined' -and $v.handoffBlocked) 'The reminder released the guard or failed to bind the new choice.'
+    $v=Invoke-TestCli @('allowHandoff',$heavy.id)
+    Require ($v.paused -and !$v.handoffBlocked -and !(Test-Path "$inbox\$($p.id).json")) 'Guard recovery lost the manual pause.'
+    $null=Invoke-TestCli @('resumeQueue')
+    Wait-ForFile "$lab\state\jobs\$($p.id)\result.json"
+    'PASS only the guarded owner receives a reminder after a busy choice, preserving pause, shared lock and follower'
+
+    & {
+        $head=[RdpTest.Ticket]::new($heavy.id,'run',1,[DateTimeOffset]::UtcNow)
+        $head.Origin=1
+        $head.Published=$head.Completed=$head.Blocked=$true
+        $other=[RdpTest.Ticket]::new($p.id,'run',2,[DateTimeOffset]::UtcNow)
+        $rows=@(@{queueTicket=$head},@{queueTicket=$other})
+        Require ((Get-RdpReminderScope $rows 1) -ceq $head.Id -and !(Get-RdpReminderScope $rows 4)) 'Guard reminder scope lost its owner.'
+        $other.Published=$true
+        Require (!(Get-RdpReminderScope $rows 1)) 'Active worker ignored.'
+        $other.Published=$false
+        $other.Local=$true
+        Require (!(Get-RdpReminderScope $rows 1)) 'Active maintenance ignored.'
+        $other.Local=$false
+        $other.HoldUntil=[DateTimeOffset]::UtcNow.AddMinutes(1).ToString('o')
+        Require (!(Get-RdpReminderScope $rows 1)) 'Another reservation ignored.'
+        $other.HoldUntil=$null
+        $head.Blocked=$false
+        Require (!(Get-RdpReminderScope $rows 1)) 'Released guard retained a reservation.'
+    }
+    'PASS guarded reminder refuses another session, running worker, local maintenance, concurrent reservation and released guard'
+
     $heldJob=New-HandoffRun -BeforeResult -Failed
     $heldId=$heldJob.id
     $offerKey=$heldJob.exitReview.offerId
@@ -609,7 +657,7 @@ finally { Exit-RdpLocalTurn $slot }
     'PASS original listener wins, interruption releases ownership, a short recovery timeout preserves the deadline'
 
     $y=New-TestOffer 'other'
-    foreach ($bad in 'owner','origin','cancel','manual','failed','reply','late','corrupt','description') {
+    foreach ($bad in 'owner','origin','cancel','released','manual','failed','reply','late','corrupt','description') {
         $z=New-TestOffer
         $rPath="$lab\state\jobs\$z\result.json"
         $badJob=Read-RdpJson $rPath
@@ -617,6 +665,7 @@ finally { Exit-RdpLocalTurn $slot }
             owner { $badJob.submitterSid='S-1-5-18' }
             origin { $badJob.originSessionId=4 }
             cancel { [IO.File]::WriteAllText("$inbox\$z.cancel",'cancel') }
+            released { Write-RdpJson "$inbox\$z.allow.json" @{id=$z} }
             manual { $badJob.interactive=$false }
             failed { $badJob.state='testFailed';$badJob.exitCode=1 }
             reply { Write-RdpJson "$inbox\$z.reply.json" @{} }
@@ -631,7 +680,7 @@ finally { Exit-RdpLocalTurn $slot }
         !(Test-Path "$inbox\$x.reminder.json") -and !(Test-Path "$inbox\$y.reminder.json")) 'Discovery disclosed or consumed a choice.'
     $null=Invoke-TestCli @('recover','--wait','7201') 1 '*Expected recover*'
     $null=Invoke-TestCli @('recover','--wait','2','--choice','showUac') 1 '*Expected recover*'
-    'PASS read-only count skips damaged, foreign, cancelled, manual, failed, replied and invalid records'
+    'PASS read-only count skips damaged, foreign, cancelled, manually released, failed, replied and invalid records'
 
     $one=Start-ReceiptWait 'one' recover 25
     $two=Start-ReceiptWait 'two' recover 25

@@ -140,6 +140,10 @@ function Get-RdpLiveHost($Path) { if (Test-Path -LiteralPath $Path) { [pscustomo
     $null=Invoke-TestCli ($scoped+"$fileA|$fileB") 0
     $req=if (Test-Path "$inbox\$planKey.json"){Read-RdpJson "$inbox\$planKey.json"}else{(Read-RdpJson "$inbox\$planKey.turn.json").request}
     Require ($req.cleanupGraceSeconds -eq 60) 'Missing default grace period.'
+    Require (!$req.trackDelivery) 'Legacy submissions must not acquire a new question.'
+    Invoke-TestCli ($scoped+"$fileA|$fileB"+@('--delivery','tracked')) 1 '*different submission*'
+    Invoke-TestCli ($scoped+"$fileA|$fileB"+@('--delivery','auto')) 1 '*--delivery tracked*'
+    Invoke-TestCli (@('run')+$select+@('manual','--session','3','--mode','interactive','--delivery','tracked')) 1 '*--delivery tracked*'
     $null=Invoke-TestCli ($scoped+"$fileA|$fileB"+@('--cleanup-grace','60')) 0
     Invoke-TestCli ($scoped+"$fileA|$fileB"+@('--cleanup-grace','0')) 1 '*different submission*'
     foreach($bad in '301','-1','1.5','1e1'){
@@ -163,12 +167,14 @@ function Get-RdpLiveHost($Path) { if (Test-Path -LiteralPath $Path) { [pscustomo
     Require ($info.cleanupTarget.sha256 -ceq (Get-FileHash "$lab\fixture\RequiresAdmin.exe").Hash) 'Unexpected target hash.'
     Invoke-TestCli ($args1+'invalid/path') 1 '*short single-line*'
     $key=[guid]::NewGuid().ToString('N')
-    $q=Invoke-TestCli ($args1+@('One test window','--request-id',$key,'--cleanup-grace','0')) 0
+    $q=Invoke-TestCli ($args1+@('One test window','--request-id',$key,'--cleanup-grace','0','--delivery','tracked')) 0
     $req=if (Test-Path "$inbox\$key.json"){Read-RdpJson "$inbox\$key.json"}else{(Read-RdpJson "$inbox\$key.turn.json").request}
+    Require ($req.trackDelivery -is [bool] -and $req.trackDelivery) 'Tracked delivery missing on interactive submission.'
+    Invoke-TestCli ($args1+@('One test window','--request-id',$key,'--cleanup-grace','0')) 1 '*different submission*'
     Require ($req.cleanupGraceSeconds -eq 0 -and $null -ne $req.cleanupGraceSeconds) 'Immediate handoff was dropped.'
     Require ($req.confirmCleanup.image -ceq 'RequiresAdmin.exe' -and $req.confirmCleanup.description -ceq 'One test window' -and
         $req.confirmCleanup.registration -ceq $info.cleanupTarget.registration -and !$req.promptForCleanup) 'Confirmation lost.'
-    Invoke-TestCli ($args1+@('Other window','--request-id',$key,'--cleanup-grace','0')) 1 '*different submission*'
+    Invoke-TestCli ($args1+@('Other window','--request-id',$key,'--cleanup-grace','0','--delivery','tracked')) 1 '*different submission*'
     'PASS exact companion registration, preflight, safe purpose and immutable request intent'
 } finally {
     $resolved = (Get-Item -LiteralPath $lab).FullName

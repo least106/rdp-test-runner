@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumeQueue','allowHandoff','run','resume','status','wait','cancel','stop','review','recover','delivered','prepareLaunch','launch')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumeQueue','allowHandoff','run','resume','status','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
     [string]$InstallRoot = $env:RDP_TEST_RUNNER_HOME,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Project,
     [ValidateNotNullOrEmpty()][string]$Manifest,
@@ -18,6 +18,7 @@ param(
     [ValidatePattern('\A[A-F0-9]{64}\z')][string]$LaunchId,
     [string]$CleanupDescription,
     [ValidateRange(0,300)][int]$CleanupGraceSeconds,
+    [switch]$TrackDelivery,
     [ValidatePattern('\A[a-f0-9]{32}\z')][string]$OfferId,
     [ValidatePattern('\A[a-f0-9]{32}\z')][string]$BatchId,
     [ValidateSet('keep','showUac','showConsoleUac')][string]$Choice,
@@ -116,10 +117,10 @@ try {
         $options += @('--project',$selector,'--suite',$Suite)
     } elseif ($Project -or $Manifest -or $Suite) { throw 'Project and suite options require inspect, refresh or run.' }
 
-    if ($Action -in 'status','wait','cancel','stop','review','delivered','resume','allowHandoff','prepareLaunch','launch') {
+    if ($Action -in 'status','wait','cancel','stop','review','claim','delivered','resume','allowHandoff','prepareLaunch','launch') {
         if ($JobId -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Specify a canonical -JobId.' }
         $options += $JobId
-    } elseif ($JobId) { throw 'Job ID requires status, wait, cancel, stop, review, delivered, resume, launch, prepareLaunch or allowHandoff.' }
+    } elseif ($JobId) { throw 'Job ID requires status, wait, cancel, stop, review, claim, delivered, resume, launch, prepareLaunch or allowHandoff.' }
     if ($Action -in 'prepareLaunch','launch') {
         if (!$LaunchPaths -or $LaunchPaths.Split('|').Count -gt 2 -or
             ($Action -eq 'launch' -and $LaunchId -cnotmatch '\A[A-F0-9]{64}\z') -or
@@ -191,6 +192,10 @@ try {
         }
         $options += @('--cleanup','confirm','--cleanup-app',$ConfirmCleanup,'--cleanup-description',$CleanupDescription)
     }
+    if ($TrackDelivery) {
+        if (!$CleanupPaths -and !$ConfirmCleanup) { throw '-TrackDelivery requires -CleanupPaths or -ConfirmCleanup.' }
+        $options += @('--delivery','tracked')
+    }
     if ($PSBoundParameters.ContainsKey('CleanupGraceSeconds')) {
         if (!$CleanupPaths -and !$ConfirmCleanup) { throw '-CleanupGraceSeconds requires -CleanupPaths or -ConfirmCleanup.' }
         $options += @('--cleanup-grace',"$CleanupGraceSeconds")
@@ -230,8 +235,12 @@ try {
         throw 'No configured local runner. Check -InstallRoot or RDP_TEST_RUNNER_HOME and references/setup.md.'
     }
     # Never direct a chat-only workflow at an installation with a desktop preview.
-    if ($LaunchPaths -or $HighLoadApps -or $Action -in 'pause','resumeQueue','allowHandoff','resources' -or $CleanupPaths -or $ConfirmCleanup -or $PromptForCleanup -or $Action -in 'review','recover','delivered' -or $Until -eq 'reminder') {
+    if ($LaunchPaths -or $HighLoadApps -or $Action -in 'pause','resumeQueue','allowHandoff','resources' -or $CleanupPaths -or $ConfirmCleanup -or $PromptForCleanup -or $Action -in 'review','claim','recover','delivered' -or $Until -eq 'reminder') {
         $helper=Join-Path $InstallRoot 'RdpCleanup.exe'
+        if (($TrackDelivery -or $Action -eq 'claim') -and
+            (![IO.File]::Exists($helper) -or [Reflection.AssemblyName]::GetAssemblyName($helper).Version -lt [version]'0.3.7.0')) {
+            throw 'Update the runner to v0.3.7 or later for tracked exit questions.'
+        }
         if ($RetryAfterApprovalTimeout -and (![IO.File]::Exists($helper) -or [Reflection.AssemblyName]::GetAssemblyName($helper).Version -lt [version]'0.3.5.0')) {
             throw 'Update the runner to v0.3.5 or later for guarded exit retry.'
         }

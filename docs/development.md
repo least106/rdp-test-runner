@@ -35,15 +35,17 @@ StartupObservation.cs 由连接器采样，管理器只读展示。仅处理通�
 ~~~powershell
 $shell = Join-Path $PSHOME 'pwsh.exe'
 if (!(Test-Path -LiteralPath $shell)) { $shell = Join-Path $PSHOME 'powershell.exe' }
-foreach ($name in 'Core','Queue','Worker','Launch','ExitReview','ReviewDelivery','JobProcess','Upgrade','QueuedUpgrade','Skill',
-    'Registration','Assistance','AutoApproval','AutoDesktop','DesktopHost','DesktopResult','StatusRecovery','ConsoleStartup',
+foreach ($name in 'Core','Queue','Worker','Launch','ExitReview','ReviewDelivery','ReviewRecovery','JobProcess','Upgrade','QueuedUpgrade','Skill',
+    'Registration','Assistance','AutoApproval','AutoDesktop','DesktopHost','StatusRecovery','ConsoleStartup',
     'PicPickStartup','StartupDiagnostics','StartupPolicy','StartupStore','StartupManagerUI','StartupObservation') {
     & $shell -NoProfile -NonInteractive -File ".\tests\Test-$name.ps1"
     if ($LASTEXITCODE) { throw "Failed $name" }
 }
 ~~~
 
-`Test-Queue.ps1 -FullGrace` 另测完整的 60 秒等待期。`Test-ExitReview.ps1 -SlowPreparation` 模拟慢速校验，不请求提升权限。
+`Test-ReviewRecovery.ps1` 在临时目录并发运行两个独立 CLI 客户端，核对领取、送达、中断接管及超时后的新选择。模拟调度器拦截派发，不连接真实桌面或请求 UAC。
+
+`Test-Queue.ps1 -FullGrace` 另测完整的 60 秒等待期。分别运行 `Test-ExitReview.ps1 -SlowDispatch` 和 `Test-ExitReview.ps1 -SlowPreparation`，用真实文件锁模拟约 30 秒接单和 24 秒校验。两项都不请求提升权限。
 
 ## 独立 RDP 验证
 

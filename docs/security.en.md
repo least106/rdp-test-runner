@@ -71,7 +71,7 @@ List 1–16 local EXEs with distinct filenames on a fixed drive. The runner reco
 
 **Queue handoff.** When a test offers an exit choice and no pause or application hold applies, the runner holds its place for 60 seconds by default. Keeping the apps releases the slot immediately. Choosing to exit lets the review use the same slot. Silence releases the slot at the deadline. Check `awaitingExitChoice` and `handoffUntil` with `queue`. Pass `-CleanupGraceSeconds` (0–300) when submitting or resuming either cleanup mode above. Zero allows immediate handoff. Ordinary tests and idle reminders skip this wait.
 
-Only ask about a fresh result with `reviewPending=true`. Codex lists the session, each filename and PID, the purpose and the risk of losing unsaved work. The RDP has no preview or countdown. Ignoring the question or choosing to keep the app leaves it running without requesting UAC. The choice expires after five minutes.
+Add `-TrackDelivery` to an interactive run or resume with `-CleanupPaths` or `-ConfirmCleanup` to make the first question recoverable. When `initialPending=true`, use `& $entry -Action claim -JobId $id` and follow the delivery steps below. For older runs only ask on a fresh `reviewPending=true` result. Codex lists the session, each filename and PID, the purpose and the risk of losing unsaved work. The RDP has no preview or countdown. Ignoring the question or choosing to keep the app leaves it running without requesting UAC. The choice expires after five minutes.
 
 Only an explicit choice to see Windows UAC now should trigger `-Action review -JobId $id -OfferId $offer -Choice showUac`. If the desktop is busy, no consent request is queued. The runner records a pending reminder. The CLI cannot authenticate chat replies. Only use it in a trusted local environment. Windows consent for `RdpCleanup.exe` still requires the operator. Approval permits forced exit of the listed instances after rechecking the job, account, logon, path, hashes and process instance. Unsaved work may be lost. Authorization expires after 60 seconds. Choose **No** if the Windows prompt is still visible. Never retry. Startup UAC remains separate. Use manual review for ambiguous apps.
 
@@ -81,7 +81,9 @@ Only an explicit choice to see Windows UAC now should trigger `-Action review -J
 
 Check `exitReview` with the original job ID. A state of `requested` means the review job was submitted. The helper records an attempt to call Windows with `uacRequested=true`. Only the operator can confirm the prompt was visible.
 
-The worker must accept the job within 15 seconds of the choice. It can continue checking the full snapshot and target hashes, but it cannot begin a Windows request once 60 seconds have elapsed since the choice. A preparation timeout leaves the apps running and reports `expired` with `reason=preparationTimeout`. An in-progress file read can finish later. Check `dispatchMs`, `snapshotMs`, `targetMs`, `preparationMs` and `helperCheckMs` when available. Never replay the choice. The separate 60-second authorization starts just before the helper launches.
+The worker checks that the choice was recorded within the five-minute offer window. Dispatch, startup and validation share one 60-second budget starting at that choice. A late worker claim reports `dispatchTimeout`. Running out of time after the claim reports `preparationTimeout`. Both leave the apps running. A file read can finish later. The separate 60-second authorization starts just before the helper launches. Never replay the choice.
+
+Use `choiceToRequestMs` and `requestToClaimMs` to split `dispatchMs` into request preparation and the wait for a worker. The latter includes scheduling and process startup. Check `snapshotMs`, `targetMs`, `preparationMs` and `helperCheckMs` for later stages when available.
 
 ### Multiple instances in one test
 
@@ -93,7 +95,11 @@ If the first explicit show request returns code 4, `busy` and `reminderPending=t
 
 ### Recovery across chats
 
-On first use in a new chat the Skill calls `& $entry -Action recover` once in the background. No job ID is needed. Recovery considers pending busy reminders across projects in the same installation, account and Windows dispatcher session. An active listener retains ownership. Windows releases its lock when the process exits. The next invocation can take over within the original two hours. No service, new chat or queue slot is required.
+On first use in a new chat the Skill calls `& $entry -Action recover` once in the background. No job ID is needed. Recovery considers undelivered first questions on tracked jobs and eligible follow-ups across projects in the same installation, account and Windows dispatcher session. An active listener retains ownership. Windows releases its lock when the process exits. The next invocation can take over within the original two hours. No service, new chat or queue slot is required.
+
+A tracked job can have one new question if the first request was busy or timed out before Windows was contacted. The latter requires `reminderPending=true` and `reminderKind=preWindowsTimeout`. Check `reminderTarget` against the original instances. A false `uacRequested` alone is insufficient. The earlier worker must have finished and released its lock, with consistent records and no evidence of a helper launch. A refusal, ambiguous result or manual release ends recovery. The old choice is never reused.
+
+A completed job holding the queue for its own remaining apps can receive its own follow-up after three quiet seconds. The worker and shared lock must be free. This does not resume a paused queue or delay other jobs beyond the existing hold.
 
 Only process `items` returned with `reminderClaimed=true`. A claim expires after 60 seconds or at the original two-hour deadline. Check each original job and the complete instance list. Ask once while the claim is valid, with a separate choice per job. Immediately after the host accepts the question, run `& $entry -Action delivered -JobId $item.id -OfferId $item.offerId` for each item actually included. Verify the matching delivery receipt before handling a fresh explicit reply. The choice lasts five minutes from delivery. Delivery never requests UAC.
 

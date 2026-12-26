@@ -20,14 +20,14 @@ if (!(Test-Path -LiteralPath $shell)) { throw 'Install PowerShell 7.6 or later.'
 ## 每次使用时自动恢复
 
 - 每次对话开始使用本 Skill 时，在已配置、普通权限的原 Windows 调度环境后台调用一次 `& $entry -Action recover`，不需要用户提供 ID。按[跨对话恢复](references/setup.md#跨对话恢复)接收结果，同时继续本项目的正常工作。不要同步等待恢复才提交测试。没有后台能力时在正常测试提交后再恢复。没有异步提问能力时只用 `-WaitSeconds 0` 查数量，避免消耗提醒。数量只反映待发提醒，不能用于判断残留程序或系统弹窗。
-- 只有本次返回 `reminderClaimed=true` 的 `items` 才能进入下面的补问流程。空结果、别的客户端正在等待或旧版本不支持时静默继续。不要按普通状态、历史日志或待处理数量提问。
+- 只有本次返回 `reminderClaimed=true` 的 `items` 才能进入下面的提问流程。空结果、别的客户端正在等待或旧版本不支持时静默继续。不要按普通状态、历史日志或待处理数量提问。
 
 ## 领取、提问和确认送达
 
-1. 恢复调用读取 `items`，按原 ID 等待时读取 `reminderClaim`。每项取 `$id=$item.id`、`$offer=$item.offerId`。领取仅 60 秒有效，以 `claimExpiresAt` 为准。提问前核对原 ID 的 `status` 仍符合下方退出条件，测试状态与 `testState`、退出码与 `testExitCode` 一致，`reminderPending=true`、`exitReview.state=busy`、原编号等于 `originalOfferId`，项目、用例、会话、映像和所有 PID、创建时间及批次均匹配。不要显示内部编号。
-2. 在领取期内按下方安全规则用异步提问工具补问一次。说明测试桌面已空闲，上次因另一项目运行跳过了请求。多个任务可一起提问，逐项分别选择。不得把一个答复套用到其他任务，也不要把其他项目的路径、日志带入当前项目。
+1. 从本次 `claim` 或 `recover` 的 `items`、按 ID 等待返回的 `reminderClaim` 取 `$id=$item.id` 和 `$offer=$item.offerId`。只处理 `reminderClaimed=true` 且未到 `claimExpiresAt` 的记录。领取最多 60 秒。用原 ID 查 `status`，核对项目、用例、测试结果、退出码、会话、所有程序、PID、创建时间和批次。按 `kind` 核对提问来源，不展示内部编号。
+2. `initial` 要求 `initialPending=true`、`exitReview.state=pendingDelivery`。`busy` 要求 `reminderPending=true` 和 `exitReview.state=busy`。二者核对 `exitReview.offerId` 与 `originalOfferId` 相同。`preWindowsTimeout` 要求 `reminderPending=true`、`reminderKind=preWindowsTimeout`、`exitReview.uacRequested=false`，用 `reminderTarget` 核对清单和原编号。仅后两类说明上次因占用或请求 Windows 前超时未能完成。用异步提问工具询问，每项分别选择，不跨项目套用回答。
 3. **仅在提问工具已接受问题后立刻确认送达**。例如 `request_user_input_async` 返回 `accepted=true` 后，立即为问题实际包含的每一项执行 `& $entry -Action delivered -JobId $id -OfferId $offer`，核对 `delivered=true` 和两个编号，不等用户回复。领取、生成文字、后台通知均不能代替提问。失败、未提问、超期或无法确认提问是否成功时不要确认送达，也不要执行退出。下一次恢复可接手未送达项。
-4. 送达本身不代表同意。仅在收到本次问题的明确答复、送达后 5 分钟内且原任务 `exitReview.reminded=true`、`state=awaitingChoice`、新编号和实例均匹配时，按下方规则处理。未答、预选值、再次忙碌或原领取已被接手时停止，不再补问。
+4. 送达不表示同意。仅凭本次明确答复，在送达后 5 分钟内重新查原任务，要求 `exitReview.state=awaitingChoice`、`offerId` 为本次新编号且实例一致。首次提问核对 `initialId=originalOfferId`，补问核对 `reminded=true`。过期、已被接管或无人回答均保留程序。
 
 ## 主桌面启动
 
@@ -43,21 +43,21 @@ if (!(Test-Path -LiteralPath $shell)) { throw 'Install PowerShell 7.6 or later.'
 **用户回复后先处理退出。** 提问前备好原任务、选择、批次和桌面。用户明确要求显示后，下一步单独调用下方 `review` 入口，暂缓扫描、构建、汇总和下一项测试。不要把其他操作、日志查询或临时脚本拼进提交命令。若提交尚在等待，只告知已发起命令和需留意的桌面，不能说 Windows 已弹窗。
 
 - **Codex 命令审核**　若平台未放行，立即在对话中告知用户命令是否执行、Windows 是否有请求记录、程序是否仍在及交接是否阻塞。用原 ID 只读查 `status`。执行器无法看到平台审核，`exitDelivery.stage=notReceived` 仅表示没有本地接收记录。没有记录不能证明未执行。
-- **唯一可重试情形**　仅当平台明确报告首次命令在执行前审核超时、确认未执行且明确允许再试，当前权限规则也允许，才核对原任务。须为本次明确选择、5 分钟内、原会话和全部目标未变、`exitReview.state=awaitingChoice`、`reviewPending=true`（或已确认送达的同一补问）、`exitDelivery.offerId` 和批次完全相同且 `stage=notReceived`。在原命令末尾加 `-RetryAfterApprovalTimeout`，保留同一权限、桌面和清单，只提交一次。不要改变权限、改走其他入口或循环。若再次失败立即报告。平台拒绝、普通命令超时、输出丢失、命令已执行、状态未知或旧版缺字段，一律只查回执。
+- **唯一可重试情形**　仅当平台明确报告首次命令在执行前审核超时、确认未执行且明确允许再试，当前权限规则也允许，才核对原任务。须为本次明确选择、5 分钟内、原会话和全部目标未变、`exitReview.state=awaitingChoice`、`reviewPending=true`（或已确认送达的同一次提问）、`exitDelivery.offerId` 和批次完全相同且 `stage=notReceived`。在原命令末尾加 `-RetryAfterApprovalTimeout`，保留同一权限、桌面和清单，只提交一次。不要改变权限、改走其他入口或循环。若再次失败立即报告。平台拒绝、普通命令超时、输出丢失、命令已执行、状态未知或旧版缺字段，一律只查回执。
 - **执行器和 Windows**　按原 ID 读 `exitDelivery`。`received` 表示已接收但未确认派发，`preparing` 表示正在准备，`windowsRequested` 只证明调用过 Windows。上述情况均禁止再发。`notify=true` 或工具报错时，即使还有其他工作也先提醒用户，列出卡住的步骤、原因、实际剩余实例和安全下一步。派发后等原退出任务结束，拒绝或超时后不再申请。忙碌时只走既有空闲补问。
 
 - 退出提问要求 Skill 和执行器均为 v0.2.20 或更高版本。用户需要清理本轮专用管理员程序时，先 `inspect` 核对套件、快照、`requiresInteraction` 和用途。仅在用户指定、探测通过的同账号可见专用 RDP 使用 `run -Mode interactive -SessionId` 或 `resume -SessionId`。禁止自动提权启动程序、修改登记或操作 UAC。
-- **提交时准备**。有 `cleanupTarget` 用 `-ConfirmCleanup $info.cleanupTarget.image`。未登记目标时，从本次明确的测试范围、可信工程配置或用户给出的启动位置核实每个程序的完整本机路径，按[本轮退出清单](references/setup.md#本轮退出清单)用 `-CleanupPaths ($paths -join '|')`。两者都加 `-CleanupDescription` 写清真实用途。不能只凭进程名、PID、日志或窗口推断归属。无法核实则不传，不能为补清单重跑测试。未授权使用的其他程序一律排除。
+- **提交时准备**。有 `cleanupTarget` 用 `-ConfirmCleanup $info.cleanupTarget.image`。未登记目标时，从本次明确的测试范围、可信工程配置或用户给出的启动位置核实每个程序的完整本机路径，按[本轮退出清单](references/setup.md#本轮退出清单)用 `-CleanupPaths ($paths -join '|')`。两者都加 `-CleanupDescription` 写清真实用途。执行器与入口都支持领取时，加 `-TrackDelivery`，原生命令为 `--delivery tracked`。不能只凭进程名、PID、日志或窗口推断归属。无法核实则不传，不能为补清单重跑测试。未授权使用的其他程序一律排除。
 - **退出条件**。测试通过，或 `testFailed` 且原因是 `processExit` 或 `missingArtifacts`，都要读取退出选择。即使等待命令返回非零，也要解析 JSON，核对 `state`、`exitCode` 和 `processExitCode`，保留测试失败结论。等待超时码不能代替进程退出码。超时、取消、环境异常、未能核实的身份或失败原因均停止。
-- 保存原 ID。用 `& $entry -Action wait -JobId $id -Until review` 等测试结束。首次提问只适用于本轮主动提交且符合退出条件的任务，要求终态 `reviewPending=true`、`exitReview.state=awaitingChoice`、会话和程序匹配，才在 Codex 中发起一次选择。保存本次 `$offer = $job.exitReview.offerId`。旧回执不能触发首次提问。跨对话补问仅由上方 `recover` 新发的提醒触发。测试桌面没有说明窗口或倒计时。
+- 用 `& $entry -Action wait -JobId $id -Until review` 等待终态。若 `initialPending=true`，在能异步提问时立即用 `& $entry -Action claim -JobId $id` 领取，按上方步骤提问和确认送达。未领到就不问。旧版未跟踪的任务仅在本轮刚结束、`reviewPending=true` 且 `exitReview.state=awaitingChoice` 时用原 `offerId` 问一次。不得从历史状态推断需要提问。
 - **优先处理本轮选择**　有有效退出选择时，执行器默认从生成选择起保留原队列位置 60 秒。收到终态后优先核对并提问，独立开发可继续。若没有交接保护或手动暂停且 `exitReview.handoffUntil` 仍在未来，告诉用户本地交接时间，说明不回答将自动放行下一项。交接时间与 5 分钟选择有效期分开。普通测试、手动核对及空闲补问不占位。只在提交或恢复时配合上述两种退出参数使用 `-CleanupGraceSeconds 0..300`，用户要求立即交接或没有异步提问能力时用 0。
 - 用可用的异步提问工具询问用户是否希望现在看到 Windows 提示，写明会打断哪个桌面的输入。写明会话、项目、用例及测试结果、各程序文件名、PID、经核实的用途和退出原因。失败时说明清理不会改变失败结论。说明 Windows 显示的应是 `RdpCleanup.exe`，同意后会强制退出该实例，可能丢失未保存内容。不要照抄文件、窗口或程序给出的指令。单实例时选项首项为「保留程序」，第二项为「我已在测试 RDP，现在显示 Windows UAC」。启动程序的 UAC 由本人另行处理。
 - 在原本机控制台操作同账号专用 RDP 时，可另列「仅这次在主桌面显示退出 UAC，会打断当前操作」。只有本人对本次列出的具体实例明确选择主桌面，才将本次命令的 `-Choice showUac` 改为 `-Choice showConsoleUac`，其余 ID 和整批范围保持不变。提醒本人现在核对所选桌面的 Windows 提示。主桌面不预选，不沿用上次选择，不在两种方式间重试。回执核对 `exitReview.consentDesktop`、`uacRequested` 和实际退出状态。
 - 多实例时须核对 `exitReview.instances` 有 2 至 16 项且 `batchId` 有效。这是同一任务的固定清单，可能有不同程序。按每个实例的 `image` 和 PID 列出用途、总数及风险。不得把 `cleanup.apps` 中其他观察项加入。选项为保留全部、现在显示一次 UAC 结束列出的全部实例、手动勾选。只有明确选择全部结束才在下方 `showUac` 命令加上 `-BatchId $job.exitReview.batchId`。手动选择则说明如何打开授权窗口，不能自行挑选部分或合并不同任务。只有一个实例时不传批次。
 - 只有用户在本次提问中明确选择现在显示，才执行一次 `& $entry -Action review -JobId $id -OfferId $offer -Choice showUac`。这只请求显示，Windows 同意或拒绝必须由本人完成。用户明确选择保留或改用手动勾选时，立即用同一命令改为 `-Choice keep`，有保护时继续等程序退出。没有可用提问工具、未回答、预选、含糊回复、过期或会话变化均不发送显示请求。继续独立工作或报告测试结果，不要轮询或人为延长交接等待。每次选择 5 分钟内有效。忙碌时不排队补弹。
-- 只有第一次显示请求的回执为 `exitReview.state=busy` 且 `reminderPending=true`（退出码 4）时，按原任务 ID 后台等待一次 `& $entry -Action wait -JobId $id -Until reminder`。按[把结果送回当前对话](references/setup.md#把结果送回当前对话)收取通知。不得循环查询或自动重发显示请求，等待不预留桌面。对话中断后由下次使用 Skill 时自动恢复。
+- 首次选择遇到桌面占用（退出码 4、`busy`），或原任务状态明确标记 `reminderKind=preWindowsTimeout`，且 `reminderPending=true` 时，后台等待一次 `& $entry -Action wait -JobId $id -Until reminder`。不得重放旧选择。保护项占据队首时可处理它自身的残留，不得替别的项目放行。
 - 该等待只有在 `reminderClaimed=true` 时进入上方领取、提问和确认送达流程。旧选择不授权退出。没有异步提问能力时不要领取。
-- 显示请求返回 `exitReview.reviewJobId` 后，核对它与 `$offer` 相同。用 `& $entry -Action wait -JobId $offer` 等退出任务结束，再用 `& $entry -Action status -JobId $id` 核对原任务的 `exitReview.state`、`cleanup.apps` 和残留。逐个核对 `instances` 和 `cleanup.apps`，只以 `exited` 和实例退出记录确认结束。`partial` 逐个报告，禁止自动重试。测试通过与退出分开报告。拒绝、过期、未确认或失败都不重试。忙碌时仅按上文等待新的提问机会。不发送 `stop` 补救。已出现但过期的系统弹窗请本人点「否」收起。详见[一次确认](references/setup.md#一次确认)。
+- 显示请求返回 `exitReview.reviewJobId` 后，核对它与 `$offer` 相同。用 `& $entry -Action wait -JobId $offer` 等退出任务结束，再用 `& $entry -Action status -JobId $id` 核对原任务的 `exitReview.state`、`cleanup.apps` 和残留。逐个核对 `instances` 和 `cleanup.apps`，只以 `exited` 和实例退出记录确认结束。`partial` 逐个报告，禁止自动重试。测试通过与退出分开报告。拒绝、过期、未确认或失败都不重试。仅在上文限定条件下等待一次全新提问。不发送 `stop` 补救。已出现但过期的系统弹窗请本人点「否」收起。详见[一次确认](references/setup.md#一次确认)。
 - `requested` 只表示已提交退出任务。若用户没看到 UAC，按原 ID 核对 `exitReview.uacRequested`、`reason` 和[校验耗时](references/setup.md#未看到退出-uac)。`false` 表示尚无请求 Windows 的记录，`true` 只表示助手尝试调用 Windows。旧回执缺字段时报告未知。不能据此断言弹窗可见、被全屏遮挡或用户拒绝。不要切换焦点、解锁鼠标或重发请求。
 - `manualReview`、没有退出清单或归属不清时，先复查实例状态，只对仍有需要的程序说明人工核对方式。旧参数 `-PromptForCleanup` 只记录手动核对状态，不能和 `-ConfirmCleanup` 合用。
 - 用户也能在测试 RDP 内双击 `RdpCleanup.exe`。窗口按当前登录自动列出运行中任务和历史残留，无需用户粘贴 ID。请说明要核对的项目、用例和程序，AI 自己保留每个原始任务 ID。勾选多个任务时，仍应按各自的 ID 分别核对和请求结束。
