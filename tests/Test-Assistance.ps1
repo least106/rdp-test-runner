@@ -24,7 +24,7 @@ function Invoke-TestCli([string[]]$Tokens,[int]$Expected,[string]$ErrorPattern) 
 $null = New-Item -ItemType Directory -Path $lab
 try {
     foreach ($dir in $inbox,"$lab\registry","$lab\snapshots") { [void][IO.Directory]::CreateDirectory($dir) }
-    foreach ($file in 'Common.ps1','Session.ps1','JobProcess.cs','Register-Project.ps1','Queue.ps1','rdp-test.ps1') {
+    foreach ($file in 'Common.ps1','Session.ps1','JobProcess.cs','ProcessActivity.cs','Register-Project.ps1','Queue.ps1','rdp-test.ps1') {
         [IO.File]::Copy("$runner\$file","$lab\$file")
     }
     # The coordinator otherwise outlives the synthetic scheduler and can hold
@@ -114,7 +114,29 @@ function Get-RdpLiveHost($Path) { if (Test-Path -LiteralPath $Path) { [pscustomo
     $args1=@('run')+$select+@('manual','--session','3','--mode','interactive','--wait','0',
         '--cleanup','confirm','--cleanup-app','RequiresAdmin.exe','--cleanup-description')
     Invoke-TestCli ($args1+'One test window') 1 '*matching registered companion*'
+    $fileA="$lab\fixture\RequiresAdmin.exe"
+    $fileB="$lab\Other Window.exe"
+    [IO.File]::Copy($fileA,$fileB)
+    $planKey=[guid]::NewGuid().ToString('N')
+    $scoped=@('run')+$select+@('manual','--session','3','--mode','interactive','--wait','0',
+        '--cleanup','paths','--cleanup-description','Window pair','--request-id',$planKey,'--cleanup-paths')
+    foreach($bad in 'Relative.exe',"$fileA|$fileA","$fileA|","$lab\svchost.exe","$lab\..\Other.exe","$lab\*.exe",'\\host\share\ui.exe'){
+        Invoke-TestCli ($scoped+$bad) 1 '*'
+    }
+    $null=Invoke-TestCli ($scoped+"$fileA|$fileB") 0
+    $req=if (Test-Path "$inbox\$planKey.json"){Read-RdpJson "$inbox\$planKey.json"}else{(Read-RdpJson "$inbox\$planKey.turn.json").request}
+    $files=$req.confirmCleanup.targets
+    Require ($files.Count -eq 2 -and !$req.confirmCleanup.image -and $files[0].path -ceq $fileA -and
+        $files[1].image -ceq 'Other Window.exe' -and $files[1].sha256 -ceq (Get-FileHash $fileB).Hash) 'Per-run list not bound.'
+    $null=Invoke-TestCli ($scoped+"$fileA|$fileB") 0
+    Invoke-TestCli ($scoped+$fileA) 1 '*different submission*'
+    [IO.File]::AppendAllText($fileB,'modified')
+    Invoke-TestCli ($scoped+"$fileA|$fileB") 1 '*different submission*'
+    $info=Invoke-TestCli (@('inspect')+$select+'manual') 0
+    Require (!$info.cleanupTarget) 'Temporary paths turned into a registration.'
+    'PASS per-run paths require local distinct applications and bind every path and hash without changing registration'
     $null=& "$lab\Register-Project.ps1" -Manifest $manifest -Submitter $sid -Replace -CleanupSuite manual -CleanupApp RequiresAdmin.exe
+    Invoke-TestCli ($scoped+$fileA) 1 '*without a registered*'
     $info=Invoke-TestCli (@('inspect')+$select+'manual') 0
     Require ($info.cleanupTarget.sha256 -ceq (Get-FileHash "$lab\fixture\RequiresAdmin.exe").Hash) 'Unexpected target hash.'
     Invoke-TestCli ($args1+'invalid/path') 1 '*short single-line*'

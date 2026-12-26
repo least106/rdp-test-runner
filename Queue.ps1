@@ -290,12 +290,21 @@ function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
         [string][RdpTest.TestSessionApi]::LogonTime($Job.session) -cne $r.logon) { return $false }
 
     $suite=Resolve-RdpSuite $Config $Job.project $Job.suite $Identity.UserSid $Source.overrides
-    $app=$suite.CleanupTarget
-    if (!$app -or $suite.Snapshot -cne $Job.snapshot -or $app.registration -cne $Job.confirmCleanup.registration -or
-        $app.image -cne $r.image -or (Get-FileHash -LiteralPath $app.path).Hash -cne $app.sha256) { return $false }
+    if ($suite.Snapshot -cne $Job.snapshot) { return $false }
+    if ($Job.confirmCleanup.targets) {
+        Assert-RdpRunTargets $suite $Job.confirmCleanup
+        $targets=$Job.confirmCleanup.targets
+    } else {
+        $app=$suite.CleanupTarget
+        if (!$app -or $app.registration -cne $Job.confirmCleanup.registration -or
+            $app.image -cne $r.image -or (Get-FileHash -LiteralPath $app.path).Hash -cne $app.sha256) { return $false }
+        $targets=@($app)
+    }
 
     Initialize-RdpActivity
     foreach ($instance in Get-RdpExitInstances $r) {
+        $app=$targets | Where-Object image -ceq $instance.image
+        if (!$app) { return $false }
         if (!(Test-RdpReminderInstance $Job $instance $app)) { return $false }
     }
     return $true
@@ -465,6 +474,7 @@ function Wait-RdpIdleReminders($Config,$Identity,$Inbox,$Pending,$Timer,[int]$Se
                             if ($expires -gt $item.busyAt.AddHours(2)) { $expires=$item.busyAt.AddHours(2) }
                             [pscustomobject]@{id=$id;project=$job.project;suite=$job.suite;session=$job.session
                                 image=$r.image;pid=$r.pid;created=$r.created;description=$job.confirmCleanup.description
+                                testState=$job.state;testExitCode=$job.exitCode
                                 instances=$r.instances;batchId=$r.batchId;originalOfferId=$r.offerId;offerId=$note.offerId
                                 claimedAt=$note.claimedAt;claimExpiresAt=$expires.ToString('o')}
                         }

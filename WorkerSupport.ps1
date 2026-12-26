@@ -378,7 +378,9 @@ function Resolve-RdpBoundSuite {
     }
     if ($request.confirmCleanup) {
         $companion=$suite.CleanupTarget
-        if (!$requirements.requiresInteraction -or !$companion -or
+        if ($request.confirmCleanup.PSObject.Properties['targets']) {
+            Assert-RdpRunTargets $suite $request.confirmCleanup
+        } elseif (!$requirements.requiresInteraction -or !$companion -or
             $companion.image -cne $request.confirmCleanup.image -or
             $companion.registration -cne $request.confirmCleanup.registration) {
             throw 'Companion registration has changed. Use manual review.'
@@ -394,23 +396,33 @@ function New-RdpExitOffer($Context) {
     $result=$Context.Result
     $a=$result.activity
     $review=[ordered]@{state='manualReview';image=$result.confirmCleanup.image}
-    if ($result.state -ne 'passed') { $review.state='skipped'; return $review }
-    if (!$a -or $a.observationError -or !$a.rootExitedAt -or $a.rootExitCode -ne 0) { return $review }
-    $live=@($a.externalProcesses|Where-Object state -notin 'exited','replaced')
+    if (!(Test-RdpReviewableResult $result)) { $review.state='skipped'; return $review }
+    if (!$a -or $a.observationError -or !$a.rootExitedAt -or $a.rootTerminationRequested -or
+        $a.treeTerminationReason -or $a.rootExitCode -ne $result.processExitCode) { return $review }
+    $live=@($a.externalProcesses | Where-Object state -notin 'exited','replaced')
+    $targets=$result.confirmCleanup.targets
+    if ($targets) {
+        # Ignore other applications; never drop an ambiguous member of a selected image.
+        $live=@($live | Where-Object image -in $targets.image)
+    } else { $targets=@($Context.Bound.CleanupTarget) }
     if (!$live.Count) { $review.state='nothingToClose'; return $review }
-    if ($live.Count -gt 16 -or @($live | Where-Object { $_.state -cne 'present' -or $_.image -cne $review.image }).Count -or
-        @($a.externalProcesses|Where-Object image -eq $review.image).Count -ne $live.Count) { return $review }
+    if ($live.Count -gt 16 -or @($live | Where-Object { $_.state -cne 'present' -or $_.image -cnotin $targets.image }).Count -or
+        @($targets | Where-Object { $_.image -cnotin $live.image }).Count -or
+        @($a.externalProcesses | Where-Object image -in $targets.image).Count -ne $live.Count) { return $review }
     if (!$result.interactive -or $result.managed -or $Context.Identity.Elevated -or
         $Context.Identity.Session -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or
         $Context.SubmitterSid -ne $Context.Identity.UserSid) { return $review }
     $null=Assert-RdpLiveDesktop $Context.Request $Context.JobId $Context.Identity $Context.SubmitterSid
-    $target=$Context.Bound.CleanupTarget
-    if (!$target.path -or (Get-FileHash -LiteralPath $target.path).Hash -cne $target.sha256) { return $review }
+    foreach ($target in $targets) {
+        if (!$target.path -or (Get-FileHash -LiteralPath $target.path).Hash -cne $target.sha256) { return $review }
+    }
     $visible=[RdpTest.Activity]::Visible()
     $last=4
     $instances=@()
     foreach ($app in $live | Sort-Object pid) {
-        if ($app.pid -le $last -or $visible -notcontains $app.pid -or
+        $target=$targets | Where-Object image -ceq $app.image
+        if (!$target -or !$app.observedAt -or [DateTimeOffset]::Parse($app.observedAt) -gt [DateTimeOffset]::Parse($a.rootExitedAt) -or
+            $app.pid -le $last -or $visible -notcontains $app.pid -or
             ![RdpTest.Activity]::MatchesImage($app.pid,$a.session,$app.created,$target.path) -or
             [RdpTest.Activity]::Approved($a.id,$a.session,$app.pid,$app.created)) { return $review }
         $last=$app.pid
@@ -493,7 +505,10 @@ function Invoke-RdpExitConfirmation($Context) {
         throw 'Expired or mismatched review. No Windows confirmation requested.'
     }
     $suite=Resolve-RdpSuite $Context.Config $job.project $job.suite $Context.SubmitterSid $source.overrides
-    if ($suite.Snapshot -cne $job.snapshot -or $suite.CleanupTarget.registration -cne $job.confirmCleanup.registration -or
+    if ($suite.Snapshot -cne $job.snapshot) { throw 'The test snapshot changed.' }
+    if ($job.confirmCleanup.targets) {
+        Assert-RdpRunTargets $suite $job.confirmCleanup
+    } elseif ($suite.CleanupTarget.registration -cne $job.confirmCleanup.registration -or
         $suite.CleanupTarget.image -cne $job.exitReview.image) { throw 'The registered companion changed.' }
     $review=[ordered]@{state='manualReview';reviewJobId=$Context.JobId;image=$job.exitReview.image
         pid=$job.exitReview.pid;created=$job.exitReview.created}
@@ -501,7 +516,7 @@ function Invoke-RdpExitConfirmation($Context) {
     $null=Assert-RdpRunReady $Context
     $start=[Diagnostics.ProcessStartInfo]::new()
     $start.FileName=Join-Path $PSScriptRoot 'RdpCleanup.exe'
-    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.15.0') {
+    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.16.0') {
         throw 'Update the exit helper before requesting review.'
     }
     $start.WorkingDirectory=$PSScriptRoot
@@ -609,7 +624,7 @@ function Invoke-RdpWorker {
         if ($request.PSObject.Properties['confirmCleanup']) {
             $c=$request.confirmCleanup
             if ($c -isnot [pscustomobject] -or $request.PSObject.Properties['promptForCleanup'] -or
-                $c.image -isnot [string] -or $c.registration -isnot [string] -or
+                (!$c.PSObject.Properties['targets'] -and $c.image -isnot [string]) -or $c.registration -isnot [string] -or
                 $c.registration -cnotmatch '\A[a-f0-9]{32}\z' -or !(Test-RdpCleanupDescription $c.description) -or
                 $request.mode -cne 'run' -or !$result.interactive -or $request.managed -isnot [bool] -or
                 $identity.UserSid -ne $submission.Sid -or $request.requireAutoApproval -or $request.approvalId) {

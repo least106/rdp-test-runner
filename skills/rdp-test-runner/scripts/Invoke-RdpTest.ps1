@@ -11,6 +11,7 @@ param(
     [switch]$RequireAutoApproval,
     [switch]$PromptForCleanup,
     [string]$ConfirmCleanup,
+    [ValidateNotNullOrEmpty()][string]$CleanupPaths,
     [string]$CleanupDescription,
     [ValidatePattern('\A[a-f0-9]{32}\z')][string]$OfferId,
     [ValidatePattern('\A[a-f0-9]{32}\z')][string]$BatchId,
@@ -147,7 +148,14 @@ try {
         $options += @('--approval','auto')
     }
     if ($Action -eq 'resume' -and (!$SessionId -or $ExistingOnly)) { throw 'Resume requires a specific dedicated -SessionId.' }
-    if ($PSBoundParameters.ContainsKey('ConfirmCleanup') -or $PSBoundParameters.ContainsKey('CleanupDescription')) {
+    if ($PSBoundParameters.ContainsKey('CleanupPaths')) {
+        if (!$SessionId -or ($Action -ne 'resume' -and ($Action -ne 'run' -or $Mode -ne 'interactive')) -or
+            $PromptForCleanup -or $PSBoundParameters.ContainsKey('ConfirmCleanup') -or
+            [string]::IsNullOrWhiteSpace($CleanupDescription)) {
+            throw 'Use -CleanupPaths with a dedicated interactive session and -CleanupDescription only.'
+        }
+        $options += @('--cleanup','paths','--cleanup-paths',$CleanupPaths,'--cleanup-description',$CleanupDescription)
+    } elseif ($PSBoundParameters.ContainsKey('ConfirmCleanup') -or $PSBoundParameters.ContainsKey('CleanupDescription')) {
         if (!$SessionId -or ($Action -ne 'resume' -and ($Action -ne 'run' -or $Mode -ne 'interactive')) -or
             $PromptForCleanup -or $ConfirmCleanup -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,62}\.exe\z' -or
             [string]::IsNullOrWhiteSpace($CleanupDescription)) {
@@ -190,10 +198,10 @@ try {
         throw 'No configured local runner. Check -InstallRoot or RDP_TEST_RUNNER_HOME and references/setup.md.'
     }
     # Never direct a chat-only workflow at an installation with a desktop preview.
-    if ($ConfirmCleanup -or $PromptForCleanup -or $Action -in 'review','recover','delivered' -or $Until -eq 'reminder') {
+    if ($CleanupPaths -or $ConfirmCleanup -or $PromptForCleanup -or $Action -in 'review','recover','delivered' -or $Until -eq 'reminder') {
         $helper=Join-Path $InstallRoot 'RdpCleanup.exe'
-        if (![IO.File]::Exists($helper) -or [Reflection.AssemblyName]::GetAssemblyName($helper).Version -lt [version]'0.2.15.0') {
-            throw 'Update the runner to v0.2.15 or later for chat-based exit review.'
+        if (![IO.File]::Exists($helper) -or [Reflection.AssemblyName]::GetAssemblyName($helper).Version -lt [version]'0.2.16.0') {
+            throw 'Update the runner to v0.2.16 or later for chat-based exit review.'
         }
     }
     $cli = Join-Path $InstallRoot 'rdp-test.ps1'

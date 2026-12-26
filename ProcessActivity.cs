@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -27,6 +28,34 @@ namespace RdpTest {
         static extern bool IsWindowVisible(IntPtr window);
         [DllImport("user32.dll")]
         static extern int GetWindowThreadProcessId(IntPtr window, out int pid);
+
+        // Shared admission checks for ordinary preflight and the UAC helper.
+        static readonly string[] Excluded = {
+            "system","registry","secure system","smss","csrss","wininit","services","lsass","lsaiso","svchost",
+            "winlogon","logonui","consent","dwm","fontdrvhost","sihost","taskhostw","explorer","userinit",
+            "shellexperiencehost","startmenuexperiencehost","runtimebroker","searchhost","ctfmon","textinputhost",
+            "rdpclip","mstsc","msrdc","cmd","powershell","powershell_ise","pwsh","conhost","openconsole",
+            "windowsterminal","wt","rundll32","taskmgr","mmc","msiexec","wscript","cscript","dllhost","mshta",
+            "rdpdesktop","rdpcleanup","fancontrol","msmpeng","securityhealthservice","securityhealthsystray"
+        };
+        static bool BlockedName(string name) {
+            string key = Path.GetFileNameWithoutExtension(name).Trim().ToLowerInvariant();
+            return key.Length == 0 || Excluded.Contains(key) || key.StartsWith("fancontrol") || key.StartsWith("wallpaper");
+        }
+        public static bool AllowedPath(string path, string original, string company) {
+            if (String.IsNullOrEmpty(path) || path.Length < 4 || path[1] != ':' || path[2] != '\\' ||
+                path.IndexOf(':',2) >= 0 || path.Any(c => Char.IsControl(c) || Char.GetUnicodeCategory(c) == UnicodeCategory.Format) ||
+                !path.EndsWith(".exe",StringComparison.OrdinalIgnoreCase) || BlockedName(path) ||
+                (!String.IsNullOrEmpty(original) && BlockedName(original)) ||
+                (!String.IsNullOrEmpty(company) && company.IndexOf("Microsoft",StringComparison.OrdinalIgnoreCase) >= 0)) return false;
+            foreach (string root in new [] {Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                    AppDomain.CurrentDomain.BaseDirectory}) {
+                if (String.IsNullOrEmpty(root) || path.StartsWith(root.TrimEnd('\\')+"\\",StringComparison.OrdinalIgnoreCase)) return false;
+            }
+            return path.IndexOf(@"\WindowsApps\",StringComparison.OrdinalIgnoreCase) < 0 &&
+                path.IndexOf(@"\Windows Defender\",StringComparison.OrdinalIgnoreCase) < 0;
+        }
 
         public static int[] Visible() {
             var ids = new HashSet<int>();

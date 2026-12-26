@@ -150,13 +150,13 @@ exit 0
     Require (($reply.tokens -join ' ') -ceq "resume $id --session $remote --wait 12") 'Resume selection changed.'
     $confirmArgs=$run+@('-Mode','interactive','-SessionId',"$remote",'-ConfirmCleanup','Sample.exe','-CleanupDescription','My test window')
     $detail=Call-Entry $confirmArgs 1
-    Require ($detail -like '*Update the runner to v0.2.15*') 'Missing helper accepted.'
+    Require ($detail -like '*Update the runner to v0.2.16*') 'Missing helper accepted.'
     $helper="$runner\RdpCleanup.exe"
-    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.14.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
+    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.15.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
     $detail=Call-Entry $confirmArgs 1
-    Require ($detail -like '*Update the runner to v0.2.15*') 'An old helper was accepted.'
+    Require ($detail -like '*Update the runner to v0.2.16*') 'An old helper was accepted.'
     $detail=Call-Entry @('-Action','recover') 1
-    Require ($detail -like '*Update the runner to v0.2.15*') 'Recovery reached an old installation.'
+    Require ($detail -like '*Update the runner to v0.2.16*') 'Recovery reached an old installation.'
     [IO.File]::Delete($helper)
     . "$kit\scripts\runner\AutoDesktop.ps1"
     New-RdpDesktopBinary $helper -ExitReview
@@ -167,6 +167,18 @@ exit 0
     $reply=Call-Entry $confirmArgs 0|ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "run --project example --suite smoke --mode interactive --cleanup confirm --cleanup-app Sample.exe --cleanup-description My test window --session $remote --wait 0") 'Confirmation fields dropped.'
     $offer=[guid]::NewGuid().ToString('N')
+    $paths=(Join-Path $root 'First.exe')+'|'+(Join-Path $root 'Other Window.exe')
+    $pair=@('-CleanupPaths',$paths,'-CleanupDescription','Window pair')
+    $cliPair=$run+@('-Mode','interactive','-SessionId',"$remote")+$pair
+    $reply=Call-Entry $cliPair 0|ConvertFrom-Json
+    Require ($reply.tokens -ccontains $paths -and $reply.tokens -ccontains 'paths') 'One run list was not preserved as one argument.'
+    $reply=Call-Entry (@('-Action','resume','-JobId',$id,'-SessionId',"$remote")+$pair) 0|ConvertFrom-Json
+    Require ($reply.tokens -ccontains $paths -and $reply.tokens[0] -eq 'resume') 'Lost temporary scope on resume.'
+    $null=Call-Entry ($cliPair+@('-ConfirmCleanup','First.exe')) 1
+    $null=Call-Entry ($cliPair+'-PromptForCleanup') 1
+    $null=Call-Entry ($run+$pair) 1
+    $null=Call-Entry (@('-Action','review','-JobId',$id,'-OfferId',$offer,'-Choice','showUac')+$pair) 1
+    'PASS per-run paths only cross the interactive run or resume boundary and cannot be supplied with a review'
     $recover=@('-Action','recover')
     $reply=Call-Entry $recover 0 |ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq 'recover --wait 7200') 'Recovery default changed.'

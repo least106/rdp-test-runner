@@ -205,6 +205,68 @@ function Resolve-RdpSuite {
     return $bound
 }
 
+# These files are only compared with observed instances. They are never launched
+# or copied into the project. Rebuild the list outside the FIFO lock.
+function New-RdpRunTargets([string]$Paths) {
+    $pathsList=$Paths.Split('|')
+    if ($pathsList.Count -gt 16) { throw 'At most 16 distinct cleanup executables per run.' }
+    Initialize-RdpActivity
+    $seen=@{}
+    foreach ($path in $pathsList) {
+        if ($path.Length -gt 259 -or $path -cnotmatch '\A[A-Za-z]:\\[^/:*?"<>|]+\z' -or
+            ![RdpTest.Activity]::AllowedPath($path,$null,$null)) { throw 'Expected an unprotected local absolute EXE path.' }
+        Assert-RdpRelativePath $path.Substring(3)
+        $name=[IO.Path]::GetFileName($path)
+        if ($name -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_. -]{0,90}\.exe\z' -or $seen.ContainsKey($name)) {
+            throw 'Use distinct, unambiguous executable names for this run.'
+        }
+        $seen[$name]=$true
+        if ((Get-RdpLocalPath $path) -cne $path) { throw 'Use a canonical EXE path.' }
+        $info=[Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+        if (![RdpTest.Activity]::AllowedPath($path,$info.OriginalFilename,$info.CompanyName)) { throw 'Protected cleanup application.' }
+        [pscustomobject]@{image=$name;path=$path;sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash}
+    }
+}
+
+function Test-RdpTargetList($Items,$Expected) {
+    if ($Items -isnot [array] -or $Expected -isnot [array] -or $Items.Count -lt 1 -or
+        $Items.Count -gt 16 -or $Items.Count -ne $Expected.Count) { return $false }
+    $seen=@{}
+    for ($i=0;$i -lt $Items.Count;$i++) {
+        $t=$Items[$i]
+        if ($t.image -isnot [string] -or $t.path -isnot [string] -or $t.sha256 -isnot [string] -or
+            $t.sha256 -cnotmatch '\A[A-F0-9]{64}\z' -or $t.image -cne [IO.Path]::GetFileName($t.path) -or
+            $seen.ContainsKey($t.image) -or $t.image -cne $Expected[$i].image -or
+            $t.path -cne $Expected[$i].path -or $t.sha256 -cne $Expected[$i].sha256) { return $false }
+        $seen[$t.image]=$true
+    }
+    return $true
+}
+
+function Assert-RdpRunTargets($Suite,$Plan) {
+    if ($Suite.CleanupTarget -or !$Suite.RequiresInteraction -or $Suite.RequiresAdministrator -or
+        $Suite.RegistrationId -cne $Plan.registration -or $Plan.targets -isnot [array] -or
+        ($Plan.targets.Count -eq 1 -and $Plan.image -cne $Plan.targets[0].image) -or
+        ($Plan.targets.Count -ne 1 -and $null -ne $Plan.image)) { throw 'Invalid per-run cleanup scope.' }
+    $actual=@(New-RdpRunTargets ($Plan.targets.path -join '|'))
+    if (!(Test-RdpTargetList $Plan.targets $actual)) { throw 'Per-run cleanup files changed.' }
+}
+
+# Only the test verdict can fail. Never turn lost sessions, cancellations,
+# interrupted processes, timeouts or missing execution evidence into offers.
+function Test-RdpReviewableResult($Job) {
+    if ($Job.state -ceq 'passed') { return $Job.exitCode -eq 0 }
+    $a=$Job.activity
+    if ($Job.state -cne 'testFailed' -or !$a.rootExitedAt -or $a.observationError -or
+        $a.exitSource -cne 'processExit' -or $a.rootTerminationRequested -isnot [bool] -or
+        $a.rootTerminationRequested -or $a.treeTerminationReason -or !(Test-IsolatedInteger $a.rootExitCode) -or
+        !(Test-IsolatedInteger $Job.processExitCode) -or $a.rootExitCode -ne $Job.processExitCode) { return $false }
+    return ($Job.stage -ceq 'test' -and $Job.reason -ceq 'processExit' -and
+            $Job.exitCode -gt 0 -and $Job.exitCode -eq $a.rootExitCode) -or
+           ($Job.stage -ceq 'artifacts' -and $Job.reason -ceq 'missingArtifacts' -and
+            $Job.exitCode -eq 1 -and $a.rootExitCode -eq 0)
+}
+
 function Test-RdpCleanupDescription($Text) {
     # Display only. No control characters, bidi overrides, paths or extra lines.
     return ($Text -is [string] -and $Text.Length -ge 4 -and $Text.Length -le 80 -and
@@ -404,7 +466,7 @@ function Read-RdpCleanup($Status,$Request,$Identity,[string]$Inbox,[switch]$Stop
             $review.instances | Where-Object { $_.pid -eq $app.pid -and $_.created -ceq $app.created } | Select-Object -First 1
         } else { $review }
         if ($outcome.state -ceq 'exited' -and $outcome.pid -eq $app.pid -and $outcome.created -ceq $app.created -and
-            $review.image -ceq $app.image -and $review.finished -and $review.requestedAt) {
+            $outcome.image -ceq $app.image -and $review.finished -and $review.requestedAt) {
             $row.lastRequestAt=$review.requestedAt
             $row.response='acknowledged'
             $row.exitObservedAt=$review.finished
@@ -454,20 +516,33 @@ function Get-RdpExitInstances($Offer) {
 # Single offers retain the pre-v0.2.15 shape.
 function Test-RdpExitInstances($Job) {
     $r=$Job.exitReview
+    $list=$Job.confirmCleanup.targets
+    if ($list) {
+        $names=@($list.image)
+        if ($Job.activity.observationError -or $list.Count -gt 16) { return $false }
+        $live=@($Job.activity.externalProcesses | Where-Object image -in $names | Sort-Object pid)
+        if (@($names | Where-Object { $_ -cnotin $live.image }).Count) { return $false }
+    }
     if (!$r.PSObject.Properties['instances']) {
+        if ($list -and ($live.Count -ne 1 -or $live[0].state -cne 'present' -or $live[0].image -cne $r.image -or
+            $live[0].pid -ne $r.pid -or $live[0].created -cne $r.created)) { return $false }
         return !$r.batchId -and (Test-IsolatedInteger $r.pid) -and $r.pid -gt 4 -and $r.created -cmatch '\A[0-9]{16,19}\z'
     }
     if ($r.instances -isnot [array] -or $r.instances.Count -lt 2 -or $r.instances.Count -gt 16 -or
         $r.pid -or $r.created -or $r.batchId -cnotmatch '\A[a-f0-9]{32}\z' -or
         $r.batchId -in ('0'*32),$Job.id,$r.offerId -or $Job.activity.observationError) { return $false }
-    $live=@($Job.activity.externalProcesses | Where-Object state -notin 'exited','replaced' | Sort-Object pid)
-    if ($live.Count -ne $r.instances.Count -or @($Job.activity.externalProcesses | Where-Object image -eq $r.image).Count -ne $live.Count) { return $false }
+    if (!$list) {
+        $live=@($Job.activity.externalProcesses | Where-Object state -notin 'exited','replaced' | Sort-Object pid)
+        if (@($Job.activity.externalProcesses | Where-Object image -eq $r.image).Count -ne $live.Count) { return $false }
+    }
+    if ($live.Count -ne $r.instances.Count) { return $false }
     $last=4
     for ($i=0;$i -lt $live.Count;$i++) {
         $x=$r.instances[$i]
         if (!(Test-IsolatedInteger $x.pid) -or $x.pid -le $last -or $x.created -cnotmatch '\A[0-9]{16,19}\z' -or
             $x.pid -ne $live[$i].pid -or $x.created -cne $live[$i].created -or $live[$i].state -cne 'present' -or
-            $x.image -cne $r.image -or $live[$i].image -cne $r.image) { return $false }
+            $x.image -cne $live[$i].image -or $x.state -cne 'present' -or
+            (!$list -and $x.image -cne $r.image) -or ($list -and $x.image -cnotin $names)) { return $false }
         $last=$x.pid
     }
     return $true
@@ -477,14 +552,18 @@ function Test-RdpExitInstances($Job) {
 function Test-RdpExitBinding($Job,$Source,[string]$Sid,[int]$Origin,[string]$OfferId) {
     $r=$Job.exitReview
     if ($OfferId -cnotmatch '\A[a-f0-9]{32}\z' -or $OfferId -eq ('0'*32) -or $OfferId -ceq $Job.id -or
-        $r.state -cne 'awaitingChoice' -or $r.offerId -cne $OfferId -or $Job.state -cne 'passed' -or
-        $Job.exitCode -ne 0 -or $Job.mode -cne 'run' -or $Job.id -cne $Source.id -or
+        $r.state -cne 'awaitingChoice' -or $r.offerId -cne $OfferId -or !(Test-RdpReviewableResult $Job) -or
+        $Job.mode -cne 'run' -or $Job.id -cne $Source.id -or
         !$Job.interactive -or $Job.managed -or !$Source.interactive -or $Source.managed -or
         $Job.userSid -cne $Sid -or $Job.submitterSid -cne $Sid -or $Job.originSessionId -ne $Origin -or
         $Job.session -eq $Origin -or $r.image -cne $Source.confirmCleanup.image -or
         !(Test-RdpExitInstances $Job) -or !$r.logon -or
         $Job.confirmCleanup.registration -cne $Source.confirmCleanup.registration -or
         $Job.confirmCleanup.description -cne $Source.confirmCleanup.description) { return $false }
+    if ($Source.confirmCleanup.PSObject.Properties['targets'] -or $Job.confirmCleanup.PSObject.Properties['targets']) {
+        if ($Job.confirmCleanup.image -cne $r.image -or
+            !(Test-RdpTargetList $Job.confirmCleanup.targets $Source.confirmCleanup.targets)) { return $false }
+    }
     return $true
 }
 

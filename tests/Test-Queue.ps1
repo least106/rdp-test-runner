@@ -58,7 +58,7 @@ try {
     foreach ($file in 'Common.ps1','Session.ps1','rdp-test.ps1','Queue.ps1','Register-Project.ps1','JobProcess.cs') {
         [IO.File]::WriteAllText("$lab\$file",[IO.File]::ReadAllText("$runner\$file").Replace('Local\RdpTestRunner.QueueActive',"Local\$leaf.active"))
     }
-    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.15.0")] public class CheckVersion { public static void Main() {} }' -OutputAssembly "$lab\RdpCleanup.exe" -OutputType WindowsApplication
+    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.16.0")] public class CheckVersion { public static void Main() {} }' -OutputAssembly "$lab\RdpCleanup.exe" -OutputType WindowsApplication
     [IO.File]::WriteAllText("$lab\AutoDesktop.ps1",@'
 function Get-RdpExecutionIdentity { [pscustomobject]@{Session=1;UserSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value} }
 function Enter-RdpLifecycle {
@@ -477,6 +477,47 @@ function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
     $resolved=Invoke-TestCli ($args2+@('--batch',$batchId))
     Require ($resolved.exitReview.state -ceq 'declined' -and $resolved.exitReview.reviewJobId -ceq $item.offerId) 'Batch did not dispatch exactly one review.'
     'PASS explicit batch identity required for the complete recovered set, no implicit single-instance escalation'
+
+    $key=New-TestOffer
+    $choiceFile="$inbox\$key.choice.json"
+    $c=Read-RdpJson $choiceFile
+    $b=[guid]::NewGuid().ToString('N')
+    $c|Add-Member NoteProperty batchId $b
+    Write-RdpJson $choiceFile $c -Replace
+    $path="$lab\state\jobs\$key\result.json"
+    $failed=Read-RdpJson $path
+    $failed.state='testFailed'
+    $failed.exitCode=19
+    $failed|Add-Member -NotePropertyMembers @{reason='processExit';stage='test';processExitCode=19}
+    $failed.activity|Add-Member -NotePropertyMembers @{rootExitCode=19;rootExitedAt=$failed.exitReview.offeredAt
+        rootTerminationRequested=$false;exitSource='processExit'}
+    $pair=@($members[0],([pscustomobject]@{image='Other.exe';pid=456;created=$members[1].created;state='present'}))
+    $failed.activity.externalProcesses=$pair+@(@{image='svchost.exe';pid=820;state='present';created='134426520970845820'})
+    $failed.exitReview.PSObject.Properties.Remove('pid')
+    $failed.exitReview.PSObject.Properties.Remove('created')
+    $failed.exitReview.image=$null
+    $failed.exitReview|Add-Member -NotePropertyMembers @{batchId=$b;instances=$pair}
+    $failed.confirmCleanup.image=$null
+    $targets=@(foreach ($x in $pair){@{image=$x.image;path=(Join-Path $lab $x.image);sha256=('A'*64)}})
+    $failed.confirmCleanup|Add-Member NoteProperty targets $targets
+    $source=Read-RdpJson "$inbox\$key.json"
+    $source.confirmCleanup=$failed.confirmCleanup
+    Write-RdpJson "$inbox\$key.json" $source -Replace
+    Write-RdpJson $path $failed -Replace
+    $item=(Invoke-TestCli @('recover','--wait','12')).items[0]
+    Require ($item.id -ceq $key -and $item.testState -ceq 'testFailed' -and $item.testExitCode -eq 19 -and
+        ($item.instances.image -join ',') -ceq 'Sample.exe,Other.exe') 'Failed mixed-image reminder missing or too broad.'
+    $null=Invoke-TestCli @('delivered',$key,'--offer',$item.offerId)
+    $source.confirmCleanup.targets[1].sha256='B'*64
+    Write-RdpJson "$inbox\$key.json" $source -Replace
+    $replyArgs=@('review',$key,'--offer',$item.offerId,'--choice','showUac','--batch',$b)
+    $null=Invoke-TestCli $replyArgs 1 '*mismatched*'
+    $source.confirmCleanup.targets[1].sha256='A'*64
+    Write-RdpJson "$inbox\$key.json" $source -Replace
+    $resolved=Invoke-TestCli $replyArgs
+    Require ($resolved.state -ceq 'testFailed' -and $resolved.exitCode -eq 19 -and
+        $resolved.exitReview.state -ceq 'declined') 'Review masked the test failure.'
+    'PASS failed suite can recover one mixed-image question without losing its original exit code or accepting drift'
 
     $key=New-TestOffer
     [IO.File]::WriteAllText("$lab\gone",$key)

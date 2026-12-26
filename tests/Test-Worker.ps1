@@ -428,10 +428,36 @@ exit 0
         New-Submission; $next = Run-Submitted 'passed'
         Require ($next.id -ne $r.id -and !$next.activity.externalProcesses.Count) 'Observation crossed job boundaries.'
     }
+    Check 'ordinary nonzero test results remain failures but can offer a scoped review' {
+        $fixtureState='fail'
+        $interactiveFixture=$true
+        $reg=[guid]::NewGuid().ToString('N')
+        $companionFixture=@{image='TestWindow.exe';registration=$reg}
+        $pick=@{image='TestWindow.exe';registration=$reg;description='Two test windows'}
+        function Get-RdpVisibleApps {}
+        New-Submission @{managed=$false;interactive=$true;confirmCleanup=$pick}
+        $r=Run-Submitted 'testFailed'
+        Require ($r.exitCode -eq 19 -and $r.reason -ceq 'processExit' -and
+            $r.exitReview.state -ceq 'nothingToClose' -and (Test-RdpReviewableResult $r)) 'Lost failure or blocked its review.'
+        $r.activity.rootTerminationRequested=$true
+        Require (!(Test-RdpReviewableResult $r)) 'Forced runner shutdown offered.'
+        $r.activity.rootTerminationRequested=$false
+        $r.activity.exitSource='controlExitCode'
+        Require (!(Test-RdpReviewableResult $r)) 'Interrupted test offered.'
+        $r.activity.exitSource='processExit'
+        $r.processExitCode=18
+        Require (!(Test-RdpReviewableResult $r)) 'Mismatched process exit accepted.'
+        $r.processExitCode=19
+        foreach($bad in 'timedOut','cancelled','environmentFailed','running') {
+            $r.state=$bad
+            Require (!(Test-RdpReviewableResult $r)) "Unsafe test verdict $bad."
+        }
+    }
     Check 'missing declared artifact fails an otherwise successful process' {
         $fixtureState = 'missing'
         New-Submission; $r = Run-Submitted 'testFailed'
         Require (!$r.artifacts[0].present -and $r.processExitCode -eq 0) 'Missing artifact was ignored.'
+        Require (Test-RdpReviewableResult $r) 'Missing outputs prevented review of a completed test.'
     }
     Check 'cancellation and loss of the bound desktop stop a running child' {
         $fixtureState = 'cancel'

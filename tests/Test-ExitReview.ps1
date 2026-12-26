@@ -131,6 +131,10 @@ namespace RdpTest {
     $session=$identity.Session
     $key=[guid]::NewGuid().ToString('N')
     foreach ($n in 1,2) { $children+=Start-Process -FilePath $exe -WindowStyle Hidden -PassThru }
+    $different="$lab\Second Window.exe"
+    [IO.File]::Copy($exe,$different)
+    $third=Start-Process -FilePath $different -WindowStyle Hidden -PassThru
+    $children+=$third
     $first=$children[0]
     $second=$children[1]
     $null=$first.Handle
@@ -315,6 +319,57 @@ namespace RdpTest {
             $outcome.exitReview.instances=$sorted
             Write-RdpJson "$active\result.json" $outcome -Replace
             Require ((Get-Match) -ceq $multiDigest) 'Stable batch binding lost.'
+            # The two approved paths may differ. Other windows never join the set.
+            & {
+                $plan=@{image=$null;registration=$registration;description='Test pair';targets=@(New-RdpRunTargets "$exe|$different")}
+                $begin=Read-RdpJson "$active\started.json"
+                $begin.confirmCleanup=$plan
+                $unbound=Read-RdpJson "$lab\registry\test.json"
+                $unbound.PSObject.Properties.Remove('cleanupTarget')
+                $failed=Read-RdpJson "$active\result.json"
+                $failed.state='testFailed'
+                $failed.exitCode=19
+                $failed|Add-Member -NotePropertyMembers @{confirmCleanup=$plan;processExitCode=19;stage='test';reason='processExit'}
+                $observed=Read-RdpJson "$active\activity.json"
+                $observed.rootExitCode=19
+                $observed|Add-Member -NotePropertyMembers @{exitSource='processExit';rootTerminationRequested=$false}
+                $other=[pscustomobject]@{pid=$third.Id;created=[RdpTest.Activity]::Inspect($third.Id,$session)[1];image='Second Window.exe'
+                    state='present';observedAt=$a.observedAt}
+                $pair=@($a.externalProcesses[0],$other|Sort-Object { [int]$_.pid })
+                Require ($pair[0].pid -lt $pair[1].pid) 'Expected two ordered test instances.'
+                $observed.externalProcesses=$pair+@(@{pid=4;created=$stamp;image='svchost.exe';state='present'})
+                $failed.exitReview.image=$null
+                $failed.exitReview.instances=$pair
+                Write-RdpJson "$active\started.json" $begin -Replace
+                Write-RdpJson "$inbox\$key.json" @{confirmCleanup=$plan}
+                Write-RdpJson "$lab\registry\test.json" $unbound -Replace
+                Write-RdpJson "$active\result.json" $failed -Replace
+                Write-RdpJson "$active\activity.json" $observed -Replace
+                $mixed=Get-Match
+                Require ($mixed -cmatch '^[A-F0-9]{64}$' -and $mixed -cne $multiDigest) 'Unregistered mixed pair unavailable.'
+                $observed.rootTerminationRequested=$true
+                Write-RdpJson "$active\activity.json" $observed -Replace
+                Require (!(Get-Match)) 'Termination treated as an ordinary failure.'
+                $observed.rootTerminationRequested=$false
+                Write-RdpJson "$active\activity.json" $observed -Replace
+                $failed.state='timedOut'
+                Write-RdpJson "$active\result.json" $failed -Replace
+                Require (!(Get-Match)) 'Timeout permitted.'
+                $failed.state='testFailed'
+                $plan.targets[1].path=$exe
+                Write-RdpJson "$active\result.json" $failed -Replace
+                Require (!(Get-Match)) 'Path substituted after observation.'
+                $plan.targets[1].path=$different
+                $plan.targets[1].sha256='F'*64
+                Write-RdpJson "$active\started.json" $begin -Replace
+                Write-RdpJson "$active\result.json" $failed -Replace
+                Write-RdpJson "$inbox\$key.json" @{confirmCleanup=$plan} -Replace
+                Require (!(Get-Match)) 'Unverified application hash.'
+                Write-RdpJson "$active\started.json" $start -Replace
+                Write-RdpJson "$lab\registry\test.json" $reg -Replace
+                Write-RdpJson "$active\result.json" $outcome -Replace
+                'PASS helper checks two distinct per-run images on a failed suite, excludes other processes and rejects drift'
+            }
             $a.externalProcesses=@($a.externalProcesses[0])
             Write-RdpJson "$active\activity.json" $a -Replace
             Require (!(Get-Match)) 'A smaller live set silently changed a batch.'
@@ -365,7 +420,10 @@ namespace RdpTest {
         Require ([RdpTest.GuardFixture]::Find($lab,$session,$logon).Length -eq 2) 'Managed job appeared.'
         [IO.File]::WriteAllText("$done\started.json",'{')
         Require ([RdpTest.GuardFixture]::Find($lab,$session,$logon).Length -eq 2) 'Damaged historic job blocked active review.'
-    } finally { $claim.Dispose() }
+    } finally {
+        if ($activeClaim) { $activeClaim.Dispose() }
+        $claim.Dispose()
+    }
     Require (![RdpTest.GuardFixture]::Notify($lab,$session,$logon,$key)) 'Notice outlived its worker.'
     'PASS notice tracks only the originating interactive job until handoff'
     'PASS active and residual app discovery checks ownership, session, logon, time, unique instance and broken records'
