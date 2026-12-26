@@ -428,6 +428,17 @@ exit 0
         Set-RdpHandoffGuard $fixture
         Require (!$fixture.handoffGuard) 'Another session was blocked.'
     }
+    Check 'a slow launch guards handoff without creating a cleanup authorization' {
+        function Get-RdpFullscreenPids {}
+        function Get-RdpLaunchingApps { [pscustomobject]@{pid=900155;created='123';image='Large.exe';state='present'} }
+        $fixture=@{id='test';session=$workerSession;highLoadApps=@('Large.exe')
+            activity=@{id='test';session=$workerSession;interactive=$true;externalProcesses=@()}}
+        Set-RdpHandoffGuard $fixture
+        Require (!$fixture.handoffGuard) 'Unrequested launch scan.'
+        Set-RdpHandoffGuard $fixture -LaunchAttempted
+        Require ($fixture.handoffGuard.instances.Count -eq 1 -and !$fixture.activity.externalProcesses.Count -and
+            !$fixture.exitReview) 'Handoff and cleanup authority were conflated.'
+    }
     Check 'interactive manual app observations do not hold the next job or leak into its results' {
         $script:notices=0
         function Show-RdpCleanupNotice { $script:notices++ }

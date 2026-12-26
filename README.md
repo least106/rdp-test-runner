@@ -8,13 +8,13 @@
 
 ## 使用前
 
-- **v0.2.19 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
+- **v0.2.20 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
 - 每台电脑只需配置一次最低权限的按需计划任务。无需常驻服务。使用外部 RDP 时需指定专用测试连接。系统无法自动登录时，可选择[一次性本地配置或手动连接](skills/rdp-test-runner/references/setup.md#windows-要求额外登录时)。
 - 只登记可信的静音测试程序。桌面分离不会隔离同一账号的文件权限或音频设备。不同信任级别的项目应使用独立账号和安装目录。
 
 ## 1. 安装 Codex Skill
 
-下载上方 ZIP 和校验文件，在下载目录打开 Windows PowerShell。首次安装运行整个代码块。已有安装时，只运行前三行校验文件，然后转到[升级到 v0.2.19](#升级到-v0219)。
+下载上方 ZIP 和校验文件，在下载目录打开 Windows PowerShell。首次安装运行整个代码块。已有安装时，只运行前三行校验文件，然后转到[升级到 v0.2.20](#升级到-v0220)。
 
 ~~~powershell
 $zip = Join-Path $PWD 'rdp-test-runner.zip'
@@ -34,9 +34,9 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 
 `sessions` 在安装执行器前也能运行。没有候选时，安装执行器后可查询自动桌面条件。Skill 始终拒绝工作会话、控制台和会话 0。换电脑时重复本节和下一节，不复制旧电脑的安装状态。
 
-### 升级到 v0.2.19
+### 升级到 v0.2.20
 
-支持未定制的 v0.1.0 和 v0.2.0 至 v0.2.18。等任务结束、自动桌面释放，关闭退出授权窗口并备份本地配置。把校验过的 ZIP 解压到新的空目录，在新解压的 `rdp-test-runner` 目录打开 Windows PowerShell。自定义安装请将 `$runner` 改为原执行器目录。
+支持未定制的 v0.1.0 和 v0.2.0 至 v0.2.19。等任务结束、自动桌面释放，关闭退出授权窗口并备份本地配置。把校验过的 ZIP 解压到新的空目录，在新解压的 `rdp-test-runner` 目录打开 Windows PowerShell。自定义安装请将 `$runner` 改为原执行器目录。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -229,6 +229,12 @@ Skill 提交默认立即返回任务 ID。保存这个 ID，在同一提交账�
 
 `jobDirectory` 下保存结果与产物。若会话消失，查询可能返回恢复生成的失败回执。请勿把含账号、路径或桌面内容的回执和截图直接贴到公开 issue。
 
+### 在主桌面分别确认启动和退出
+
+v0.2.20 可为**可见、同账号的专用 RDP** 一次启动一到两个用户指定的可信桌面程序。先运行普通权限观察用例。用 `prepareLaunch` 核对清单，明确选择后才由 `launch` 提请本人在主桌面确认 `RdpLaunch.exe`。程序只在指定 RDP 启动。结束时按实际观察到的实例重新询问，选 `showConsoleUac` 才在主桌面确认 `RdpCleanup.exe`。两次独立决定，不保存启动授权。
+
+无管理员常驻服务。启动助手通过 Windows 任务计划程序短暂进入本轮 RDP，删除无触发器的临时任务后才能启动程序。只用可信程序及其安装目录，不接受命令行参数。应用自身的额外提示、系统策略、启动失败或退出归属不明，均可能使两次确认无法完成。详见[主桌面启动](skills/rdp-test-runner/references/setup.md#主桌面启动)。
+
 ### 手动启动的程序和退出授权
 
 在同账号的可见专用 RDP 中，`requiresInteraction=true` 的套件可以使用[一次确认](skills/rdp-test-runner/references/setup.md#一次确认)。只选择可信、专供测试的窗口程序。测试入口仍以普通权限运行。启动程序所需的 UAC 由本人另行确认。
@@ -296,6 +302,7 @@ CLI 可用 `inspect --project NAME --suite NAME`、`run --mode auto|interactive|
 .\tests\Test-JobProcess.ps1
 .\tests\Test-Queue.ps1
 .\tests\Test-Worker.ps1
+.\tests\Test-Launch.ps1
 .\tests\Test-ExitReview.ps1  # 可加 -SlowPreparation 模拟慢速校验，不请求 UAC
 .\tests\Test-AutoDesktop.ps1
 .\tests\Test-Upgrade.ps1

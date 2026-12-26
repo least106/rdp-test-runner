@@ -1,6 +1,6 @@
 #requires -Version 5.1
 # CLI and provisioning helpers. The private viewer runs in a separate .NET process.
-function New-RdpDesktopBinary([string]$Destination,[switch]$ExitReview) {
+function New-RdpDesktopBinary([string]$Destination,[switch]$ExitReview,[string]$LaunchPlan) {
     if ([IO.File]::Exists($Destination)) { throw "Refusing to overwrite $Destination" }
     . "$PSScriptRoot\Session.ps1"
     $provider = [Microsoft.CSharp.CSharpCodeProvider]::new()
@@ -11,11 +11,152 @@ function New-RdpDesktopBinary([string]$Destination,[switch]$ExitReview) {
     $settings.ReferencedAssemblies.AddRange([string[]]@('System.dll','System.Core.dll','System.Drawing.dll',
         'System.Windows.Forms.dll','System.Runtime.Serialization.dll','System.Xml.dll'))
     try {
-        $files = if ($ExitReview) { 'ProcessActivity.cs','ExitReview.cs' } else { 'DesktopHost.cs','HostMain.cs' }
-        $sources = [string[]]@((Get-IsolatedTestSessionSource); foreach ($file in $files) { [IO.File]::ReadAllText("$PSScriptRoot\$file") })
+        if ($LaunchPlan) {
+            $null = $settings.ReferencedAssemblies.Add('Microsoft.CSharp.dll')
+            if ($ExitReview -or $LaunchPlan -cnotmatch '\A[A-Za-z0-9+/]+=*\z') { throw 'Invalid launch payload.' }
+        }
+        $files = if ($LaunchPlan) { 'ProcessActivity.cs','Launch.cs' } elseif ($ExitReview) { 'ProcessActivity.cs','ExitReview.cs' } else { 'DesktopHost.cs','HostMain.cs' }
+        $sources = [string[]]@((Get-IsolatedTestSessionSource); foreach ($file in $files) { [IO.File]::ReadAllText("$PSScriptRoot\$file").Replace('@@LAUNCH_PLAN@@',$LaunchPlan) })
         $built = $provider.CompileAssemblyFromSource($settings,$sources)
         if ($built.NativeCompilerReturnValue -ne 0) { throw ($built.Output -join [Environment]::NewLine) }
     } finally { $provider.Dispose() }
+}
+
+# The launch plan is separate from cleanup. Neither submission, inspection
+# nor auto-approval can enter this path. Freeze both paths and logon stamps
+# when the operator reviews the plan, then rebuild it before requesting UAC.
+function Get-RdpLaunchPlan($Config,$Identity,$Inbox,[string]$Id,[string]$Paths) {
+    $sid=$Identity.UserSid
+    $origin=$Identity.Session
+    if ($Id -cnotmatch '\A[a-f0-9]{32}\z' -or $Id -ceq ('0'*32) -or !$Paths -or $Paths.Split('|').Count -gt 2 -or
+        $Identity.Elevated -or $origin -lt 1 -or $origin -ne (Get-IsolatedConsoleSessionId) -or $Config.targetSid -ne $sid) {
+        throw 'Expected a limited console caller and one or two explicit launch paths.'
+    }
+    $prefix=Join-Path $Inbox $Id
+    $request=Read-RdpJson "$prefix.json"
+    $status=Get-RdpStatus $Config $request $Inbox $sid
+    $activity=$status.activity
+    if ($request.id -cne $Id -or $request.originSessionId -ne $origin -or $request.mode -cne 'run' -or
+        $request.managed -ne $false -or !$request.interactive -or $request.allowCurrent -or $request.requireAutoApproval -or
+        $request.approvalId -or !$request.confirmCleanup.targets -or $status.state -cne 'running' -or
+        !$activity.interactive -or !$activity.rootPid -or $activity.rootExitedAt -or $activity.observationError -or
+        [IO.File]::Exists("$prefix.cancel") -or [IO.File]::Exists("$prefix.launch.claim")) {
+        throw 'Launch requires a live, unclaimed interactive job with per-run targets.'
+    }
+    $folder=Get-RdpLocalPath $status.jobDirectory -Directory
+    if (![IO.File]::Exists("$folder\launch.open")) { throw 'The observer is no longer accepting launches.' }
+    $started=Read-RdpJson "$folder\started.json"
+    $session=$started.session
+    if ($started.managed -ne $false -or !$started.interactive -or $started.protocol -ne 2 -or
+        $started.userSid -ne $sid -or $started.submitterSid -ne $sid -or $started.originSessionId -ne $origin -or
+        $session -eq $origin -or $session -lt 1 -or $activity.session -ne $session -or
+        $activity.id -cne $Id -or $started.id -cne $Id -or $started.workerPid -ne $activity.workerPid) {
+        throw 'Unexpected RDP observer binding.'
+    }
+    $rows=@(Get-IsolatedTestSessions | Where-Object { !$_.Error -and $_.State -eq 0 -and $_.UserSid -eq $sid })
+    if (@($rows | Where-Object { $_.Id -eq $session -and $_.Protocol -eq 2 }).Count -ne 1 -or
+        @($rows | Where-Object { $_.Id -eq $origin -and $_.Protocol -eq 0 }).Count -ne 1 -or
+        (Get-RdpInputDesktop) -cne 'Default') { throw 'The original console and visible RDP must both be active.' }
+    $bound=Resolve-RdpSuite $Config $request.project $request.suite $sid $request.overrides
+    $targets=@(New-RdpRunTargets $Paths)
+    if ($bound.Snapshot -cne $started.snapshot -or $bound.CleanupTarget -or !$bound.RequiresInteraction -or
+        $bound.RequiresAdministrator -or $bound.RegistrationId -cne $started.confirmCleanup.registration -or
+        $bound.RegistrationId -cne $request.confirmCleanup.registration -or
+        !(Test-RdpTargetList $targets $started.confirmCleanup.targets) -or
+        !(Test-RdpTargetList $targets $request.confirmCleanup.targets)) { throw 'Launch list or snapshot changed.' }
+    foreach ($item in $targets) {
+        if ($item.image -notin $started.highLoadApps -or $item.image -in $activity.externalProcesses.image) {
+            throw 'All launch targets need handoff protection and must be new to this job.'
+        }
+        foreach ($p in [Diagnostics.Process]::GetProcessesByName([IO.Path]::GetFileNameWithoutExtension($item.image))) {
+            try { if ($p.SessionId -eq $session) { throw 'A target already exists on the RDP desktop.' } }
+            finally { $p.Dispose() }
+        }
+    }
+    $registration=Join-Path $Config.registryRoot ($request.project+'.json')
+    $plan=[ordered]@{
+        id=$Id;sid=$sid;origin=$origin;session=$session;observer=$activity.rootPid
+        originTime=[RdpTest.TestSessionApi]::LogonTime($origin);sessionTime=[RdpTest.TestSessionApi]::LogonTime($session)
+        observerTime=([DateTimeOffset]::Parse($activity.rootStartedAt)).UtcTicks
+        folder=$folder;inbox=(Get-RdpLocalPath $Inbox -Directory);startHash=(Get-RdpFileDigest "$folder\started.json")
+        requestHash=(Get-RdpFileDigest "$prefix.json");registrationFile=$registration;registrationHash=(Get-RdpFileDigest $registration)
+        targets=$targets
+    }
+    return [pscustomobject]$plan
+}
+
+function Get-RdpLaunchCode([int]$Code) {
+    switch ($Code) {
+        0 {'started'} 1223 {'declined'} 40 {'wrongContext'} 41 {'bindingLost'} 42 {'targetRejected'}
+        43 {'partialOrEarlyExit'} 44 {'sessionNotReady'} 45 {'taskNotRemoved'} 46 {'unconfirmed'}
+        47 {'cleanupIncomplete'} 48 {'expired'} default {'launchFailed'}
+    }
+}
+
+function Invoke-RdpLaunchUac([string]$Helper) {
+    $policy='HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    if ([Microsoft.Win32.Registry]::GetValue($policy,'EnableLUA',0) -ne 1 -or
+        [Microsoft.Win32.Registry]::GetValue($policy,'ConsentPromptBehaviorAdmin',0) -notin 1,2,3,4,5) {
+        throw 'Windows UAC confirmation is required.'
+    }
+    $start=[Diagnostics.ProcessStartInfo]::new()
+    $start.FileName=$Helper
+    $start.WorkingDirectory=[IO.Path]::GetDirectoryName($Helper)
+    $start.UseShellExecute=$true
+    $start.Verb='runas'
+    try { $p=[Diagnostics.Process]::Start($start) }
+    catch {
+        $cause=$_.Exception.GetBaseException()
+        if ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 1223) { return 1223 }
+        throw
+    }
+    try {
+        if (!$p -or !$p.WaitForExit(65000)) { return 46 }
+        return $p.ExitCode
+    } finally { if ($p) { $p.Dispose() } }
+}
+
+function Invoke-RdpLaunch($Config,$Identity,$Inbox,[string]$Id,[string]$Paths,[string]$LaunchId) {
+    $plan=Get-RdpLaunchPlan $Config $Identity $Inbox $Id $Paths
+    $prefix=Join-Path $Inbox "$Id.launch"
+    if (!$LaunchId) {
+        $ticket=[pscustomobject]@{plan=$plan;expires=[DateTime]::UtcNow.AddMinutes(5).Ticks}
+        $key=Get-RdpIntent @($ticket)
+        Write-RdpJson "$prefix.$key.json" $ticket
+        return [pscustomobject]@{id=$Id;state='awaitingLaunchChoice';session=$plan.session;targets=$plan.targets
+            launchId=$key;expiresAt=[DateTime]::new($ticket.expires,[DateTimeKind]::Utc).ToString('o')}
+    }
+    if ($LaunchId -cnotmatch '\A[0-9A-F]{64}\z') { throw 'Invalid launch digest.' }
+    $ticket=Read-RdpJson "$prefix.$LaunchId.json"
+    $now=[DateTime]::UtcNow.Ticks
+    if ($ticket.expires -le $now -or $ticket.expires -gt ($now+3000000000L) -or
+        (Get-RdpIntent @([pscustomobject]@{plan=$plan;expires=$ticket.expires})) -cne $LaunchId) {
+        throw 'Launch choice expired or its binding changed.'
+    }
+    # A failed, declined or timed out attempt consumes the job as well.
+    $claim=[IO.File]::Open("$prefix.claim",'CreateNew','ReadWrite','None')
+    $dir=Join-Path $Inbox ('launch-'+[guid]::NewGuid().ToString('N'))
+    $helper=Join-Path $dir 'RdpLaunch.exe'
+    $record=[pscustomobject]@{id=$Id;launchId=$LaunchId;session=$plan.session;state='launchFailed';code=$null}
+    try {
+        [void][IO.Directory]::CreateDirectory($dir)
+        $plan | Add-Member NoteProperty issued ([DateTime]::UtcNow.Ticks)
+        $payload=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($plan|ConvertTo-Json -Depth 6 -Compress)))
+        New-RdpDesktopBinary $helper -LaunchPlan $payload
+        $pin=[IO.File]::Open($helper,'Open','Read','Read')
+        try {
+            if ([IO.File]::Exists("$Inbox\$Id.cancel") -or [IO.File]::Exists("$($plan.folder)\result.json") -or
+                [DateTime]::UtcNow.Ticks -ge $ticket.expires) { throw 'Launch request no longer active.' }
+            $record.code=Invoke-RdpLaunchUac $helper
+            $record.state=Get-RdpLaunchCode $record.code
+        } finally { $pin.Dispose() }
+    } finally {
+        $claim.Dispose()
+        Write-RdpJson "$prefix.result.json" $record
+        if ([IO.File]::Exists($helper)) { [IO.File]::Delete($helper) }
+        if ([IO.Directory]::Exists($dir)) { [IO.Directory]::Delete($dir,$false) }
+    }
+    return $record
 }
 
 function Get-RdpTask($Config,[string]$Root=$PSScriptRoot) {

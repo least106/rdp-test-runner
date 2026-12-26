@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumeQueue','allowHandoff','run','resume','status','wait','cancel','stop','review','recover','delivered')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumeQueue','allowHandoff','run','resume','status','wait','cancel','stop','review','recover','delivered','prepareLaunch','launch')][string]$Action,
     [string]$InstallRoot = $env:RDP_TEST_RUNNER_HOME,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Project,
     [ValidateNotNullOrEmpty()][string]$Manifest,
@@ -13,6 +13,8 @@ param(
     [switch]$PromptForCleanup,
     [string]$ConfirmCleanup,
     [ValidateNotNullOrEmpty()][string]$CleanupPaths,
+    [ValidateNotNullOrEmpty()][string]$LaunchPaths,
+    [ValidatePattern('\A[A-F0-9]{64}\z')][string]$LaunchId,
     [string]$CleanupDescription,
     [ValidateRange(0,300)][int]$CleanupGraceSeconds,
     [ValidatePattern('\A[a-f0-9]{32}\z')][string]$OfferId,
@@ -110,10 +112,19 @@ try {
         $options += @('--project',$selector,'--suite',$Suite)
     } elseif ($Project -or $Manifest -or $Suite) { throw 'Project and suite options require inspect, refresh or run.' }
 
-    if ($Action -in 'status','wait','cancel','stop','review','delivered','resume','allowHandoff') {
+    if ($Action -in 'status','wait','cancel','stop','review','delivered','resume','allowHandoff','prepareLaunch','launch') {
         if ($JobId -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Specify a canonical -JobId.' }
         $options += $JobId
-    } elseif ($JobId) { throw 'Job ID requires status, wait, cancel, stop, review, delivered, resume or allowHandoff.' }
+    } elseif ($JobId) { throw 'Job ID requires status, wait, cancel, stop, review, delivered, resume, launch, prepareLaunch or allowHandoff.' }
+    if ($Action -in 'prepareLaunch','launch') {
+        if (!$LaunchPaths -or $LaunchPaths.Split('|').Count -gt 2 -or
+            ($Action -eq 'launch' -and $LaunchId -cnotmatch '\A[A-F0-9]{64}\z') -or
+            ($Action -eq 'prepareLaunch' -and $LaunchId)) {
+            throw 'Provide -LaunchPaths and use the exact -LaunchId only after a specific launch choice.'
+        }
+        $options+=@('--paths',$LaunchPaths)
+        if ($Action -eq 'launch') { $options+=@('--launch-id',$LaunchId) }
+    } elseif ($LaunchPaths -or $LaunchId) { throw 'Launch options require prepareLaunch or launch.' }
     if ($BatchId -and ($Action -ne 'review' -or $Choice -cnotin 'showUac','showConsoleUac')) { throw '-BatchId requires review and a specific UAC choice.' }
     if ($Action -eq 'delivered') {
         if (!$OfferId -or $OfferId -ceq ('0'*32) -or $OfferId -ceq $JobId -or $Choice) {
@@ -210,10 +221,10 @@ try {
         throw 'No configured local runner. Check -InstallRoot or RDP_TEST_RUNNER_HOME and references/setup.md.'
     }
     # Never direct a chat-only workflow at an installation with a desktop preview.
-    if ($HighLoadApps -or $Action -in 'pause','resumeQueue','allowHandoff','resources' -or $CleanupPaths -or $ConfirmCleanup -or $PromptForCleanup -or $Action -in 'review','recover','delivered' -or $Until -eq 'reminder') {
+    if ($LaunchPaths -or $HighLoadApps -or $Action -in 'pause','resumeQueue','allowHandoff','resources' -or $CleanupPaths -or $ConfirmCleanup -or $PromptForCleanup -or $Action -in 'review','recover','delivered' -or $Until -eq 'reminder') {
         $helper=Join-Path $InstallRoot 'RdpCleanup.exe'
-        if (![IO.File]::Exists($helper) -or [Reflection.AssemblyName]::GetAssemblyName($helper).Version -lt [version]'0.2.19.0') {
-            throw 'Update the runner to v0.2.19 or later for handoff protection and chat-based exit review.'
+        if (![IO.File]::Exists($helper) -or [Reflection.AssemblyName]::GetAssemblyName($helper).Version -lt [version]'0.2.20.0') {
+            throw 'Update the runner to v0.2.20 or later for console launch, handoff protection and exit review.'
         }
     }
     $cli = Join-Path $InstallRoot 'rdp-test.ps1'

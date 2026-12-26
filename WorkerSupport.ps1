@@ -284,6 +284,7 @@ function Invoke-RdpJobProcess {
         } else { $Context.Result.reason = 'processSetupFailed' }
         throw
     }
+    $launchGate=$null
     $Context.Result.stage = if ($ExitCodeField -eq 'probeExitCode') { 'probe' } else { 'test' }
     try {
         if ($isTest) {
@@ -294,6 +295,10 @@ function Invoke-RdpJobProcess {
                 externalProcesses=@(); observationError=$null
             }
             $Context.Since = [DateTime]::Parse($Context.Result.activity.rootStartedAt).ToFileTimeUtc()
+            if ($Context.Result.interactive -and $Context.Request.confirmCleanup.targets) {
+                $launchGate=Join-Path ([IO.Path]::GetDirectoryName($Context.ActivityPath)) 'launch.open'
+                [IO.File]::Open($launchGate,'CreateNew','Write','None').Dispose()
+            }
             Update-RdpActivity $Context $process -Publish
         }
         $nextScan = 0
@@ -335,6 +340,10 @@ function Invoke-RdpJobProcess {
                 $process.TerminateAndWait([uint32]$Context.Result.exitCode)
             }
             $Context.Result[$ExitCodeField] = $process.get_ExitCode()
+            if ($isTest -and $launchGate) {
+                try { Close-RdpLaunchGate $launchGate }
+                catch { $Context.Result.activity.observationError='launchGateUnavailable' }
+            }
             if ($isTest) { Update-RdpActivity $Context $process -Publish -Scan }
         } finally { $process.Dispose() }
     }
@@ -396,14 +405,48 @@ function Resolve-RdpBoundSuite {
     return $suite
 }
 
+function Close-RdpLaunchGate([string]$Path) {
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try { [IO.File]::Delete($Path); return }
+        catch [IO.IOException] {
+            if (($_.Exception.HResult -band 65535) -notin 32,33 -or $clock.ElapsedMilliseconds -ge 3000) { throw }
+            Start-Sleep -Milliseconds 50
+        }
+    }
+}
+
+# A large app can still be loading without a visible window at test exit.
+# Track it only for handoff, never as an inferred cleanup grant.
+function Get-RdpLaunchingApps($Result) {
+    $since=([DateTimeOffset]::Parse($Result.activity.rootStartedAt)).ToFileTime()
+    foreach ($item in $Result.confirmCleanup.targets) {
+        foreach ($p in [Diagnostics.Process]::GetProcessesByName([IO.Path]::GetFileNameWithoutExtension($item.image))) {
+            try {
+                if ($p.SessionId -ne $Result.session) { continue }
+                $info=[RdpTest.Activity]::Inspect($p.Id,$Result.session)
+                if ($info[0] -eq 'unknown') { throw 'Unknown launch instance.' }
+                if ($info[0] -ne 'present' -or [long]$info[1] -lt $since -or
+                    ![RdpTest.Activity]::MatchesImage($p.Id,$Result.session,$info[1],$item.path)) { continue }
+                [pscustomobject]@{pid=$p.Id;created=$info[1];image=$item.image;state='present'}
+            } finally { $p.Dispose() }
+        }
+    }
+}
+
 function Get-RdpFullscreenPids { [RdpTest.Activity]::Fullscreen() }
 
 # No authority to stop anything. Limit this to external instances observed
 # since this interactive run began, even on cancellation or test failure.
-function Set-RdpHandoffGuard($Result) {
+function Set-RdpHandoffGuard($Result,[switch]$LaunchAttempted) {
     $a=$Result.activity
     if (!$a.interactive -or $a.id -cne $Result.id -or $a.session -ne $Result.session) { return }
     $live=@($a.externalProcesses | Where-Object state -notin 'replaced','exited')
+    if ($LaunchAttempted) {
+        foreach ($app in Get-RdpLaunchingApps $Result) {
+            if (!@($live | Where-Object { $_.pid -eq $app.pid -and $_.created -ceq $app.created }).Count) { $live+=$app }
+        }
+    }
     if (!$live.Count -and !$a.observationError) { return }
     $full=@(Get-RdpFullscreenPids)
     $rows=@(foreach ($app in $live) {
@@ -614,7 +657,7 @@ function Start-RdpExitReview($Context,$Review) {
     $null=Assert-RdpRunReady $Context
     $start=[Diagnostics.ProcessStartInfo]::new()
     $start.FileName=Join-Path $PSScriptRoot 'RdpCleanup.exe'
-    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.19.0') {
+    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.20.0') {
         throw 'Update the exit helper before requesting review.'
     }
     $start.WorkingDirectory=$PSScriptRoot
@@ -840,7 +883,10 @@ function Invoke-RdpWorker {
             }
         }
         if ($result.interactive -and $result.mode -eq 'run' -and $result.activity) {
-            try { Set-RdpHandoffGuard $result }
+            try {
+                $attempt=$result.confirmCleanup.targets -and [IO.File]::Exists([IO.Path]::ChangeExtension($submission.Cancel,'launch.claim'))
+                Set-RdpHandoffGuard $result -LaunchAttempted:$attempt
+            }
             catch { $result.handoffGuard=@{instances=@();observationError='handoffCheckFailed'} }
         }
         if ($result.confirmCleanup) {

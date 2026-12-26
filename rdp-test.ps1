@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 
 function Write-RdpReply($Value) {
     $json=ConvertTo-Json -InputObject $Value -Depth 10
-    if ($Value.reminderClaimed -or $Value.exitReview) {
+    if ($Value.reminderClaimed -or $Value.exitReview -or $Value.launchId) {
         # Windows PowerShell can redirect text through an OEM code page.
         return [regex]::Replace($json,'[^\x00-\x7F]',{ param($m) '\u{0:x4}' -f [int][char]$m.Value })
     }
@@ -77,8 +77,8 @@ function Write-RdpIntakeStatus($Record,$Inbox) {
 
 try {
     $command = $args[0]
-    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumequeue','allowhandoff','run','resume','status','cancel','stop','review','remind','recover','delivered','drain') {
-        throw 'Usage: rdp-test sessions | projects | desktop | queue | resources | pause | resumeQueue | allowHandoff ID | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300]] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300]] | status ID | cancel ID | stop ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac|showConsoleUac [--batch ID]'
+    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumequeue','allowhandoff','run','resume','status','cancel','stop','review','remind','recover','delivered','drain','preparelaunch','launch') {
+        throw 'Usage: rdp-test sessions | projects | desktop | queue | resources | pause | resumeQueue | allowHandoff ID | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300]] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300]] | prepareLaunch ID --paths PATHS | launch ID --paths PATHS --launch-id DIGEST | status ID | cancel ID | stop ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac|showConsoleUac [--batch ID]'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -118,6 +118,18 @@ try {
         exit 0
     }
     $inbox = Join-Path $config.stateRoot ('inbox\' + $identity.UserSid)
+    if ($command -in 'preparelaunch','launch') {
+        $prepare=$command -eq 'preparelaunch'
+        if ($args[1] -cnotmatch '\A[a-f0-9]{32}\z' -or $args[2] -cne '--paths' -or !$args[3] -or
+            ($prepare -and $args.Count -ne 4) -or (!$prepare -and ($args.Count -ne 6 -or
+            $args[4] -cne '--launch-id' -or $args[5] -cnotmatch '\A[A-F0-9]{64}\z'))) {
+            throw 'Use prepareLaunch with the job and paths, then launch only for that exact choice.'
+        }
+        $reply=Invoke-RdpLaunch $config $identity $inbox $args[1] $args[3] $args[5]
+        Write-RdpReply $reply
+        if ($reply.state -notin 'awaitingLaunchChoice','started') { exit 4 }
+        exit 0
+    }
     if ($command -in 'queue','resources','pause','resumequeue','allowhandoff') {
         $guardId=$null
         if ($command -eq 'allowhandoff') {
@@ -217,6 +229,14 @@ try {
         $request = Read-RdpJson (Join-Path $inbox "$id.json")
         if ($request.id -cne $id) { throw 'Request identity mismatch.' }
         $status = Get-RdpStatus $config $request $inbox $identity.UserSid
+        if ([IO.File]::Exists("$inbox\$id.launch.claim")) {
+            $launch=[pscustomobject]@{state='unconfirmed'}
+            try {
+                $saved=Read-RdpJson "$inbox\$id.launch.result.json"
+                if ($saved.id -ceq $id -and $saved.session -eq $request.targetSessionId) { $launch=$saved }
+            } catch { }
+            $status | Add-Member NoteProperty launch $launch
+        }
         Add-RdpCleanupStatus $status $request -Stop:($command -eq 'stop')
         if ($command -eq 'stop') {
             Write-RdpReply $status

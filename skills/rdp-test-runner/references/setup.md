@@ -66,9 +66,9 @@ Set-Location (Join-Path $env:LOCALAPPDATA 'RdpTestRunner')
 
 ### 升级执行器
 
-等所有任务结束、自动桌面释放，关闭退出授权窗口并备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，默认保留原计划任务、项目和历史结果。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.18 升级。
+等所有任务结束、自动桌面释放，关闭退出授权窗口并备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，默认保留原计划任务、项目和历史结果。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.19 升级。
 
-**v0.2.19 升级要点**　先升级执行器，再替换 Skill 并开启新对话。新版 Skill 会拒绝用旧执行器处理 `-CleanupPaths`、`-ConfirmCleanup`、退出选择和跨对话恢复。使用交接保护、资源查询和暂停控制也需要同时更新执行器、退出助手和 Skill。
+**v0.2.20 升级要点**　先升级执行器，再替换 Skill 并开启新对话。新版 Skill 会拒绝用旧执行器处理 `-CleanupPaths`、`-ConfirmCleanup`、退出选择和跨对话恢复。使用交接保护、资源查询和暂停控制也需要同时更新执行器、退出助手和 Skill。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -95,6 +95,34 @@ foreach ($name in 'RdpDesktop.exe','RdpCleanup.exe') {
 - 在原测试桌面正常退出应用，或按已核实的本轮清单亲自确认一次 Windows UAC。经用户明确同意保留程序并接受干扰时，才可从原提交会话执行 `-Action allowHandoff -JobId $originalId`。仅放行这一项并记入回执，不清除手动暂停，不终止进程。普通小窗口仍按原交接等待规则处理。
 
 原生命令使用 `queue`、`resources`、`pause`、`resumeQueue`、`allowHandoff ID` 和 `--high-load-apps 'Render.exe|Viewer.exe'`。复用同一请求 ID 时名单必须保持不变。暂停和保护仅影响本工具接入的队列，不限制独立启动的第三方程序。已在测试前运行或没有可观察窗口的后台进程可能无法识别。
+
+### 主桌面启动
+
+仅适用于从普通权限的本机控制台调度到同账号、可见、专用的 RDP。先 `probe` 核对会话，再 `inspect` 核对受信任、无 `cleanupTarget`、明确 `requiresInteraction=true` 的普通权限观察用例。自动桌面、自动审批和要求管理员权限的套件均不支持。先确认没有同名测试进程。工作桌面的同名程序不纳入启动或退出范围，但应用自身仍可能共享配置、占用 GPU 或激活其他实例。
+
+核对一个或两个本机可信 EXE 的完整路径、版本、签名和依赖目录。它们将以管理员身份无参数运行，不能用脚本、解释器、安装器或来历不明的下载。哈希只检查选中的 EXE，不能证明程序及其依赖安全。同账号下的脚本、安装目录及项目须可信，不能用作不可信代码的安全隔离环境。
+
+```powershell
+# $paths 是分别审核过的 EXE 路径数组。保护清单中已在套件声明的名称可省略。
+$files = $paths -join '|'
+$names = ($paths | ForEach-Object { [IO.Path]::GetFileName($_) }) -join '|'
+$job = & $entry -Action run -Project $project -Suite $suite -Mode interactive `
+  -SessionId $session -RequestId $key -HighLoadApps $names -CleanupPaths $files `
+  -CleanupDescription 'Exit this test pair after observation' -WaitSeconds 0 | ConvertFrom-Json
+# 等到 status 为 running 且 activity.rootPid 已出现，观察用例需要保持运行。
+$preview = & $entry -Action prepareLaunch -JobId $job.id -LaunchPaths $files | ConvertFrom-Json
+$preview | Format-List session, targets, expiresAt
+```
+
+在这里停下。预览只核对路径、SHA-256、原任务、快照、观察进程及两端登录。向用户列出程序、风险和所选桌面。只有用户明确要求本次启动并愿意被打断，才在预览有效的五分钟内执行下一条命令。
+
+```powershell
+& $entry -Action launch -JobId $job.id -LaunchPaths $files -LaunchId $preview.launchId
+```
+
+本人在主桌面核对 Windows 显示的 `RdpLaunch.exe`，请在 60 秒内处理。启动助手由本机 .NET Framework 按本轮清单临时生成，没有发布者签名。命令行不接受目标程序参数。Windows 任务计划程序只在本人同意后用于选择 RDP 会话。临时任务没有触发器和密码，权限限管理员和系统。核实任务已删除后才按顺序启动。两个程序时，最多等首个主窗口稳定 8 秒，未出现便停止并报告部分启动。助手不切换前台，测试如需特定窗口获得焦点，应在专用 RDP 内自行核对。启动助手随后退出，不改变原执行器的权限。系统策略限制时停止，不降低 UAC 防护。
+
+同一任务只能请求启动一次。拒绝、过期、部分启动或结果未知时，查询原 ID 的 `launch.state`、`activity` 和 `cleanup`，不要自动重发。`started` 仅表示助手启动了清单内进程，仍需核对实际窗口和用例结果。若助手意外中断并报告清理不完整，先核对任务计划程序和 Program Files 下的 `RdpTestRunner-Launch-` 临时项，不通过重试处理。正常退出授权仍独立进行，可选 `showConsoleUac`。未获授权不强制结束。应用自行触发的额外 UAC 不由本工具接管。
 
 ### 一次确认
 
@@ -135,9 +163,9 @@ $key = [guid]::NewGuid().ToString('N')
 
 **只在这一次切到工作桌面确认**　默认的 `-Choice showUac` 仍在可见测试 RDP 内请求 Windows 确认。若本人对本轮列出的实例明确选择“这次在主桌面显示退出 UAC”，用 `-Choice showConsoleUac` 替代它，多实例仍须给出同一个 `-BatchId`。此操作会打断主桌面输入。只允许从原本机控制台、同一登录和同一账号发起，RDP 必须仍可用。核对 Windows 显示的是 `RdpCleanup.exe` 后由本人决定。成功后只结束已核实的测试实例，可能丢失未保存内容。工作桌面程序始终排除。拒绝、超时、核验失败或无人回答时不会换桌面重试，也不记住上次选择。结果中 `exitReview.consentDesktop` 记录请求位置，`uacRequested` 记录是否尝试调用 Windows。
 
-主桌面入口仅影响本轮退出确认，不能启动管理员程序或处理其他 UAC。执行器先绑定原任务、测试登录、进程及选择。普通权限的主桌面助手只在测试端准备好后向 Windows 请求本次确认。提权助手独立重新核验，并要求仍在线的测试端再核对窗口。全程不搬移窗口、不代点、不关闭安全桌面。命令可能会等待本人响应。
+退出助手仅处理本轮退出，启动需要单独核对和确认。执行器先绑定原任务、测试登录、进程及选择。普通权限的主桌面助手只在测试端准备好后向 Windows 请求本次确认。提权助手独立重新核验，并要求仍在线的测试端再核对窗口。全程不搬移窗口、不代点、不关闭安全桌面。命令可能会等待本人响应。
 
-用户在套件运行期间手动启动专用程序，亲自处理该程序的启动 UAC。用例通过、正常返回正的失败码或缺少声明的产物时，执行器只为本次新观察到且仍可见的匹配实例返回 `exitReview.state=awaitingChoice`。原任务立即返回结果，存在可用选择时按上节等待交接。测试 RDP 不显示退出说明或倒计时，也没有后台进程等回复。
+默认由用户在套件运行期间手动启动专用程序，也可使用上面的主桌面启动流程。用例通过、正常返回正的失败码或缺少声明的产物时，执行器只为本次新观察到且仍可见的匹配实例返回 `exitReview.state=awaitingChoice`。原任务立即返回结果，存在可用选择时按上节等待交接。测试 RDP 不显示退出说明或倒计时，也没有后台进程等回复。
 
 1. 用原 ID 等待用例终态。`testFailed` 仍返回非零，保留错误并解析 JSON。清理不会改变测试结果。超时、取消、控制台中断或环境异常不提供此流程。仅当 `reviewPending=true` 时，Codex 在当前对话中提问一次，说明会话、用途、程序、PID、为何退出和强制退出可能丢失未保存内容。默认选项为保留程序。
 2. 不回答就不运行后续命令。自用例生成选择起 5 分钟内可选择一次，超时后查询会显示 `expired`。选择保留时立即提交 `keep`，回执为 `kept`。两者都不会请求 UAC。
@@ -196,7 +224,7 @@ if ($notice.reminderClaimed) {
 
 #### 跨对话恢复
 
-v0.2.19 在新对话首次使用 Skill 时后台执行一次 `& $entry -Action recover`。它检查当前账号、当前 Windows 调度会话在同一安装中的各项目，只接管首次明确选择显示、却因桌面忙碌而被跳过的未发提醒。无需任务 ID。不会扫描聊天历史，也不会创建计划任务或后台服务。
+v0.2.20 在新对话首次使用 Skill 时后台执行一次 `& $entry -Action recover`。它检查当前账号、当前 Windows 调度会话在同一安装中的各项目，只接管首次明确选择显示、却因桌面忙碌而被跳过的未发提醒。无需任务 ID。不会扫描聊天历史，也不会创建计划任务或后台服务。
 
 - **原监听者优先**。按 ID 等待与自动恢复共用每个任务的 Windows 互斥量。等待进程结束或被中断时系统自动释放。原进程仍在时，其他恢复调用跳过该项。没有可接管项时立即返回。最初的两小时期限不会重置。
 - **领取 60 秒**。仅处理 `reminderClaimed=true` 的 `items` 或按 ID 等待的 `reminderClaim`。按 `claimExpiresAt` 核对时间。领取期间普通状态仍为 `busy`。新会话可后台等到领取到期后自动接管，重新核对目标，换发新编号。过期客户端既不能确认送达，也不能提交选择。领取不占用测试桌面。

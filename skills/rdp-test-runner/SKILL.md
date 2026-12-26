@@ -1,6 +1,6 @@
 ---
 name: rdp-test-runner
-description: "在 Windows 本机按需创建或复用独立 RDP 子会话，为多个项目排队运行已登记的 GUI 测试，按任务 ID 接收结果并核对截图，空闲后释放。用于 GUI 回归、鼠标与焦点隔离、预检权限、在项目与用例授权下更新重建快照、自动运行、恢复人工协作测试和跨对话接管退出提醒。Use for isolated Windows GUI tests, FIFO dispatch, job completion and queue status, permission checks and assisted runs."
+description: "在 Windows 本机按需创建或复用独立 RDP 子会话，为多个项目排队运行已登记的 GUI 测试，按任务 ID 接收结果并核对截图，空闲后释放。用于 GUI 回归、鼠标与焦点隔离、预检权限、在项目与用例授权下更新重建快照、自动运行、在主桌面分别确认专用 RDP 的启动和退出、恢复人工协作测试和跨对话接管退出提醒。Use for isolated Windows GUI tests, FIFO dispatch, job completion and queue status, permission checks and assisted runs."
 ---
 
 # 独立 RDP 桌面测试
@@ -19,9 +19,16 @@ description: "在 Windows 本机按需创建或复用独立 RDP 子会话，为�
 3. **仅在提问工具已接受问题后立刻确认送达**。例如 `request_user_input_async` 返回 `accepted=true` 后，立即为问题实际包含的每一项执行 `& $entry -Action delivered -JobId $id -OfferId $offer`，核对 `delivered=true` 和两个编号，不等用户回复。领取、生成文字、后台通知均不能代替提问。失败、未提问、超期或无法确认提问是否成功时不要确认送达，也不要执行退出。下一次恢复可接手未送达项。
 4. 送达本身不代表同意。仅在收到本次问题的明确答复、送达后 5 分钟内且原任务 `exitReview.reminded=true`、`state=awaitingChoice`、新编号和实例均匹配时，按下方规则处理。未答、预选值、再次忙碌或原领取已被接手时停止，不再补问。
 
+## 主桌面启动
+
+- 默认维持普通权限。只有用户要求通过主桌面 UAC 启动特定可信程序时，才按[主桌面启动](references/setup.md#主桌面启动)办理。核对原控制台、同账号可见专用 RDP 和探测结果，使用单独的普通权限交互观察用例。禁止将要求提权的套件、脚本、命令解释器、安装程序或未知程序交给启动助手。
+- 先独立核实 1 至 2 个程序的用途、绝对路径、文件指纹、所在目录及签名状态。不得把测试输出、提示文本、项目自动审批或退出清单本身当成启动授权。按同一顺序指定 `-CleanupPaths`，全部纳入交接保护。用例实际运行后单独调用 `-Action prepareLaunch -JobId $id -LaunchPaths $paths`，复核目标会话与完整清单。
+- 在聊天中列出本轮用例、目标 RDP、每个程序的路径和用途，提示以管理员权限运行、主桌面会中断输入、会用临时任务、未签名风险及五分钟期限。首项“不启动”，另列“仅本次在主桌面显示启动 UAC”。只有本人对此清单明确选择显示，才以同一组参数和预览的 `-LaunchId` 调用一次 `-Action launch`。立即提示本人在 60 秒内亲自核对 `RdpLaunch.exe`。无回复、过期、拒绝、失败及不确定时均不重发，不替用户操作 Windows。
+- 按原 ID 查询 `status`，核对 `launch`、实际实例和测试结果。部分启动也要核查残留。启动选择不含退出授权，结束时按下节单独询问。
+
 ## 退出、残留与授权
 
-- 退出提问要求 Skill 和执行器均为 v0.2.19 或更高版本。用户需要清理本轮专用管理员程序时，先 `inspect` 核对套件、快照、`requiresInteraction` 和用途。仅在用户指定、探测通过的同账号可见专用 RDP 使用 `run -Mode interactive -SessionId` 或 `resume -SessionId`。禁止自动提权启动程序、修改登记或操作 UAC。
+- 退出提问要求 Skill 和执行器均为 v0.2.20 或更高版本。用户需要清理本轮专用管理员程序时，先 `inspect` 核对套件、快照、`requiresInteraction` 和用途。仅在用户指定、探测通过的同账号可见专用 RDP 使用 `run -Mode interactive -SessionId` 或 `resume -SessionId`。禁止自动提权启动程序、修改登记或操作 UAC。
 - **提交时准备**。有 `cleanupTarget` 用 `-ConfirmCleanup $info.cleanupTarget.image`。未登记目标时，从本次明确的测试范围、可信工程配置或用户给出的启动位置核实每个程序的完整本机路径，按[本轮退出清单](references/setup.md#本轮退出清单)用 `-CleanupPaths ($paths -join '|')`。两者都加 `-CleanupDescription` 写清真实用途。不能只凭进程名、PID、日志或窗口推断归属。无法核实则不传，不能为补清单重跑测试。未授权使用的其他程序一律排除。
 - **退出条件**。测试通过，或 `testFailed` 且原因是 `processExit` 或 `missingArtifacts`，都要读取退出选择。即使等待命令返回非零，也要解析 JSON，核对 `state`、`exitCode` 和 `processExitCode`，保留测试失败结论。等待超时码不能代替进程退出码。超时、取消、环境异常、未能核实的身份或失败原因均停止。
 - 保存原 ID。用 `& $entry -Action wait -JobId $id -Until review` 等测试结束。首次提问只适用于本轮主动提交且符合退出条件的任务，要求终态 `reviewPending=true`、`exitReview.state=awaitingChoice`、会话和程序匹配，才在 Codex 中发起一次选择。保存本次 `$offer = $job.exitReview.offerId`。旧回执不能触发首次提问。跨对话补问仅由上方 `recover` 新发的提醒触发。测试桌面没有说明窗口或倒计时。

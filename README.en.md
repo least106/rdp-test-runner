@@ -8,13 +8,13 @@ Run Windows GUI tests in another active RDP session **on the same machine**. Kee
 
 ## Requirements
 
-**v0.2.19** can create an isolated desktop on demand from the local console. Use Windows PowerShell 5.1, the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
+**v0.2.20** can create an isolated desktop on demand from the local console. Use Windows PowerShell 5.1, the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
 
 Only register trusted test programs. Sessions separate desktop input. Accounts can still share files and audio hardware, so configure silent playback in the suite and use different accounts for different trust levels.
 
 ## Install the portable Skill
 
-Download the ZIP and checksum linked above. Open Windows PowerShell in the download directory. For a new installation, run the entire block. For an existing installation, run only the first three lines to verify the download, then [upgrade to v0.2.19](#upgrade-to-v0219).
+Download the ZIP and checksum linked above. Open Windows PowerShell in the download directory. For a new installation, run the entire block. For an existing installation, run only the first three lines to verify the download, then [upgrade to v0.2.20](#upgrade-to-v0220).
 
 ~~~powershell
 $zip = Join-Path $PWD 'rdp-test-runner.zip'
@@ -32,9 +32,9 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 
 From a source checkout, you can instead use `$kit = .\Install-Skill.ps1`. This bundles the deployment scripts as well as the Skill. An empty session list is fine when automatic creation is available. The Skill refuses the calling desktop, the console and session 0.
 
-### Upgrade to v0.2.19
+### Upgrade to v0.2.20
 
-For stock v0.1.0 or v0.2.0 through v0.2.18, wait for all jobs to finish and the managed desktop to close. Close any cleanup window and back up local settings. Extract the verified ZIP to a fresh directory. Open Windows PowerShell inside the extracted `rdp-test-runner` folder. Set `$runner` to your existing worker directory if you used a custom path.
+For stock v0.1.0 or v0.2.0 through v0.2.19, wait for all jobs to finish and the managed desktop to close. Close any cleanup window and back up local settings. Extract the verified ZIP to a fresh directory. Open Windows PowerShell inside the extracted `rdp-test-runner` folder. Set `$runner` to your existing worker directory if you used a custom path.
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -158,6 +158,15 @@ Use `& $entry -Action inspect -Project $project -Suite $suite` before probing. I
 After the operator confirms readiness, use `-Action probe -SessionId $session -WaitSeconds 30`. Verify the external session, then call `-Action resume -JobId $id -SessionId $session -WaitSeconds 120` from the original session. Resume rechecks the snapshot and dispatches the original arguments only once. The CLI also accepts `inspect`, `run --mode auto|interactive|assisted` and `resume ID --session N`. Do not combine `--mode` and `--desktop`.
 
 When `dispatched=false`, use the returned JSON and `status` instead of looking for worker files. Check `stage` and `reason`. A native launch error (`nativeErrorCode`, e.g. 740 for elevation) is separate from the test's own `processExitCode`. Loss of access to the input desktop alone cannot identify a UAC prompt.
+
+## Confirm startup and exit on the console
+
+For a dedicated, visible RDP under the same account, start a trusted, **limited** interactive observer first. Declare all intended apps with `-HighLoadApps` or the suite's `highLoadApps`. Use the same one or two local EXE paths for `-CleanupPaths` and `-LaunchPaths`. Verify their full paths, hashes, signatures and dependencies before proceeding. No application arguments, installers, scripts or interpreters. The suite must have no registered cleanup target.
+
+1. After a successful probe and a running observer, use `-Action prepareLaunch -JobId $id -LaunchPaths $paths`. Inspect the session and targets. The preview expires after five minutes and does not request elevation.
+2. Only after a specific request for a console prompt, run `-Action launch -JobId $id -LaunchPaths $paths -LaunchId $preview.launchId`. Review the locally compiled, unsigned `RdpLaunch.exe` in Windows within 60 seconds. Choosing Yes permits the listed apps to run as administrator in the RDP session. The helper uses an admin-only on-demand task with no triggers, verifies its removal before starting any apps, then exits. There is no privileged service.
+3. Check `status` for the launch receipt and actual instances. The helper waits up to eight seconds for the first window in a pair. A refusal, timeout or partial launch consumes this attempt. Windows can decline to activate a window. Verify foreground state independently if the test depends on it.
+4. Exit requires a separate choice for the observed instances. For this run only, choose `showConsoleUac` to review `RdpCleanup.exe` on the console. Both prompts interrupt work. Individual apps may require additional interaction or prompts.
 
 ## Review external apps and request an exit
 

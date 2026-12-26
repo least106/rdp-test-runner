@@ -28,7 +28,7 @@ try {
     $kit = "$root\portable\rdp-test-runner"
     $entry = "$kit\scripts\Invoke-RdpTest.ps1"
     $all = @(Get-ChildItem -LiteralPath "$root\portable" -Recurse -File -Force)
-    Require ($all.Count -eq 25 -and (Test-Path -LiteralPath "$kit\scripts\runner\Queue.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Set-AutoApproval.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Install-Runner.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\ExitReview.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\ProcessActivity.cs")) 'Unexpected kit contents.'
+    Require ($all.Count -eq 26 -and (Test-Path -LiteralPath "$kit\scripts\runner\Launch.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\Queue.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Set-AutoApproval.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Install-Runner.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\ExitReview.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\ProcessActivity.cs")) 'Unexpected kit contents.'
     foreach ($file in $all) {
         $relative = $file.FullName.Substring($kit.Length + 1)
         Require (($relative -ceq 'LICENSE' -or $relative -ceq 'scripts\runner\Restore-ConsoleStartup.cmd' -or $file.Extension -in '.md','.yaml','.ps1','.cs') -and
@@ -153,16 +153,27 @@ exit 0
     Require (($reply.tokens -join ' ') -ceq "resume $id --session $remote --wait 12") 'Resume selection changed.'
     $confirmArgs=$run+@('-Mode','interactive','-SessionId',"$remote",'-ConfirmCleanup','Sample.exe','-CleanupDescription','My test window')
     $detail=Call-Entry $confirmArgs 1
-    Require ($detail -like '*Update the runner to v0.2.19*') 'Missing helper accepted.'
+    Require ($detail -like '*Update the runner to v0.2.20*') 'Missing helper accepted.'
     $helper="$runner\RdpCleanup.exe"
-    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.18.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
+    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.19.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
     $detail=Call-Entry $confirmArgs 1
-    Require ($detail -like '*Update the runner to v0.2.19*') 'An old helper was accepted.'
+    Require ($detail -like '*Update the runner to v0.2.20*') 'An old helper was accepted.'
     $detail=Call-Entry @('-Action','recover') 1
-    Require ($detail -like '*Update the runner to v0.2.19*') 'Recovery reached an old installation.'
+    Require ($detail -like '*Update the runner to v0.2.20*') 'Recovery reached an old installation.'
     [IO.File]::Delete($helper)
     . "$kit\scripts\runner\AutoDesktop.ps1"
     New-RdpDesktopBinary $helper -ExitReview
+    $paths='D:\Sample A\First.exe|D:\Sample B\Second.exe'
+    $opts=@('-JobId',$id,'-LaunchPaths',$paths)
+    $digest='A'*64
+    $reply=Call-Entry (@('-Action','prepareLaunch')+$opts) 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "preparelaunch $id --paths $paths") 'Launch preview changed.'
+    $reply=Call-Entry (@('-Action','launch','-LaunchId',$digest)+$opts) 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "launch $id --paths $paths --launch-id $digest") 'Launch confirmation binding changed.'
+    $null=Call-Entry (@('-Action','launch')+$opts) 1
+    $null=Call-Entry (@('-Action','prepareLaunch','-LaunchId',$digest)+$opts) 1
+    $null=Call-Entry ($run+@('-LaunchPaths',$paths)) 1
+    $null=Call-Entry (@('-Action','launch','-LaunchId',$digest,'-SessionId',"$remote")+$opts) 1
     $reply = Call-Entry ($run + @('-Mode','interactive','-SessionId',"$remote",'-PromptForCleanup')) 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "run --project example --suite smoke --mode interactive --cleanup prompt --session $remote --wait 0") 'Missing opt-in notice.'
     $reply = Call-Entry @('-Action','resume','-JobId',$id,'-SessionId',"$remote",'-PromptForCleanup') 0 | ConvertFrom-Json
