@@ -150,13 +150,13 @@ exit 0
     Require (($reply.tokens -join ' ') -ceq "resume $id --session $remote --wait 12") 'Resume selection changed.'
     $confirmArgs=$run+@('-Mode','interactive','-SessionId',"$remote",'-ConfirmCleanup','Sample.exe','-CleanupDescription','My test window')
     $detail=Call-Entry $confirmArgs 1
-    Require ($detail -like '*Update the runner to v0.2.16*') 'Missing helper accepted.'
+    Require ($detail -like '*Update the runner to v0.2.18*') 'Missing helper accepted.'
     $helper="$runner\RdpCleanup.exe"
-    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.15.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
+    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.17.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
     $detail=Call-Entry $confirmArgs 1
-    Require ($detail -like '*Update the runner to v0.2.16*') 'An old helper was accepted.'
+    Require ($detail -like '*Update the runner to v0.2.18*') 'An old helper was accepted.'
     $detail=Call-Entry @('-Action','recover') 1
-    Require ($detail -like '*Update the runner to v0.2.16*') 'Recovery reached an old installation.'
+    Require ($detail -like '*Update the runner to v0.2.18*') 'Recovery reached an old installation.'
     [IO.File]::Delete($helper)
     . "$kit\scripts\runner\AutoDesktop.ps1"
     New-RdpDesktopBinary $helper -ExitReview
@@ -174,6 +174,13 @@ exit 0
     Require ($reply.tokens -ccontains $paths -and $reply.tokens -ccontains 'paths') 'One run list was not preserved as one argument.'
     $reply=Call-Entry (@('-Action','resume','-JobId',$id,'-SessionId',"$remote")+$pair) 0|ConvertFrom-Json
     Require ($reply.tokens -ccontains $paths -and $reply.tokens[0] -eq 'resume') 'Lost temporary scope on resume.'
+    $reply=Call-Entry ($confirmArgs+@('-CleanupGraceSeconds','0')) 0|ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -like '*--cleanup-grace 0 --session *') 'Lost explicit immediate handoff.'
+    $reply=Call-Entry (@('-Action','resume','-JobId',$id,'-SessionId',"$remote")+$pair+@('-CleanupGraceSeconds','75')) 0|ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -like '*--cleanup-grace 75 --session *') 'Lost per-run handoff period.'
+    $null=Call-Entry ($run+@('-CleanupGraceSeconds','1')) 1
+    $null=Call-Entry ($cliPair+@('-CleanupGraceSeconds','301')) 1
+    'PASS cleanup grace is bounded, optional and forwarded only with an exit target'
     $null=Call-Entry ($cliPair+@('-ConfirmCleanup','First.exe')) 1
     $null=Call-Entry ($cliPair+'-PromptForCleanup') 1
     $null=Call-Entry ($run+$pair) 1

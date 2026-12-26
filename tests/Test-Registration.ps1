@@ -53,6 +53,30 @@ try {
     [void][IO.Directory]::CreateDirectory((Join-Path $source 'nested\empty'))
     [IO.File]::WriteAllText((Join-Path $source 'nested\fixture.txt'), 'immutable test evidence')
     Save-TestManifest (New-Manifest)
+    Check 'buffered snapshot hashes match the original byte index, including empty directories and rebuilt EXE exclusions' {
+        $sample=Join-Path $root 'digest-check'
+        [void][IO.Directory]::CreateDirectory("$sample\folder\empty")
+        [IO.File]::WriteAllBytes("$sample\Empty file", [byte[]]@())
+        [IO.File]::WriteAllBytes("$sample\fixture.exe", [byte[]]::new(131073))
+        [IO.File]::WriteAllText("$sample\folder\file [1]", 'fixture')
+        foreach ($exe in '','fixture.exe') {
+            [string[]]$members=@(Get-RdpSnapshotFiles $sample -IncludeDirectories)
+            [array]::Sort($members,[StringComparer]::Ordinal)
+            $index=[Text.StringBuilder]::new()
+            foreach ($member in $members) {
+                $value=if ($member.EndsWith('\')) { 'directory' } elseif ($member -ceq $exe) { 'rebuilt-exe' }
+                    else { (Get-FileHash -LiteralPath (Join-Path $sample $member) -Algorithm SHA256).Hash }
+                $null=$index.Append($value).Append(' ').Append($member).Append([char]10)
+            }
+            $reference=[IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($index.ToString()))
+            try { $expected=(Get-FileHash -InputStream $reference -Algorithm SHA256).Hash.ToLowerInvariant() }
+            finally { $reference.Dispose() }
+            Require ((Get-RdpSnapshotId $sample $exe) -ceq $expected) 'Existing snapshot identity would change.'
+        }
+        $oldHash=Get-RdpSnapshotId $sample
+        [IO.File]::AppendAllText("$sample\fixture.exe",'changed')
+        Require ((Get-RdpSnapshotId $sample) -cne $oldHash) 'Digest ignored a changed file.'
+    }
     Check 'register an immutable snapshot; resolve only an allowed argv substitution' {
         $old = (& $register -Manifest $manifest -Submitter $sid) | ConvertFrom-Json
         $script:first = $old

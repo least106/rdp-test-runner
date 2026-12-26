@@ -53,6 +53,17 @@ function Get-RdpSnapshotFiles([string]$Root, [switch]$IncludeDirectories) {
     }
 }
 
+# Windows PowerShell 5.1. Read every byte, using a buffered stream instead of
+# going through the PowerShell file provider for every snapshot member.
+function Get-RdpFileDigest([string]$Path) {
+    $sha=[Security.Cryptography.SHA256CryptoServiceProvider]::new()
+    try {
+        $stream=[IO.FileStream]::new($Path,'Open','Read','Read',131072,'SequentialScan')
+        try { [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
+        finally { $stream.Dispose() }
+    } finally { $sha.Dispose() }
+}
+
 function Get-RdpSnapshotId([string]$Root, [string]$RebuiltExe) {
     [string[]]$files = @(Get-RdpSnapshotFiles $Root -IncludeDirectories)
     [Array]::Sort($files, [StringComparer]::Ordinal)
@@ -61,7 +72,7 @@ function Get-RdpSnapshotId([string]$Root, [string]$RebuiltExe) {
         $hash = if ($file.EndsWith('\')) { 'directory' }
             elseif ($RebuiltExe -and [string]::Equals($file,$RebuiltExe,[StringComparison]::Ordinal)) { 'rebuilt-exe' }
             else {
-            (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Root $file) -ErrorAction Stop).Hash
+            Get-RdpFileDigest ([IO.Path]::Combine($Root,$file))
         }
         $null = $index.Append($hash).Append(' ').Append($file).Append([char]10)
     }
@@ -224,7 +235,7 @@ function New-RdpRunTargets([string]$Paths) {
         if ((Get-RdpLocalPath $path) -cne $path) { throw 'Use a canonical EXE path.' }
         $info=[Diagnostics.FileVersionInfo]::GetVersionInfo($path)
         if (![RdpTest.Activity]::AllowedPath($path,$info.OriginalFilename,$info.CompanyName)) { throw 'Protected cleanup application.' }
-        [pscustomobject]@{image=$name;path=$path;sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash}
+        [pscustomobject]@{image=$name;path=$path;sha256=(Get-RdpFileDigest $path)}
     }
 }
 
@@ -658,7 +669,13 @@ function Update-RdpReviewStatus($Config,$Identity,$Inbox,$Status,$Request) {
     $next=Get-RdpStatus $Config $follow $Inbox $Identity.UserSid
     $r | Add-Member NoteProperty reviewJobId $follow.id
     if ($null -eq $next.exitCode) {
-        $r.PSObject.Properties.Remove('uacRequested')
+        # A dispatched worker may still be verifying the snapshot. Only the
+        # helper records an actual attempt to call Windows, never just a choice.
+        $marker=Join-Path $next.jobDirectory 'uac.request'
+        $r | Add-Member NoteProperty uacRequested ([IO.File]::Exists($marker)) -Force
+        if ($r.uacRequested) {
+            $r | Add-Member NoteProperty uacRequestedAt ([IO.File]::GetCreationTimeUtc($marker).ToString('o'))
+        }
         $r.state='requested'
         return
     }

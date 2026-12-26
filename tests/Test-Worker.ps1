@@ -194,6 +194,28 @@ exit 0
             (Get-RdpReviewOutcome 1223 $late) -ceq 'declined' -and
             (Get-RdpReviewOutcome 4 $late) -ceq 'unconfirmed') 'A different Windows outcome was lost.'
     }
+    Check 'worker distinguishes preparation failure from Windows refusal, expiry and launch failure' {
+        $dir=Join-Path $root 'diagnostic'
+        [void][IO.Directory]::CreateDirectory($dir)
+        [IO.File]::WriteAllText("$dir\finish.claim",'')
+        $early=[TimeSpan]::FromSeconds(1)
+        $noPrompt=[ordered]@{state=(Get-RdpReviewOutcome 5 $early);helperExitCode=5;stage='helper'}
+        Set-RdpConsentEvidence $noPrompt $dir
+        Require (!$noPrompt.uacRequested -and $noPrompt.reason -ceq 'helperValidationFailed' -and
+            !$noPrompt.uacRequestedAt) 'Failed preflight was reported as an attempted UAC.'
+        $slow=[ordered]@{state=(Get-RdpReviewOutcome 6 $early);helperExitCode=6;stage='helper'}
+        Set-RdpConsentEvidence $slow $dir
+        Require ($slow.state -ceq 'expired' -and $slow.reason -ceq 'preparationTimeout' -and
+            !$slow.uacRequested) 'Expired preparation counted as consent timeout.'
+        [IO.File]::WriteAllText("$dir\uac.request",'')
+        foreach ($code in 1223,3,5,7) {
+            $expected=switch ($code) { 1223 {'consentDeclined'} 3 {'consentTimeout'} 5 {'confirmationFailed'} 7 {'windowsRequestFailed'} }
+            $evidence=[ordered]@{state=(Get-RdpReviewOutcome $code $early);helperExitCode=$code;stage='helper'}
+            Set-RdpConsentEvidence $evidence $dir
+            Require ($evidence.uacRequested -and $evidence.stage -ceq 'windows' -and $evidence.uacRequestedAt -and
+                $evidence.helperCheckMs -ge 0 -and $evidence.reason -ceq $expected) "Incorrect UAC evidence for $code."
+        }
+    }
     Check 'batch outcomes require an individual exit observation and a matching helper bit' {
         $targets=@(foreach ($number in 11,12,13) {
             [pscustomobject]@{pid=$number;created="1344265209708452$number";image='Demo.exe'}

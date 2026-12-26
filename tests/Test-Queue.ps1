@@ -1,5 +1,6 @@
 #requires -Version 5.1
 # Real concurrent PowerShell dispatchers with synthetic WTS and scheduler, no desktop.
+param([switch]$FullGrace)
 $ErrorActionPreference='Stop'
 $runner=Split-Path $PSScriptRoot -Parent
 . "$runner\Common.ps1"
@@ -46,10 +47,10 @@ function Invoke-TestCli([string[]]$Tokens,[int]$Expected=0,[string]$Pattern) {
     if (!$Pattern) { $raw -join ' ' | ConvertFrom-Json }
 }
 function Submit-Probe([string]$Id) { Invoke-TestCli @('probe','--session','3','--request-id',$Id,'--wait','0') }
-function Wait-ForFile([string]$File) {
+function Wait-ForFile([string]$File,[int]$Timeout=16) {
     $clock=[Diagnostics.Stopwatch]::StartNew()
     while (![IO.File]::Exists($File)) {
-        if ($clock.Elapsed.TotalSeconds -gt 16) { throw "Missing queue evidence: $File" }
+        if ($clock.Elapsed.TotalSeconds -gt $Timeout) { throw "Missing queue evidence: $File" }
         Start-Sleep -Milliseconds 150
     }
 }
@@ -58,7 +59,7 @@ try {
     foreach ($file in 'Common.ps1','Session.ps1','rdp-test.ps1','Queue.ps1','Register-Project.ps1','JobProcess.cs') {
         [IO.File]::WriteAllText("$lab\$file",[IO.File]::ReadAllText("$runner\$file").Replace('Local\RdpTestRunner.QueueActive',"Local\$leaf.active"))
     }
-    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.16.0")] public class CheckVersion { public static void Main() {} }' -OutputAssembly "$lab\RdpCleanup.exe" -OutputType WindowsApplication
+    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.18.0")] public class CheckVersion { public static void Main() {} }' -OutputAssembly "$lab\RdpCleanup.exe" -OutputType WindowsApplication
     [IO.File]::WriteAllText("$lab\AutoDesktop.ps1",@'
 function Get-RdpExecutionIdentity { [pscustomobject]@{Session=1;UserSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value} }
 function Enter-RdpLifecycle {
@@ -138,6 +139,7 @@ function Get-RdpTask {
     Require ($repeat.state -eq 'passed' -and $done.state -eq 'passed' -and ((Get-Content "$lab\order.txt") -join ',') -ceq "$a,$c" -and
         !(Test-Path "$inbox\$b.json") -and (Invoke-TestCli @('queue')).count -eq 0) 'Duplicate execution or cancellation reached worker.'
     'PASS autonomous handoff after all CLI callers exit, skip cancelled tickets, exactly one dispatch'
+    . "$lab\Session.ps1"
     . "$lab\AutoDesktop.ps1"
     . "$lab\Queue.ps1"
     $identity=Get-RdpExecutionIdentity
@@ -277,6 +279,141 @@ function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
             $hash -ceq (Get-FileHash "$dir\result.json").Hash) 'Review changed the test result or dispatched unexpectedly.'
     }
     'PASS ignored, expired, kept, busy, explicit, wrong and replayed exit choices with immutable test results'
+
+    # Retain a completed run's original turn while two real PS callers wait.
+    function New-HandoffRun([int]$Grace=60, [switch]$BeforeResult, [switch]$Failed) {
+        $key=[guid]::NewGuid().ToString('N')
+        $folder="$lab\state\jobs\$key"
+        [void][IO.Directory]::CreateDirectory($folder)
+        $request=Read-RdpJson "$inbox\$id.json"
+        $request.id=$key
+        $request | Add-Member NoteProperty cleanupGraceSeconds $Grace
+        $request | Add-Member NoteProperty requestedAt ([datetime]::UtcNow.ToString('o'))
+        $result=Read-RdpJson "$dir\result.json"
+        $result.id=$result.activity.id=$key
+        $result.exitReview.offerId=[guid]::NewGuid().ToString('N')
+        $result.exitReview.offeredAt=[datetime]::UtcNow.ToString('o')
+        if ($Failed) {
+            $result.state='testFailed'
+            $result.exitCode=19
+            $result|Add-Member -NotePropertyMembers @{stage='test';reason='processExit';processExitCode=19}
+            $result.activity|Add-Member -NotePropertyMembers @{rootExitCode=19;rootExitedAt=$result.exitReview.offeredAt
+                exitSource='processExit';rootTerminationRequested=$false}
+        }
+        $turn=New-RdpTurn $identity $key run demo check @()
+        $turn.request=$request
+        Write-RdpJson "$inbox\$key.json" $request
+        Write-RdpJson "$inbox\$key.turn.json" $turn
+        if (!$BeforeResult) { Write-RdpJson "$folder\result.json" $result }
+        $result
+    }
+
+    [IO.File]::WriteAllText("$lab\legacy.ps1",@'
+param($Id)
+$ErrorActionPreference='Stop'
+. "$PSScriptRoot\Common.ps1"
+. "$PSScriptRoot\Session.ps1"
+. "$PSScriptRoot\AutoDesktop.ps1"
+. "$PSScriptRoot\Queue.ps1"
+$config=Read-RdpJson "$PSScriptRoot\runner.json"
+$identity=Get-RdpExecutionIdentity
+$slot=Enter-RdpLocalTurn $config $identity $Id legacy other smoke
+try { [IO.File]::AppendAllText("$PSScriptRoot\order.txt",$Id+[Environment]::NewLine) }
+finally { Exit-RdpLocalTurn $slot }
+'@)
+    $heldJob=New-HandoffRun -BeforeResult -Failed
+    $heldId=$heldJob.id
+    $offerKey=$heldJob.exitReview.offerId
+    $partner=[guid]::NewGuid().ToString('N')
+    $tokens=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"{0}"' -f "$lab\legacy.ps1"),$partner)
+    $child=Start-Process -FilePath $ps -ArgumentList $tokens -WindowStyle Hidden -PassThru -RedirectStandardError "$lab\legacy.err"
+    $null=$child.Handle
+    $observers.Add($child)
+    Wait-ForFile "$inbox\$partner.turn.json"
+    $p=Submit-Probe ([guid]::NewGuid().ToString('N'))
+    $heldJob.exitReview.offeredAt=[datetime]::UtcNow.ToString('o')
+    Write-RdpJson "$lab\state\jobs\$heldId\result.json" $heldJob
+    $pending=Invoke-TestCli @('status',$heldId) 19
+    $view=Invoke-TestCli @('queue')
+    $until=$pending.exitReview.handoffUntil
+    Require ($pending.reviewPending -and $until -and $view.count -eq 3 -and
+        $view.items[0].state -ceq 'awaitingExitChoice' -and $view.items[0].handoffUntil -ceq $until -and
+        $view.items[1].id -ceq $partner -and $view.items[2].id -ceq $p.id -and
+        ([datetimeoffset]::Parse($until)-[datetimeoffset]::Parse($heldJob.exitReview.offeredAt)).TotalSeconds -eq 60) 'Lost the failed test handoff.'
+    $null=Invoke-TestCli @('review',$heldId,'--offer',$partner,'--choice','showUac') 1 '*mismatched*'
+    Require ((Invoke-TestCli @('queue')).items[0].handoffUntil -ceq $until) 'A recheck extended or consumed the handoff.'
+    'PASS failed result is visible immediately while legacy and async submissions wait for the original deadline'
+    [IO.File]::WriteAllText("$lab\$offerKey.defer",'')
+    $chosen=Invoke-TestCli @('review',$heldId,'--offer',$offerKey,'--choice','showUac')
+    $view=Invoke-TestCli @('queue')
+    Require ($chosen.exitReview.state -ceq 'requested' -and $chosen.exitCode -eq 19 -and
+        $view.items[0].id -ceq $offerKey -and $view.items[0].mode -ceq 'review' -and
+        !$child.HasExited -and !(Test-Path "$inbox\$partner.local") -and !(Test-Path "$inbox\$($p.id).json")) 'Review lost the original slot.'
+    $folder="$lab\state\jobs\$offerKey"
+    [void][IO.Directory]::CreateDirectory($folder)
+    Require ($chosen.exitReview.uacRequested -eq $false -and !$chosen.exitReview.uacRequestedAt) 'Dispatch is not Windows consent.'
+    [IO.File]::WriteAllText("$folder\uac.request",'')
+    $attempted=Invoke-TestCli @('status',$heldId) 19
+    Require ($attempted.exitReview.uacRequested -and $attempted.exitReview.uacRequestedAt -and
+        $attempted.exitReview.state -ceq 'requested') 'Missing pending Windows request evidence.'
+    'PASS a pending worker and an attempted Windows prompt are distinguishable'
+    Write-RdpJson "$folder\result.json" @{id=$offerKey;session=3;userSid=$sid;account='lab\test';submitterSid=$sid
+        state='passed';exitCode=0;mode='review';project='demo';suite='check';snapshot='original';originSessionId=1
+        reviewOf=$heldId;exitReview=@{state='declined';reviewJobId=$offerKey}}
+    Wait-ForFile "$lab\state\jobs\$($p.id)\result.json"
+    Require ($child.WaitForExit(5000) -and $child.ExitCode -eq 0 -and
+        ((Get-Content "$lab\order.txt" -Tail 2) -join ',') -ceq "$partner,$($p.id)") 'FIFO did not resume after review.'
+    Require ((Invoke-TestCli @('status',$heldId) 19).exitReview.state -eq 'declined') 'Decline rewrote the failed test.'
+    'PASS only explicit review inherits the slot, then legacy and async callers run in FIFO order'
+
+    $heldJob=New-HandoffRun
+    $p=Submit-Probe ([guid]::NewGuid().ToString('N'))
+    Require ($p.position -eq 2) 'Keep fixture did not start queued.'
+    $reply=Invoke-TestCli @('review',$heldJob.id,'--offer',$heldJob.exitReview.offerId,'--choice','keep')
+    Wait-ForFile "$lab\state\jobs\$($p.id)\result.json"
+    Require ($reply.exitReview.state -eq 'kept' -and !(Test-Path "$inbox\$($heldJob.exitReview.offerId).json")) 'Keep dispatched a review.'
+    'PASS keep releases a waiting project immediately without a review'
+
+    $seconds=if ($FullGrace) { 60 } else { 4 }
+    $heldJob=New-HandoffRun $seconds
+    $p=Submit-Probe ([guid]::NewGuid().ToString('N'))
+    Require ($p.position -eq 2) 'Silent fixture did not start queued.'
+    Wait-ForFile "$inbox\$($p.id).json" ($seconds+16)
+    $stamp=[datetimeoffset]::Parse((Read-RdpJson "$inbox\$($p.id).json").requestedAt)
+    $delta=($stamp-[datetimeoffset]::Parse($heldJob.exitReview.offeredAt)).TotalSeconds
+    $pending=Invoke-TestCli @('status',$heldJob.id)
+    Require ($delta -ge $seconds -and $delta -lt ($seconds+10) -and !$pending.exitReview.handoffUntil -and $pending.reviewPending -and
+        !(Test-Path "$inbox\$($heldJob.id).choice.json") -and !(Test-Path "$inbox\$($heldJob.exitReview.offerId).json")) 'Silence lost the deadline or triggered consent.'
+    $slot=Enter-RdpLocalTurn $cfg $identity ([guid]::NewGuid().ToString('N')) legacy other smoke
+    try { $reply=Invoke-TestCli @('review',$heldJob.id,'--offer',$heldJob.exitReview.offerId,'--choice','showUac') 4 }
+    finally { Exit-RdpLocalTurn $slot }
+    Require ($reply.reminderPending -and $reply.exitReview.state -eq 'busy') 'Late choice overtook another project.'
+    # Exclude this synthetic reminder from the independent recovery cases below.
+    [IO.File]::WriteAllText("$inbox\$($heldJob.id).cancel",'cancel')
+    "PASS silence hands off after $delta seconds without UAC and a late busy choice still gets a reminder"
+
+    $heldJob=New-HandoffRun 0
+    Require (!(Invoke-TestCli @('queue')).count -and (Invoke-TestCli @('status',$heldJob.id)).reviewPending) 'Zero handoff disabled the offer.'
+    $heldJob=New-HandoffRun
+    Write-RdpJson "$inbox\$($heldJob.id).cleanup.json" @{id=$heldJob.id;session=3
+        apps=@(@{pid=123;created=$heldJob.exitReview.created;exitObservedAt=[datetime]::UtcNow.ToString('o')})}
+    Require (!(Invoke-TestCli @('queue')).count) 'Already exited target held the queue.'
+    'PASS zero grace and a recorded manual exit allow immediate handoff'
+
+    $heldJob=New-HandoffRun
+    $held=[IO.File]::Open("$lab\external.lock",'Open','ReadWrite','None')
+    try { $reply=Invoke-TestCli @('review',$heldJob.id,'--offer',$heldJob.exitReview.offerId,'--choice','showUac') 4 }
+    finally { $held.Dispose() }
+    Require ($reply.reminderPending -and $reply.exitReview.state -ceq 'busy' -and
+        !(Test-Path "$inbox\$($heldJob.exitReview.offerId).json") -and !(Invoke-TestCli @('queue')).count) 'Grace bypassed a real shared lock.'
+    [IO.File]::WriteAllText("$inbox\$($heldJob.id).cancel",'cancel')
+    foreach ($reason in 'nothingToClose','manualReview','unavailable') {
+        $none=New-HandoffRun -BeforeResult
+        $none.exitReview.state=$reason
+        Write-RdpJson "$lab\state\jobs\$($none.id)\result.json" $none
+    }
+    Require (!(Invoke-TestCli @('queue')).count) 'No actionable offer should reserve a slot.'
+    'PASS an external lock wins even during grace and incomplete offers hold no slot'
 
     # Use the real reminder waiter against the synthetic scheduler. A late
     # submission must be able to run before either observer receives a question.

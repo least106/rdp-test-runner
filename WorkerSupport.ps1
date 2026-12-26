@@ -392,7 +392,7 @@ function Resolve-RdpBoundSuite {
 }
 
 function New-RdpExitOffer($Context) {
-    # No prompt, child process, queue reservation or wait for the user's answer.
+    # Return a choice on the test result without starting a helper or prompting.
     $result=$Context.Result
     $a=$result.activity
     $review=[ordered]@{state='manualReview';image=$result.confirmCleanup.image}
@@ -414,7 +414,7 @@ function New-RdpExitOffer($Context) {
         $Context.SubmitterSid -ne $Context.Identity.UserSid) { return $review }
     $null=Assert-RdpLiveDesktop $Context.Request $Context.JobId $Context.Identity $Context.SubmitterSid
     foreach ($target in $targets) {
-        if (!$target.path -or (Get-FileHash -LiteralPath $target.path).Hash -cne $target.sha256) { return $review }
+        if (!$target.path -or (Get-RdpFileDigest $target.path) -cne $target.sha256) { return $review }
     }
     $visible=[RdpTest.Activity]::Visible()
     $last=4
@@ -449,6 +449,8 @@ function Get-RdpReviewOutcome([int]$Code,[TimeSpan]$Age) {
         1223 { 'declined' }
         3 { 'expired' }
         4 { 'unconfirmed' }
+        6 { 'expired' }
+        7 { 'unavailable' }
         5 {
             # Consent may return after the helper's 60-second claim expired.
             # Never suggest another attempt for the same late selection.
@@ -488,7 +490,40 @@ function Set-RdpInstanceOutcomes($Review,$Offer,[int]$Session) {
     }
 }
 
+function Set-RdpConsentEvidence($Review,[string]$Directory) {
+    $marker=Join-Path $Directory 'uac.request'
+    $Review.uacRequested=[IO.File]::Exists($marker)
+    if ($Review.uacRequested) {
+        $at=[IO.File]::GetCreationTimeUtc($marker)
+        $Review.uacRequestedAt=$at.ToString('o')
+        $Review.helperCheckMs=[long]($at-[IO.File]::GetCreationTimeUtc((Join-Path $Directory 'finish.claim'))).TotalMilliseconds
+        $Review.stage='windows'
+    }
+    # Only an attempt is observable. Do not infer that Windows showed a prompt.
+    $Review.reason=switch ($Review.state) {
+        'expired' { if ($Review.uacRequested) { 'consentTimeout' } else { 'preparationTimeout' } }
+        'declined' { 'consentDeclined' }
+        'cancelled' { 'cancelled' }
+        'unavailable' { if ($Review.helperExitCode -eq 7) { 'windowsRequestFailed' } else { 'helperUnavailable' } }
+        'manualReview' { if ($Review.uacRequested) { 'confirmationFailed' } else { 'helperValidationFailed' } }
+        'unconfirmed' { 'exitUnconfirmed' }
+        'partial' { 'partialExit' }
+    }
+}
+
 function Invoke-RdpExitConfirmation($Context) {
+    $review=[ordered]@{state='unavailable';reviewJobId=$Context.JobId;stage='binding';uacRequested=$false}
+    try { Start-RdpExitReview $Context $review }
+    catch {
+        $review.state='unavailable'
+        $review.reason=$review.stage+'Failed'
+        $review.error=$_.Exception.GetBaseException().Message
+    }
+    $review.finished=[DateTime]::UtcNow.ToString('o')
+    return $review
+}
+
+function Start-RdpExitReview($Context,$Review) {
     $request=$Context.Request
     $inbox=Join-Path $Context.Config.stateRoot "inbox\$($Context.SubmitterSid)"
     $original=$request.reviewOf
@@ -496,27 +531,48 @@ function Invoke-RdpExitConfirmation($Context) {
     if ($source.id -cne $original) { throw 'Mismatched original request.' }
     $job=Get-RdpStatus $Context.Config $source $inbox $Context.SubmitterSid
     $decision=Read-RdpExitChoice $job $inbox
-    $age=[DateTimeOffset]::UtcNow-[DateTimeOffset]::Parse($decision.chosenAt)
+    $dir=[IO.Path]::GetDirectoryName($Context.ActivityPath)
+    $chosen=[DateTimeOffset]::Parse($decision.chosenAt).UtcDateTime
+    $accepted=[IO.File]::GetCreationTimeUtc((Join-Path $dir 'claimed'))
+    $age=$accepted-$chosen
+    $review.dispatchMs=[long]$age.TotalMilliseconds
     if (!(Test-RdpExitOffer $job $source $Context.SubmitterSid $request.originSessionId $Context.JobId) -or
         $decision.id -cne $original -or $decision.offerId -cne $Context.JobId -or $decision.choice -cne 'showUac' -or
-        $age.TotalSeconds -lt 0 -or $age.TotalSeconds -ge 15 -or [IO.File]::Exists("$inbox\$original.cancel") -or
+        [IO.File]::Exists("$inbox\$original.cancel") -or
         $job.project -cne $request.project -or $job.suite -cne $request.suite -or $job.snapshot -cne $request.snapshot -or
         $job.session -ne $Context.Identity.Session -or $job.exitReview.logon -cne [string][RdpTest.TestSessionApi]::LogonTime($job.session)) {
         throw 'Expired or mismatched review. No Windows confirmation requested.'
     }
-    $suite=Resolve-RdpSuite $Context.Config $job.project $job.suite $Context.SubmitterSid $source.overrides
-    if ($suite.Snapshot -cne $job.snapshot) { throw 'The test snapshot changed.' }
-    if ($job.confirmCleanup.targets) {
-        Assert-RdpRunTargets $suite $job.confirmCleanup
-    } elseif ($suite.CleanupTarget.registration -cne $job.confirmCleanup.registration -or
-        $suite.CleanupTarget.image -cne $job.exitReview.image) { throw 'The registered companion changed.' }
-    $review=[ordered]@{state='manualReview';reviewJobId=$Context.JobId;image=$job.exitReview.image
-        pid=$job.exitReview.pid;created=$job.exitReview.created}
+    if ($age.TotalSeconds -lt 0 -or $age.TotalSeconds -ge 15) {
+        $review.state='expired'; $review.reason='dispatchTimeout'; return
+    }
+    $review.image=$job.exitReview.image
+    $review.pid=$job.exitReview.pid
+    $review.created=$job.exitReview.created
+    $review.stage='snapshot'
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    try {
+        $suite=Resolve-RdpSuite $Context.Config $job.project $job.suite $Context.SubmitterSid $source.overrides
+        if ($suite.Snapshot -cne $job.snapshot) { throw 'The test snapshot changed.' }
+    } finally { $review.snapshotMs=$timer.ElapsedMilliseconds }
+    $review.stage='targets'
+    $timer.Restart()
+    try {
+        if ($job.confirmCleanup.targets) {
+            Assert-RdpRunTargets $suite $job.confirmCleanup
+        } elseif ($suite.CleanupTarget.registration -cne $job.confirmCleanup.registration -or
+            $suite.CleanupTarget.image -cne $job.exitReview.image) { throw 'The registered companion changed.' }
+    } finally { $review.targetMs=$timer.ElapsedMilliseconds }
+    $review.stage='desktop'
+    $review.preparationMs=[long]([datetime]::UtcNow-$accepted).TotalMilliseconds
+    if (([datetime]::UtcNow-$chosen).TotalSeconds -ge 60) {
+        $review.state='expired'; $review.reason='preparationTimeout'; return
+    }
     Initialize-RdpActivity
     $null=Assert-RdpRunReady $Context
     $start=[Diagnostics.ProcessStartInfo]::new()
     $start.FileName=Join-Path $PSScriptRoot 'RdpCleanup.exe'
-    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.16.0') {
+    if ([Reflection.AssemblyName]::GetAssemblyName($start.FileName).Version -lt [version]'0.2.18.0') {
         throw 'Update the exit helper before requesting review.'
     }
     $start.WorkingDirectory=$PSScriptRoot
@@ -524,10 +580,16 @@ function Invoke-RdpExitConfirmation($Context) {
     $start.EnvironmentVariables['RDP_TEST_FINISH_JOB']=$Context.JobId
     $start.UseShellExecute=$false
     $start.CreateNoWindow=$true
-    $path=Join-Path ([IO.Path]::GetDirectoryName($Context.ActivityPath)) 'finish.claim'
+    $review.stage='helper'
+    $path=Join-Path $dir 'finish.claim'
     $lease=[IO.File]::Open($path,'CreateNew','Write','None')
     try {
-        $review.requestedAt=[DateTime]::UtcNow.ToString('o')
+        $issued=[IO.File]::GetCreationTimeUtc($path)
+        $review.preparationMs=[long]($issued-$accepted).TotalMilliseconds
+        if ($issued -lt $accepted -or ($issued-$chosen).TotalSeconds -ge 60) {
+            $review.state='expired'; $review.reason='preparationTimeout'; return
+        }
+        $review.requestedAt=$issued.ToString('o')
         $child=[Diagnostics.Process]::Start($start)
         $Context.ReviewHelper=$child
         $timer=[Diagnostics.Stopwatch]::StartNew()
@@ -542,9 +604,10 @@ function Invoke-RdpExitConfirmation($Context) {
             $review.state=Get-RdpReviewOutcome $child.ExitCode $age
         }
         Set-RdpInstanceOutcomes $review $job.exitReview $job.session
-    } finally { $lease.Dispose() }
-    $review.finished=[DateTime]::UtcNow.ToString('o')
-    return $review
+    } finally {
+        $lease.Dispose()
+        if ($Context.ReviewHelper) { Set-RdpConsentEvidence $review $dir }
+    }
 }
 
 function Wait-RdpReviewDesktop($Context) {

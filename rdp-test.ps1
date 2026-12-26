@@ -23,15 +23,8 @@ function Add-RdpCleanupStatus($Status,$Request,[switch]$Stop) {
         $Status | Add-Member -MemberType NoteProperty -Name cleanup -Value $cleanup
         # A later application exit must not erase an expired or kept choice.
         $pendingReply=$Status.exitReview.reminded -and $Status.exitReview.state -ceq 'awaitingChoice'
-        $observed=$false
-        if ($Status.reviewPending -or $Status.reminderPending -or $pendingReply) {
-            foreach ($target in Get-RdpExitInstances $Status.exitReview) {
-                if (@($cleanup.apps | Where-Object {
-                    $_.pid -eq $target.pid -and $_.created -ceq $target.created -and
-                    ($_.exitObservedAt -or $_.approved) }).Count) { $observed=$true;break }
-            }
-        }
-        if ($observed) {
+        if (($Status.reviewPending -or $Status.reminderPending -or $pendingReply) -and
+            (Test-RdpExitObserved $Status.exitReview $cleanup)) {
             $Status.reviewPending=$false
             $Status.reminderPending=$false
             $Status.exitReview.state='unavailable'
@@ -39,6 +32,10 @@ function Add-RdpCleanupStatus($Status,$Request,[switch]$Stop) {
     } catch {
         if ($Stop) { throw }
         $Status | Add-Member -MemberType NoteProperty -Name cleanupError -Value $_.Exception.Message
+    }
+    if ($Status.reviewPending) {
+        $until=Get-RdpHandoffUntil $Status $Request $inbox
+        if ($until) { $Status.exitReview | Add-Member NoteProperty handoffUntil $until }
     }
 }
 
@@ -75,7 +72,7 @@ function Write-RdpIntakeStatus($Record,$Inbox) {
 try {
     $command = $args[0]
     if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','run','resume','status','cancel','stop','review','remind','recover','delivered','drain') {
-        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE] | status ID | cancel ID | stop ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac [--batch ID]'
+        throw 'Usage: rdp-test sessions | projects | desktop | queue | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300]] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300]] | status ID | cancel ID | stop ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac [--batch ID]'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -226,7 +223,7 @@ try {
     $pending = $null
     $first = 1
     $allowed = @('--session','--wait','--desktop','--request-id')
-    if ($command -eq 'run') { $allowed += @('--project','--suite','--set','--mode','--approval','--cleanup','--cleanup-app','--cleanup-paths','--cleanup-description') }
+    if ($command -eq 'run') { $allowed += @('--project','--suite','--set','--mode','--approval','--cleanup','--cleanup-app','--cleanup-paths','--cleanup-description','--cleanup-grace') }
     if ($command -eq 'refresh') { $allowed = @('--project','--suite') }
     if ($command -eq 'inspect') { $allowed = @('--project','--suite','--set') }
     if ($command -eq 'resume') {
@@ -239,7 +236,7 @@ try {
             throw 'Job is not waiting in this origin session.'
         }
         $first = 2
-        $allowed = @('--session','--wait','--cleanup','--cleanup-app','--cleanup-paths','--cleanup-description')
+        $allowed = @('--session','--wait','--cleanup','--cleanup-app','--cleanup-paths','--cleanup-description','--cleanup-grace')
     }
     for ($i=$first; $i -lt $args.Count; $i+=2) {
         $key = $args[$i]
@@ -298,6 +295,14 @@ try {
     $promptForCleanup=$options['--cleanup'] -ceq 'prompt'
     $perRun=$options['--cleanup'] -ceq 'paths'
     $confirmCleanup=$perRun -or $options['--cleanup'] -ceq 'confirm'
+    $grace=60
+    if ($options.ContainsKey('--cleanup-grace')) {
+        if (!$confirmCleanup -or $options['--cleanup-grace'] -cnotmatch '\A(?:0|[1-9][0-9]{0,2})\z' -or
+            [int]$options['--cleanup-grace'] -gt 300) {
+            throw '--cleanup-grace requires confirm or paths and an integer from 0 to 300 seconds.'
+        }
+        $grace=[int]$options['--cleanup-grace']
+    }
     if ($options.ContainsKey('--cleanup') -and ((!$promptForCleanup -and !$confirmCleanup) -or $session -le 0 -or
         $mode -cne 'interactive' -or $identity.UserSid -ne $config.targetSid)) {
         throw '--cleanup requires an explicit same-account interactive session and prompt, confirm or paths.'
@@ -402,6 +407,7 @@ try {
             if ($promptForCleanup) { $intent=Get-RdpIntent @($intent,'cleanup-prompt') }
             if ($perRun) { $intent=Get-RdpIntent @($intent,'cleanup-paths',$plan) }
             elseif ($confirmCleanup) { $intent=Get-RdpIntent @($intent,'cleanup-confirm',$bound.CleanupTarget,$options['--cleanup-description']) }
+            if ($confirmCleanup) { $intent=Get-RdpIntent @($intent,'cleanup-grace',$grace) }
             $known=if ([IO.File]::Exists("$inbox\$id.json")) { Read-RdpJson "$inbox\$id.json" }
                 elseif ([IO.File]::Exists("$inbox\$id.turn.json")) { (Read-RdpJson "$inbox\$id.turn.json").request }
                 elseif ([IO.File]::Exists("$inbox\$id.queue-end.json")) { Read-RdpJson "$inbox\$id.queue-end.json" }
@@ -439,6 +445,7 @@ try {
                 targetUserSid=$target.UserSid;targetAccount=$target.Account;allowCurrent=$false;project=$project;suite=$suite
                 snapshot=$snapshot;requireAutoApproval=$guarded;approvalId=$approvalId;interactive=$interactive;managed=$managed;ownerToken=$ownerToken;overrides=[pscustomobject]$overrides;intent=$intent;requestedAt=$null}
             if ($promptForCleanup) { $request | Add-Member NoteProperty promptForCleanup $true }
+            if ($confirmCleanup) { $request | Add-Member NoteProperty cleanupGraceSeconds $grace }
             if ($perRun) { $request | Add-Member NoteProperty confirmCleanup $plan }
             elseif ($confirmCleanup) {
                 $request | Add-Member NoteProperty confirmCleanup ([pscustomobject]@{

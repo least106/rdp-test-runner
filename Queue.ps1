@@ -22,6 +22,31 @@ function Test-RdpQueueOwner($Owner) {
     catch [InvalidOperationException] { return $false }
 }
 
+# A completed test can briefly retain its original FIFO position. Derive the
+# deadline from the worker's immutable offer, never from a poll or a reply.
+function Get-RdpHandoffUntil($Job,$Source,$Inbox) {
+    $seconds=$Source.cleanupGraceSeconds
+    $id=$Job.id
+    if (!$Source.confirmCleanup -or !(Test-IsolatedInteger $seconds) -or $seconds -le 0 -or $seconds -gt 300 -or
+        $Job.exitReview.state -cne 'awaitingChoice' -or $Job.exitReview.reminded -or
+        ![IO.File]::Exists("$Inbox\$id.turn.json") -or [IO.File]::Exists("$Inbox\$id.choice.json") -or
+        [IO.File]::Exists("$Inbox\$id.cancel")) { return }
+    $start=[DateTimeOffset]::MinValue
+    if (![DateTimeOffset]::TryParse($Job.exitReview.offeredAt,[ref]$start)) { return }
+    $age=([DateTimeOffset]::UtcNow-$start).TotalSeconds
+    if ($age -lt 0 -or $age -ge $seconds) { return }
+    $start.AddSeconds($seconds).ToString('o')
+}
+
+function Test-RdpExitObserved($Review,$Cleanup) {
+    foreach ($target in Get-RdpExitInstances $Review) {
+        if (@($Cleanup.apps | Where-Object {
+            $_.pid -eq $target.pid -and $_.created -ceq $target.created -and
+            ($_.exitObservedAt -or $_.approved) }).Count) { return $true }
+    }
+    return $false
+}
+
 function Get-RdpTurns($Config,$Identity,$Inbox) {
     $items = foreach ($file in [IO.Directory]::EnumerateFiles($Inbox,'*.turn.json')) {
         $name = [IO.Path]::GetFileName($file)
@@ -44,7 +69,25 @@ function Get-RdpTurns($Config,$Identity,$Inbox) {
             $request = Read-RdpJson "$Inbox\$id.json"
             if ($request.id -cne $id) { throw 'Queue request identity mismatch.' }
             $status = Get-RdpStatus $Config $request $Inbox $Identity.UserSid
-            if ($null -ne $status.exitCode) { [IO.File]::Delete($file); continue }
+            if ($null -ne $status.exitCode) {
+                $until=Get-RdpHandoffUntil $status $request $Inbox
+                if ($until -and $turn.kind -ceq 'run' -and $turn.originSessionId -eq $request.originSessionId -and
+                    (Test-RdpExitOffer $status $request $Identity.UserSid $request.originSessionId $status.exitReview.offerId)) {
+                    # Never query processes or wait for input under the queue mutex.
+                    $seen=$null
+                    if ([IO.File]::Exists("$Inbox\$id.cleanup.json")) {
+                        try { $seen=Read-RdpJson "$Inbox\$id.cleanup.json" } catch { $until=$null }
+                    }
+                    if ($until -and !($seen -and $seen.id -ceq $id -and $seen.session -eq $status.session -and
+                        (Test-RdpExitObserved $status.exitReview $seen))) {
+                        $turn | Add-Member NoteProperty handoffUntil $until
+                        $turn
+                        continue
+                    }
+                }
+                [IO.File]::Delete($file)
+                continue
+            }
             $turn | Add-Member NoteProperty workerState $status.state
         } else {
             if ([IO.File]::Exists("$Inbox\$id.queue-end.json")) { [IO.File]::Delete($file); continue }
@@ -86,11 +129,12 @@ function Get-RdpQueueView($Inbox,$Turns) {
         $id=$turn.id
         $index++
         $state='queued'
-        if ($turn.workerState) { $state=if ($turn.workerState -eq 'running') { 'running' } else { 'dispatched' } }
+        if ($turn.handoffUntil) { $state='awaitingExitChoice' }
+        elseif ($turn.workerState) { $state=if ($turn.workerState -eq 'running') { 'running' } else { 'dispatched' } }
         elseif ([IO.File]::Exists("$Inbox\$id.local")) { $state='running' }
         $wait = [Math]::Max(0,[int]([DateTimeOffset]::UtcNow - [DateTimeOffset]$turn.queuedAt).TotalSeconds)
         [pscustomobject]@{id=$id;position=$index;sequence=$turn.sequence;state=$state;mode=$turn.kind
-            project=$turn.project;suite=$turn.suite;queuedAt=$turn.queuedAt;ageSeconds=$wait}
+            project=$turn.project;suite=$turn.suite;queuedAt=$turn.queuedAt;ageSeconds=$wait;handoffUntil=$turn.handoffUntil}
     }
 }
 
@@ -259,17 +303,21 @@ function Start-RdpCoordinator($Turns,$Identity,$Inbox) {
 
 function Add-RdpSubmission($Config,$Identity,$Inbox,$Request,$Task) {
     $turns=@(Get-RdpTurns $Config $Identity $Inbox)
+    if ($Request.mode -notin 'probe','run') { throw 'Exit review requires an explicit decision.' }
     $turn=New-RdpTurn $Identity $Request.id $Request.mode $Request.project $Request.suite $turns
-    $turn.request=$Request
-    $Request | Add-Member NoteProperty queuedAt $turn.queuedAt
-    $Request | Add-Member NoteProperty sequence $turn.sequence
     $ready=!$turns.Count -and (Test-RdpDispatchAvailable $Config $Task)
-    # Never put a user's request to see UAC behind somebody else's work.
-    if ($Request.mode -eq 'review' -and !$ready) { throw 'Desktop busy. Exit review was not queued.' }
     if (!$ready) {
         $turn.owner=Start-RdpCoordinator $turns $Identity $Inbox
         $turn | Add-Member NoteProperty background $true
     }
+    Write-RdpSubmission $Config $Identity $Inbox $Request $Task $turn $ready ($turns.Count+1)
+}
+
+# Both callers already own the lifecycle gate. Reviews are always immediate.
+function Write-RdpSubmission($Config,$Identity,$Inbox,$Request,$Task,$Turn,[bool]$Ready,[int]$Position) {
+    $turn.request=$Request
+    $Request | Add-Member NoteProperty queuedAt $turn.queuedAt
+    $Request | Add-Member NoteProperty sequence $turn.sequence
     Write-RdpJson "$Inbox\$($turn.id).turn.json" $turn
     if ($ready) {
         try { Publish-RdpTurn $Config $Identity $Inbox $turn $Task }
@@ -278,7 +326,7 @@ function Add-RdpSubmission($Config,$Identity,$Inbox,$Request,$Task) {
             Stop-RdpTurn $Inbox $turn 'dispatchRejected' $_.Exception.Message
         }
     }
-    [Console]::Error.WriteLine("Job $($turn.id) -> session $($Request.targetSessionId), FIFO $($turns.Count+1)")
+    [Console]::Error.WriteLine("Job $($turn.id) -> session $($Request.targetSessionId), FIFO $Position")
 }
 
 # Work outside the lifecycle lock. A reminder cannot launch an application.
@@ -562,7 +610,12 @@ function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[s
             ($Choice -ceq 'keep' -and $BatchId)) { throw 'Confirm the exact batch ID for all listed instances.' }
         if ($Choice -ceq 'showUac') {
             $task=Get-RdpTask $Config
-            if (@(Get-RdpTurns $Config $Identity $Inbox).Count -or !(Test-RdpDispatchAvailable $Config $task)) {
+            $turns=@(Get-RdpTurns $Config $Identity $Inbox)
+            $reserved=!$repeat -and $turns.Count -and $turns[0].id -ceq $Id -and $turns[0].handoffUntil -and
+                !@($turns | Where-Object { $_.workerState -or [IO.File]::Exists("$Inbox\$($_.id).local") }).Count
+            # Only replace this job's own reservation. Never overtake active
+            # work, a shared lock, or another job after the grace period.
+            if (($turns.Count -and !$reserved) -or !(Test-RdpDispatchAvailable $Config $task)) {
                 $Choice='busy'
             }
         }
@@ -577,7 +630,9 @@ function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[s
             targetSessionId=$job.session;targetUserSid=$Identity.UserSid;targetAccount=$job.account;allowCurrent=$false
             project=$job.project;suite=$job.suite;snapshot=$job.snapshot;requireAutoApproval=$false;approvalId=$null
             interactive=$true;managed=$false;requestedAt=$null}
-        Add-RdpSubmission $Config $Identity $Inbox $request $task
+        $turn=New-RdpTurn $Identity $OfferId 'review' $job.project $job.suite @()
+        if ($reserved) { $turn.sequence=$turns[0].sequence }
+        Write-RdpSubmission $Config $Identity $Inbox $request $task $turn $true 1
     } finally { Exit-RdpLifecycle $gate }
 }
 

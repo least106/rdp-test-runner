@@ -1,6 +1,7 @@
 # Model the operator gate and exercise the pinned handles on two silent, locally built
 # throwaway processes. Never launch the review window, elevate or touch any installed task.
 #requires -Version 5.1
+param([switch]$SlowPreparation)
 $ErrorActionPreference='Stop'
 $src=Split-Path $PSScriptRoot -Parent
 . "$src\Common.ps1"
@@ -19,7 +20,7 @@ try {
     $options.GenerateExecutable=$true
     $options.OutputAssembly=$exe
     $options.CompilerOptions='/target:winexe /optimize+ /warnaserror+'
-    $compiled=$provider.CompileAssemblyFromSource($options,'class Fixture { static void Main() { System.Threading.Thread.Sleep(15000); } }')
+    $compiled=$provider.CompileAssemblyFromSource($options,'class Fixture { static void Main() { System.Threading.Thread.Sleep(60000); } }')
     if ($compiled.NativeCompilerReturnValue) { throw ($compiled.Output -join ' ') }
     $options=[CodeDom.Compiler.CompilerParameters]::new()
     $options.GenerateInMemory=$true
@@ -32,6 +33,17 @@ using System.Threading;
 namespace RdpTest {
     public static class GuardFixture {
         static void Check(bool value, string message) { if (!value) throw new Exception(message); }
+        public static void VerifyTiming() {
+            var t=DateTime.UtcNow;
+            Check(ExitConfirmation.Timely(t,t,t.AddMilliseconds(450),t.AddMilliseconds(16904)),"Slow snapshot rejected.");
+            Check(ExitConfirmation.Timely(t,t,t.AddMilliseconds(540),t.AddMilliseconds(26416)),"Second slow snapshot rejected.");
+            Check(ExitConfirmation.Timely(t,t,t.AddMilliseconds(14999),t.AddMilliseconds(59999)),"Valid near-limit review lost.");
+            Check(!ExitConfirmation.Timely(t,t,t.AddSeconds(15),t.AddSeconds(16)),"Stale dispatch accepted.");
+            Check(!ExitConfirmation.Timely(t,t,t,t.AddSeconds(60)),"Late preparation accepted.");
+            Check(!ExitConfirmation.Timely(t,t,t.AddSeconds(-1),t),"Worker predates consent.");
+            Check(!ExitConfirmation.Timely(t,t,t.AddSeconds(1),t),"Preparation predates worker.");
+            Check(!ExitConfirmation.Timely(t.AddMinutes(-5),t,t,t),"Expired choice accepted.");
+        }
         public static string Match(string root,int session,long logon,string key) {
             string sid=WindowsIdentity.GetCurrent().User.Value;
             var row=ExitConfirmation.Match(root,key,sid,session,logon,Catalog.Scan(root,sid,session,logon));
@@ -126,6 +138,8 @@ namespace RdpTest {
         [IO.File]::ReadAllText("$src\ExitReview.cs"),$fixture)
     $compiled=$provider.CompileAssemblyFromSource($options,$sources)
     if ($compiled.NativeCompilerReturnValue) { throw ($compiled.Output -join ' ') }
+    [RdpTest.GuardFixture]::VerifyTiming()
+    'PASS slow preparations remain eligible, stale starts, stale choices and reversed clocks are rejected'
     [RdpTest.GuardFixture]::Verify($exe)
     'PASS critical, protected, unknown, system, shell, fan, runner and mismatched jobs refused; expiry checked'
     $session=$identity.Session
@@ -142,7 +156,7 @@ namespace RdpTest {
     function New-ObservedApp($child,$jobId,[switch]$Finished) {
         $dir="$lab\state\jobs\$jobId"
         $null=[IO.Directory]::CreateDirectory($dir)
-        $time=[DateTime]::UtcNow.AddSeconds(-10).ToString('o')
+        $time=$child.StartTime.ToUniversalTime().AddSeconds(-1).ToString('o')
         $start=@{id=$jobId;session=$session;workerPid=$PID;interactive=$true;managed=$false;originSessionId=($session+1)
             started=$time;project='test';suite='observe';mode='run';userSid=$identity.UserSid;submitterSid=$identity.UserSid}
         $app=@{pid=$child.Id;created=[RdpTest.Activity]::Inspect($child.Id,$session)[1];state='present'}
@@ -206,9 +220,10 @@ namespace RdpTest {
         $choice=@{id=$key;offerId=$offer;choice='keep';chosenAt=$issued.ToString('o')}
         Write-RdpJson "$inbox\$key.choice.json" $choice
         function Get-Match { [RdpTest.GuardFixture]::Match($lab,$session,$logon,$offer) }
-        $activeClaim=[IO.File]::Open("$review\claimed",'CreateNew','Write','None')
-        # Leave room for a genuine three-second quiet interval in the reminder fixture.
+        # Both the initial choice and the synthetic reminder precede worker admission.
         Start-Sleep -Milliseconds 3100
+        $activeClaim=[IO.File]::Open("$review\claimed",'CreateNew','Write','None')
+        if ($SlowPreparation) { Start-Sleep -Seconds 24 }
         $lease=[IO.File]::Open("$review\finish.claim",'CreateNew','Write','None')
         try {
             Require (!(Get-Match)) 'Keep opened consent.'
@@ -229,6 +244,11 @@ namespace RdpTest {
             Write-RdpJson "$active\result.json" $outcome -Replace
             $digest=Get-Match
             Require ($digest -cmatch '^[A-F0-9]{64}$') 'Dedicated registered sample not recognized.'
+            if ($SlowPreparation) {
+                $delay=([IO.File]::GetCreationTimeUtc("$review\finish.claim")-$issued).TotalSeconds
+                Require ($delay -gt 26 -and !(Test-Path "$review\uac.request")) 'Did not exercise the slow path without elevation.'
+                "PASS actual locked claims still bind after $delay seconds of simulated preparation, no UAC"
+            }
             # Bind a second question to the original busy choice, never to a
             # previous consent, another job, or an expired/replayed selection.
             $initial=[guid]::NewGuid().ToString('N')

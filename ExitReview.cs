@@ -19,7 +19,7 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: AssemblyVersion("0.2.16.0")]
+[assembly: AssemblyVersion("0.2.18.0")]
 namespace RdpTest {
     [DataContract]
     sealed class Seen {
@@ -406,13 +406,13 @@ namespace RdpTest {
         public Candidate[] Items;
         public string Purpose, Digest;
         Dictionary<string,string> Images;
-        DateTime issued;
+        DateTime issued, chosen;
         static readonly StringComparison IgnoreCase=StringComparison.OrdinalIgnoreCase;
         static string Hash(Stream stream) {
-            using (var sha=SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","");
+            using (var sha=new SHA256CryptoServiceProvider()) return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","");
         }
         static string FileHash(string path) {
-            using (var file=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Read)) return Hash(file);
+            using (var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,131072,FileOptions.SequentialScan)) return Hash(file);
         }
         internal static bool SafeText(string text) {
             return text!=null && text.Length>=4 && text.Length<=80 && text.Trim()==text &&
@@ -454,6 +454,14 @@ namespace RdpTest {
                 targets.Add(t.image,t);
             }
             return targets;
+        }
+
+        // The locked worker claim is created on dispatch, before the snapshot
+        // scan. The separate finish lease begins only after validation.
+        internal static bool Timely(DateTime offered,DateTime chosen,DateTime accepted,DateTime issued) {
+            return offered<=chosen && (chosen-offered).TotalSeconds<300 &&
+                chosen<=accepted && (accepted-chosen).TotalSeconds<15 &&
+                accepted<=issued && (issued-chosen).TotalSeconds<60;
         }
 
         internal static ExitConfirmation Match(string root,string reviewId,string sid,int session,long logon,Catalog catalog) {
@@ -532,9 +540,9 @@ namespace RdpTest {
             }
             if (choice.id!=id || choice.offerId!=reviewId || choice.batchId!=offer.batchId || choice.choice!="showUac" || choice.remind) return null;
             var chosen=Catalog.Utc(choice.chosenAt);
+            var accepted=File.GetCreationTimeUtc(Run.Child(reviewDir,"claimed"));
             var issued=File.GetCreationTimeUtc(Run.Child(reviewDir,"finish.claim"));
-            if (chosen<offered || (chosen-offered).TotalSeconds>=300 || issued<chosen ||
-                (issued-chosen).TotalSeconds>=15) return null;
+            if (!Timely(offered,chosen,accepted,issued)) return null;
             if (!job.Matches(start,id,sid,session) || start.started==null || Catalog.Utc(start.started)!=item.Started ||
                 item.Started.ToFileTimeUtc()<logon || start.project+" / "+start.suite!=item.Title ||
                 String.IsNullOrEmpty(job.rootExitedAt) || !String.IsNullOrEmpty(job.observationError) ||
@@ -584,9 +592,9 @@ namespace RdpTest {
             var bytes=Encoding.UTF8.GetBytes(String.Join("\n",new [] {id,reviewId,binding,choice.chosenAt,offer.batchId,
                 files,item.Title,source.state,source.exitCode.ToString(),temporary.ToString(),
                 start.started,start.snapshot,job.rootStartedAt,job.rootPid.ToString(),job.workerPid.ToString(),
-                request.registration,request.description,issued.Ticks.ToString(),logon.ToString()}));
+                request.registration,request.description,accepted.Ticks.ToString(),issued.Ticks.ToString(),logon.ToString()}));
             using(var data=new MemoryStream(bytes))
-                return new ExitConfirmation {Items=items,Purpose=request.description,Images=images,Digest=Hash(data),issued=issued};
+                return new ExitConfirmation {Items=items,Purpose=request.description,Images=images,Digest=Hash(data),issued=issued,chosen=chosen};
         }
         static ExitConfirmation Current(string id) {
             var catalog=ReviewSession.Discover();
@@ -601,19 +609,29 @@ namespace RdpTest {
             return match;
         }
         public static int Offer(string id) {
+            bool attempted=false;
             try {
                 var before=Current(id);
                 var start=new ProcessStartInfo {
                     FileName=Assembly.GetExecutingAssembly().Location,WorkingDirectory=ReviewSession.Root,
                     UseShellExecute=true,Verb="runas",Arguments="--confirm "+id+" "+before.Digest
                 };
+                if (!before.StillAuthorized(id)) return 5;
+                var age=DateTime.UtcNow-before.chosen;
+                if (age<TimeSpan.Zero || age.TotalSeconds>=60) return 6;
+                // Diagnostic only. This marker is never a permit or a proof that
+                // Windows displayed the dialog. The elevated process writes nothing.
+                var dir=Run.Child(Run.Child(Run.Child(ReviewSession.Root,"state"),"jobs"),id);
+                using (File.Open(Path.Combine(dir,"uac.request"),FileMode.CreateNew,FileAccess.Write,FileShare.Read)) {}
+                attempted=true;
                 using(var child=Process.Start(start)) {
-                    if (child==null || !child.WaitForExit(55000)) return 3;
+                    if (child==null) return 7;
+                    if (!child.WaitForExit(55000)) return 3;
                     return child.ExitCode;
                 }
             } catch (System.ComponentModel.Win32Exception e) {
-                return e.NativeErrorCode==1223 ? 1223 : 5;
-            } catch { return 5; }
+                return !attempted ? 5 : (e.NativeErrorCode==1223 ? 1223 : 7);
+            } catch { return attempted ? 7 : 5; }
         }
         bool StillAuthorized(string id) {
             if (!ReviewSession.Active()) return false;
