@@ -90,17 +90,17 @@ class Tests {
         var o=new StartupOwner {session=3,logonFileTime=41,state="ready",token=System.Guid.NewGuid().ToString("N"),viewerPid=2};
         var rows=new [] {new TestSessionInfo { Id=1, UserSid="u", State=0, Protocol=0 },
                          new TestSessionInfo { Id=3, UserSid="u", State=0, Protocol=2 }};
-        if (!PicPickStartup.Matches(o,3,1,41,rows,"u")) return 1;
-        if (PicPickStartup.Matches(null,3,1,41,rows,"u")) return 2;
-        if (PicPickStartup.Matches(o,1,1,41,rows,"u")) return 3;
-        if (PicPickStartup.Matches(o,3,1,42,rows,"u")) return 4;
-        if (PicPickStartup.Matches(o,4,1,41,rows,"u")) return 5;
-        if (PicPickStartup.Matches(o,3,1,41,rows,"b")) return 6;
+        if (!StartupIdentity.Matches(o,3,1,41,rows,"u")) return 1;
+        if (StartupIdentity.Matches(null,3,1,41,rows,"u")) return 2;
+        if (StartupIdentity.Matches(o,1,1,41,rows,"u")) return 3;
+        if (StartupIdentity.Matches(o,3,1,42,rows,"u")) return 4;
+        if (StartupIdentity.Matches(o,4,1,41,rows,"u")) return 5;
+        if (StartupIdentity.Matches(o,3,1,41,rows,"b")) return 6;
         rows[1].State=4;
-        if (PicPickStartup.Matches(o,3,1,41,rows,"u")) return 7;
+        if (StartupIdentity.Matches(o,3,1,41,rows,"u")) return 7;
         rows[1].State=0;
         o.state="released";
-        if (PicPickStartup.Matches(o,3,1,41,rows,"u")) return 8;
+        if (StartupIdentity.Matches(o,3,1,41,rows,"u")) return 8;
         return 0;
     }
 }

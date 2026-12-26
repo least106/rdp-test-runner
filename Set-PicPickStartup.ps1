@@ -99,18 +99,27 @@ function Invoke-PicPickChange($Key,[string]$Root,[string]$Sid,[string]$Mode) {
 
 if ($MyInvocation.InvocationName -eq '.') { return }
 $root=Get-RdpLocalPath $PSScriptRoot -Directory
+$manager=Join-Path $root 'StartupManager.exe'
+if ($Action -eq 'Apply') {
+    throw 'New selections require the interactive StartupManager.exe window.'
+}
+$current=[Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run','PicPick Start',$null)
+if ($current -cmatch ('^'+[regex]::Escape('"'+$root+'\StartupFilter.exe" ')+'([a-f0-9]{64})$')) {
+    $id=$Matches[1]
+    if ($Action -eq 'Status') {
+        $copy=Join-Path $root "startup\$id.backup.json"
+        $ok=[IO.File]::Exists($copy) -and (Get-FileHash -LiteralPath (Get-RdpLocalPath $copy)).Hash -eq $id -and
+            [IO.File]::Exists("$root\StartupFilter.exe")
+        [pscustomobject]@{status=if($ok){'filtered'}else{'repairRequired'};backup=$copy;appliesTo='futureLogons'} | ConvertTo-Json -Compress
+        return
+    }
+    $helper=Start-Process -FilePath (Get-RdpLocalPath $manager) -ArgumentList '--restore-picpick' -WindowStyle Hidden -PassThru -Wait
+    if ($helper.ExitCode) { throw 'Cannot confirm the PicPick registration. Check StartupManager.exe.' }
+    $Action='Status'
+}
 $user=[Security.Principal.WindowsIdentity]::GetCurrent()
 try {
     $sid=$user.User.Value
-    if ($Action -eq 'Apply') {
-        $config=Get-RdpConfiguration
-        if ($config.version -ne 1 -or $config.targetSid -ne $sid -or $config.stateRoot -ine "$root\state" -or
-            [Security.Principal.WindowsPrincipal]::new($user).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-            throw 'Apply from your normal, non-elevated runner account.'
-        }
-        $approved=[Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run','PicPick Start',$null)
-        if ($null -ne $approved -and $approved[0] -ne 2) { throw 'PicPick startup is disabled or managed. No changes.' }
-    }
     $gate=[Threading.Mutex]::new($false,"Global\RdpTestRunner.PicPick.$sid")
     try {
         try { $held=$gate.WaitOne(3000) } catch [Threading.AbandonedMutexException] { $held=$true }

@@ -48,22 +48,24 @@ Only managed connections request the minimal shell. `diagnostics.shellEvidence` 
 
 After Windows accepts sign-out, `desktop.release.state` becomes `pending`. The viewer waits up to 18 seconds and exits. Later `-Action desktop` calls recheck the original logon without signing it out again. Wait for `released` and `canCreate`. A reused session ID gives `replaced`, missing evidence gives `unknown`, and a failed request gives `error`. Leave other connections alone.
 
-## Startup diagnostics and PicPick
+## Startup manager
 
-Filtering is off by default. Run these commands as the current user without elevation. Adjust the installation path if needed.
+Open `StartupManager.exe` in the worker installation as a normal user on your work desktop. Nothing is selected on a new installation. Check the entries to skip on automatic test desktops, review their paths and choose **Save changes**. Confirm the list. Uncheck to restore, or select rows and use the restore button.
+
+- Supports enabled current-user `Run` strings and ordinary personal Startup folder shortcuts. Eligible entries point directly to local desktop apps with offline-verifiable signatures, matching product metadata, ordinary privilege manifests and simple switches or no arguments. Scripts, elevated apps, system components, security tools, drivers, input services, hardware controllers and uncertain entries stay read-only. Check the publisher and path because metadata cannot establish every application's purpose.
+- Original commands and shortcut bytes are backed up before replacement. One short-lived `StartupFilter.exe` handles selected entries at logon. A skip requires the matching account, session, logon time, live viewer and unchanged application. Console, manual RDP and uncertain sessions retain normal startup. Existing processes keep running.
+- Updates can replace an application or its login entry. Refresh, review and restore before selecting it again if needed. Changes since the last scan are preserved. Tasks and machine registrations are read-only. Existing FanControl and Wallpaper Engine settings are independent.
+- **Before moving or deleting the installation**, use **Restore all** or double-click `Restore-Startup.cmd` and confirm the list. Keep the helper and the local `startup` directory until restoration succeeds. A missing helper or two unreadable copies can prevent normal startup. Keep paths, account identifiers and original arguments in these backups private.
+
+Upgrades retain existing PicPick selections. Restore and reselect them in the manager, or migrate a verified active legacy PicPick entry using the following command. It cannot select new applications. The original `Restore-PicPickStartup.cmd` also works for single-item recovery.
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
-& "$runner\Get-StartupDiagnostics.ps1" -Name picpick,explorer -Json
-& "$runner\Set-PicPickStartup.ps1" -Action Status
-& "$runner\Set-PicPickStartup.ps1" -Action Apply
+$p = Start-Process "$runner\StartupManager.exe" -ArgumentList '--migrate-picpick' -WindowStyle Hidden -PassThru -Wait
+if ($p.ExitCode) { throw 'Check the original PicPick rule and backup.' }
 ~~~
 
-Source matches are leads based on image names. Only `scope=managed` includes process counts and working sets for that session. Working sets include shared pages. Check `partialSources` for incomplete results. A true `skipRecorded` confirms a skipped PicPick startup in this logon. You can still open it manually.
-
-Apply requires the current user's enabled `Run\PicPick Start` entry with the exact format `"…\picpick.exe" /startup`. It saves the original in `picpick\original.json` and switches the entry to a locally built windowless helper. Only a matching account, logon and live managed RDP connection suppress startup. Console, manual RDP and uncertain sessions retain normal startup. This leaves running processes and the separate FanControl and Wallpaper Engine settings alone.
-
-**Before moving or deleting the installation**, double-click `Restore-PicPickStartup.cmd` there or run `& "$runner\Set-PicPickStartup.ps1" -Action Restore`. Check for `original`. External changes are preserved. Check `Status` again if a PicPick update rewrites the entry. Keep the backup local because it includes an account identifier and a local path.
+Use `& "$runner\Get-StartupDiagnostics.ps1" -Name picpick,explorer -Json` for read-only inspection. Name-based source matches are leads. Check `partialSources` for incomplete results. Only `scope=managed` includes instance counts and working sets (including shared pages). A true `skipRecorded` indicates at least one skipped startup for this image name in the current logon. Manual launches remain possible.
 
 ## Upgrade
 
@@ -73,9 +75,9 @@ For stock v0.1.0, v0.2.0 through v0.2.21, or v0.3.0, wait for all jobs to finish
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 & .\scripts\runner\Update-Runner.ps1 -InstallRoot $runner
 if (!$?) { throw 'Runner upgrade failed' }
-foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe') {
+foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.2.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.3.0') { throw "Unexpected version of $name" }
 }
 ~~~
 

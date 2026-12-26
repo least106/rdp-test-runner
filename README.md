@@ -40,7 +40,7 @@ $entry = Join-Path $codex 'skills\rdp-test-runner\scripts\Invoke-RdpTest.ps1'
 | 需要帮助 | 参考 |
 | --- | --- |
 | 创建桌面或使用已有连接 | [连接条件](skills/rdp-test-runner/references/setup.md#自动桌面的前提) |
-| 排查自启动、仅在受管桌面跳过 PicPick | [启动诊断和恢复](docs/installation.md#启动诊断和-picpick) |
+| 勾选自动测试桌面要跳过的程序 | [启动诊断和恢复](docs/installation.md#自启动管理器) |
 | 运行示例、查询或取消任务 | [使用指南](docs/usage.md) |
 | 多项目排队、全屏程序占用桌面 | [排队与交接](docs/usage.md#排队与交接) |
 | 自动审批、管理员程序、退出清理 | [权限与安全](docs/security.md) |

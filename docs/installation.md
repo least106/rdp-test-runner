@@ -79,22 +79,24 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 
 Windows 接受注销后，`desktop.release.state` 先为 `pending`。18 秒内未完成时，连接器退出，后续 `-Action desktop` 只读复核。等到 `released` 并确认 `canCreate` 后再新建。`replaced` 表示原会话号已换成其他登录，`unknown` 表示证据不足，`error` 表示请求失败。不要重发注销或接管其他连接。
 
-## 启动诊断和 PicPick
+## 自启动管理器
 
-默认关闭。以下命令由当前用户在普通权限 PowerShell 中运行。将 `$runner` 换成实际的执行器安装目录。
+在工作桌面用普通权限打开安装目录的 `StartupManager.exe`。新装默认不选任何程序。勾选想在自动测试桌面跳过的程序，核对路径后点“保存并应用”，确认变更清单。取消勾选可以恢复。选中行后也可单独恢复，搜索和筛选不会丢掉尚未保存的勾选。
+
+- 仅支持当前用户已启用的标准 `Run` 字符串和个人启动文件夹内的普通 `.lnk`。目标须为本地普通 GUI 应用，有可离线验证的签名、匹配的文件信息和普通权限清单。只接受无参数或简单开关。脚本、提权程序、系统、安全、驱动、输入法和硬件控制相关程序会受保护。无法确定的条目只读。程序用途无法完全靠文件信息判断，请核对发布者和路径。
+- 修改前分别备份原命令或快捷方式原始字节。选中项由同一个 `StartupFilter.exe` 在登录时按需处理。仅在账号、会话、登录时间、运行中的连接器及程序文件都匹配时才跳过。工作桌面、手动 RDP 或无法确认会话归属时按原方式启动。已经运行的程序保持原状。不会为追赶启动顺序而结束进程。
+- 程序更新可能改变文件或重写登录项。请刷新核对，必要时恢复后再选。管理器不会覆盖打开窗口后发生的外部变更。计划任务和计算机级入口只读。旧的 FanControl 和 Wallpaper Engine 策略独立于这里的选择。
+- **移动或删除安装目录前**，在管理器中点“全部恢复”或双击 `Restore-Startup.cmd`，核对清单并确认。保留 `startup` 下的本机记录和备份至恢复成功。缺失启动器或两份副本都损坏时，登录项可能无法启动。备份包含本机路径、账号标识和参数，不要上传。
+
+升级不会自动转换旧 PicPick 选择。旧规则仍有效。可用管理器恢复旧项再重新勾选，或仅对已启用的标准旧规则执行下方迁移。此命令不能添加新选择。原有 `Restore-PicPickStartup.cmd` 仍可用于单项恢复。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
-& "$runner\Get-StartupDiagnostics.ps1" -Name picpick,explorer -Json
-& "$runner\Set-PicPickStartup.ps1" -Action Status
-& "$runner\Set-PicPickStartup.ps1" -Action Apply
+$p = Start-Process "$runner\StartupManager.exe" -ArgumentList '--migrate-picpick' -WindowStyle Hidden -PassThru -Wait
+if ($p.ExitCode) { throw 'Check the original PicPick rule and backup.' }
 ~~~
 
-诊断按程序名列出可能的启动来源。只有 `scope=managed` 时才有该会话的进程计数和工作集。工作集含共享页。`partialSources` 表示未能完整读取的来源。`skipRecorded=true` 表示本次登录已跳过 PicPick 自启动，仍可手动打开。
-
-启用只支持当前用户已启用的标准 `Run\PicPick Start` 项，格式为 `"…\picpick.exe" /startup`。首次启用会备份到安装目录的 `picpick\original.json`，再切换到本地编译的无窗口启动器。仅当受管 RDP 的账号、登录时间和活动连接都匹配时跳过启动。工作桌面、手动 RDP 或无法确认归属时仍启动 PicPick。已有进程不受影响。此选项独立于 FanControl 和 Wallpaper Engine 的控制台配置。
-
-**删除或移动安装目录之前**，双击其中的 `Restore-PicPickStartup.cmd`，或运行 `& "$runner\Set-PicPickStartup.ps1" -Action Restore`。确认返回 `original`。工具不会覆盖外部修改。若 PicPick 更新后改写入口，请重新检查 `Status`。备份包含本机路径和账号标识，请留在本机。
+按需用 `& "$runner\Get-StartupDiagnostics.ps1" -Name picpick,explorer -Json` 只读排查。来源按文件名匹配，`partialSources` 表示不完整的来源。只有 `scope=managed` 含进程数和工作集（含共享页）。`skipRecorded=true` 表示本次登录至少跳过一项同名启动请求，之后仍可手动运行。
 
 ## 升级
 
@@ -104,13 +106,13 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 & .\scripts\runner\Update-Runner.ps1 -InstallRoot $runner
 if (!$?) { throw 'Runner upgrade failed' }
-foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe') {
+foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.2.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.3.0') { throw "Unexpected version of $name" }
 }
 ~~~
 
-三项版本均应为 `0.3.2.0`。将旧 Skill 备份到技能目录以外，把新解压的 `rdp-test-runner` 放到原位置。使用新 PowerShell 进程和新的 Codex 对话。无需重新登记项目或重建计划任务。升级脚本先检查原文件，遇到自定义修改会停止。若报告回滚未完成，保留提示中的备份目录，核对后再继续。
+五项版本均应为 `0.3.3.0`。将旧 Skill 备份到技能目录以外，把新解压的 `rdp-test-runner` 放到原位置。使用新 PowerShell 进程和新的 Codex 对话。无需重新登记项目或重建计划任务。升级脚本先检查原文件，遇到自定义修改会停止。若报告回滚未完成，保留提示中的备份目录，核对后再继续。
 
 ### 无控制台执行器
 

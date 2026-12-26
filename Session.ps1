@@ -12,7 +12,7 @@ function Initialize-IsolatedTestSessionApi {
     $dll = "$PSScriptRoot\RdpCore.dll"
     if ([IO.File]::Exists($dll)) {
         if (([IO.File]::GetAttributes($dll) -band [IO.FileAttributes]::ReparsePoint) -or
-            [Reflection.AssemblyName]::GetAssemblyName($dll).Version -ne [version]'0.3.2.0') {
+            [Reflection.AssemblyName]::GetAssemblyName($dll).Version -ne [version]'0.3.3.0') {
             throw 'Unexpected RdpCore.dll. Check the installed runner.'
         }
         # Avoid holding an installation file open in a long-lived legacy shell.

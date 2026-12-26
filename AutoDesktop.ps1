@@ -9,7 +9,7 @@ function Get-RdpFrameworkDirectory {
 
 function New-RdpFrameworkImage {
     param([string]$Destination,[string[]]$Sources,
-          [ValidateSet('winexe','exe','library')][string]$Target='winexe',[switch]$Automation)
+          [ValidateSet('winexe','exe','library')][string]$Target='winexe',[switch]$Automation,[switch]$ComBinding)
     $targetPath = [IO.Path]::GetFullPath($Destination)
     if ([IO.File]::Exists($targetPath)) { throw "Refusing to overwrite $targetPath" }
     $runtime = Get-RdpFrameworkDirectory
@@ -17,6 +17,7 @@ function New-RdpFrameworkImage {
     if (![IO.File]::Exists($compiler)) { throw "Windows .NET Framework compiler missing: $compiler" }
     $refs = @('mscorlib','System','System.Core','System.Drawing','System.Windows.Forms','System.Runtime.Serialization','System.Xml')
     if ($Automation) { $refs += 'Microsoft.CSharp','WPF\UIAutomationClient','WPF\UIAutomationTypes','WPF\WindowsBase' }
+    elseif ($ComBinding) { $refs += 'Microsoft.CSharp' }
     $build = Join-Path ([IO.Path]::GetDirectoryName($targetPath)) ('compile-'+[guid]::NewGuid().ToString('N'))
     $null = [IO.Directory]::CreateDirectory($build)
     $image = Join-Path $build ([IO.Path]::GetFileName($targetPath))
@@ -49,9 +50,25 @@ function New-RdpFrameworkImage {
     }
 }
 
+function New-RdpStartupTools([string]$Destination) {
+    $shared=[IO.File]::ReadAllText("$PSScriptRoot\StartupFilter.cs")
+    $identity=[IO.File]::ReadAllText("$PSScriptRoot\PicPickStartup.cs")
+    New-RdpFrameworkImage "$Destination\StartupFilter.exe" @(
+        [IO.File]::ReadAllText("$PSScriptRoot\Session.cs")
+        ("#define GENERIC"+[Environment]::NewLine+$identity)
+        $shared
+    )
+    New-RdpFrameworkImage "$Destination\StartupManager.exe" @(
+        ("#define STARTUP_MANAGER"+[Environment]::NewLine+$shared)
+        [IO.File]::ReadAllText("$PSScriptRoot\StartupStore.cs")
+        [IO.File]::ReadAllText("$PSScriptRoot\StartupPolicy.cs")
+        [IO.File]::ReadAllText("$PSScriptRoot\StartupManager.cs")
+    ) -ComBinding
+}
+
 function New-RdpCoreBinary([string]$Destination) {
     . "$PSScriptRoot\Session.ps1"
-    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.2.0")]'
+    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.3.0")]'
     New-RdpFrameworkImage -Destination $Destination -Sources (@($stamp) + @(Get-RdpCoreSources) + @([IO.File]::ReadAllText("$PSScriptRoot\DesktopHost.cs"))) -Target library
 }
 
@@ -292,7 +309,7 @@ function Get-RdpLiveHost([string]$Path,$Record) {
     }
     # Only a live ready viewer is reusable. Pending logoff is irrevocable.
     if ($Record.state -cne 'ready' -or !(Test-RdpHostSignal $Record)) { return }
-    # A v0.3.2 receipt may still be live while an upgrade is waiting.
+    # A v0.3.3 receipt may still be live while an upgrade is waiting.
     if ($null -ne $Record.logonFileTime) {
         try {
             if ($Record.logonFileTime -le 0 -or (Get-RdpChildLogonStamp $Record.session) -ne $Record.logonFileTime) { return }

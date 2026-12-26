@@ -12,12 +12,14 @@
 | `Queue.ps1`、`Session.ps1` | 原调用接口、磁盘格式、项目权限复核和系统调用 |
 | `ExitChoices.ps1` | 一次性退出选择、跨对话提醒和送达确认 |
 | `AutoDesktop.ps1`、`WorkerSupport.ps1` | 连接生命周期、工作进程和产物验证 |
-| `PicPickStartup.cs`、`Set-PicPickStartup.ps1` | 仅在明确启用时构建的登录筛选器及原始入口恢复 |
+| `PicPickStartup.cs`、`Set-PicPickStartup.ps1` | 登录归属复核与旧版 PicPick 恢复支持 |
 | `Get-StartupDiagnostics.ps1` | 只读检查启动来源和受管会话的进程 |
 
 安装和升级时，系统编译器把会话、队列、调度和桌面连接所需的非图形代码编译为 `RdpCore.dll`，普通权限进程按需加载。Viewer.cs 的 ActiveX 连接和登录逻辑只编入桌面宿主，桌面查询无需反复编译。源码回归可在进程内编译。提升权限的临时助手编入所需的会话查询代码，不加载该调度库。
 
 提交与实际派发分别复核桌面归属和快照。原始请求一旦写入，派发回执丢失也不能再次启动同一任务。文件通知仅用于提前唤醒，调度器在锁内重新读取记录。连接期间可查队列，禁止并行创建第二个桌面。跨线程等待不要持有线程绑定的互斥锁。
+
+StartupManager.cs 提供按需界面，StartupStore.cs 和 StartupPolicy.cs 分别负责原始入口、恢复和准入。StartupFilter.cs 只接收已登记入口的内容摘要。回归用内存模拟 Run 项、临时快捷方式和独立的非输入桌面。
 
 ## 打包
 
@@ -32,7 +34,7 @@ $shell = Join-Path $PSHOME 'pwsh.exe'
 if (!(Test-Path -LiteralPath $shell)) { $shell = Join-Path $PSHOME 'powershell.exe' }
 foreach ($name in 'Core','Queue','Worker','Launch','ExitReview','JobProcess','Upgrade','Skill',
     'Registration','Assistance','AutoApproval','AutoDesktop','DesktopHost','DesktopResult','StatusRecovery','ConsoleStartup',
-    'PicPickStartup','StartupDiagnostics') {
+    'PicPickStartup','StartupDiagnostics','StartupPolicy','StartupStore','StartupManagerUI') {
     & $shell -NoProfile -NonInteractive -File ".\tests\Test-$name.ps1"
     if ($LASTEXITCODE) { throw "Failed $name" }
 }

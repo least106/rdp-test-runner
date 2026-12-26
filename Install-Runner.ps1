@@ -57,6 +57,7 @@ New-RunnerDirectory $root @()
 New-RdpCoreBinary (Join-Path $root 'RdpCore.dll')
 New-RdpDesktopBinary (Join-Path $root 'RdpDesktop.exe')
 New-RdpDesktopBinary (Join-Path $root 'RdpCleanup.exe') -ExitReview
+New-RdpStartupTools $root
 New-RunnerDirectory (Join-Path $root 'probe') @()
 foreach ($file in Get-RdpRunnerFiles) {
     [IO.File]::Copy((Join-Path $PSScriptRoot $file), (Join-Path $root $file))

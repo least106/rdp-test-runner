@@ -1,5 +1,5 @@
 #requires -Version 5.1
-# Upgrade stock v0.1.0 through v0.3.1 files. Registration changes require an explicit selection.
+# Upgrade stock v0.1.0 through v0.3.2 files. Registration changes require an explicit selection.
 param([Parameter(Mandatory)][string]$InstallRoot,
     [ValidateSet('Keep','Windowless','Legacy')][string]$WorkerHost='Keep')
 $ErrorActionPreference = 'Stop'
@@ -12,13 +12,18 @@ if ($root -notmatch '^[a-zA-Z]:\\' -or (Get-Item -LiteralPath $root).Attributes 
 $config = Read-RdpJson "$root\runner.json"
 if ($config.version -ne 1 -or $config.stateRoot -ine "$root\state") { throw 'Unexpected installation.' }
 # Normalized hashes of unmodified earlier releases. New files may be absent.
-$currentVersion=[version]'0.3.2.0'
-$coreVersions=@($currentVersion,[version]'0.3.1.0',[version]'0.3.0.0')
+$currentVersion=[version]'0.3.3.0'
+$coreVersions=@($currentVersion,[version]'0.3.2.0',[version]'0.3.1.0',[version]'0.3.0.0')
 $old = [ordered]@{
-    'Set-PicPickStartup.ps1' = @($null)
-    'PicPickStartup.cs' = @($null)
+    'StartupManager.cs' = @($null)
+    'StartupFilter.cs' = @($null)
+    'StartupStore.cs' = @($null)
+    'StartupPolicy.cs' = @($null)
+    'Restore-Startup.cmd' = @($null)
+    'Set-PicPickStartup.ps1' = @('317C0958C02987F1CF8B514FA9DB0DFE08A0A149C7405740DCE3BEF5BD2109BA',$null)
+    'PicPickStartup.cs' = @('CA7735C7CD8CF9037E27682688D5C4C299B90AD59CE87B927BF5479BC9E8A167',$null)
     'Restore-PicPickStartup.cmd' = @($null)
-    'Get-StartupDiagnostics.ps1' = @($null)
+    'Get-StartupDiagnostics.ps1' = @('31DE83EE9446A4D0BC09041A4A6B167B154D362D65A54844AF29AA4C11524B5E',$null)
     'Set-DesktopIdle.ps1' = @($null)
     'Viewer.cs' = @('AE040116EEF1DB1D4286FCEF089F992B39E4D24F506127FEEE3DAAE5CF071AEF',$null)
     'Session.cs' = @($null)
@@ -35,7 +40,7 @@ $old = [ordered]@{
         '44CDF7CF04922AC24F1167FD2E6E8A9740AFF4B132AF691CB0AD8E315ABB718E',
         '5701B9ED93FE7E071D01A29633FAC96BEB43289D56A64D60C8DE261D38E5B014'
     )
-    'Launch.cs' = @('ED7CC6B7204D603A55977E204262778A83A893388C3B688299EECA679E9D5BE3',
+    'Launch.cs' = @('30FCC43E70805CD183963C41857A4E136F6C99ED0BB4B73B9B2D697BAE17CD87','ED7CC6B7204D603A55977E204262778A83A893388C3B688299EECA679E9D5BE3',
         '1F427A425171EFF479E05465054326E0581419C33FAA94A9B89949E1F18D0052',
         '179FFC7D63B2A785A5554854E951207A883CDB28465BAE1F126F0CDBEBF111FC',
         $null,
@@ -43,7 +48,7 @@ $old = [ordered]@{
         '4AD930C1C22215A11E1ED35761029CFC8705B1BAF081B1332C695C4FE1F3F087',
         '9479D8C80AF2A33E80F639B74DBA8B85C172099AE59DFC072F4BEA02B78A48A3'
     )
-    'ExitReview.cs' = @('2EBCF19C81140829E61F6D343731D10AB31256C2755FD75ACD522A5EC1BBB004',
+    'ExitReview.cs' = @('95999F4D5AAB020B453961B16A12869EAD6DCBA66902B87E3C9F47E181183A5B','2EBCF19C81140829E61F6D343731D10AB31256C2755FD75ACD522A5EC1BBB004',
         '46FFBB71231E4C0118E3A823B2B1BE992C73665DFC3B73FFC5AD9E09DACBD75C',
         '221FECE4DC42F1B2631854F513BC8BF765251A8793D4E596B977D3006F53AA08',
         $null,
@@ -83,7 +88,7 @@ $old = [ordered]@{
         '5D02D3B1FF0F50766BB24CA25532BDE2BB65D85980B0DF435C6801AE5A5C583A',
         '9196C1E00C5054D97C38F71A96B992FC9E553AF7C4D26168B31A70F656A3958B'
     )
-    'Common.ps1' = @('3B5330F5F8CE53944F0D36C21595F55748A29F7322F268800C5DFEF2E4171386',
+    'Common.ps1' = @('BF2D8A8FB214D86862AA09260A6E7356891A6CD2F878F5DB700AC97196AEC0EE','3B5330F5F8CE53944F0D36C21595F55748A29F7322F268800C5DFEF2E4171386',
         '494DA374E3694AC48D240B0FC5AA313C341E002247737E1DFB358ED5DE9C5AE1',
         'CBB455E0EB899F907F9EB99EEBCC2AB35E13BB70F8000EAD2627CC2C071CDCB6',
         'ECEDC8A30BDAD7865C081096CEB97D7F3B8830027D8928AF588DE8F21E5C0F5E',
@@ -108,7 +113,7 @@ $old = [ordered]@{
     )
     'Set-ConsoleStartup.ps1' = @($null,'BF1105B725CAC9A4CC35B18BD0A0AA12957DEEDFE8DDF1C1623C86FF350A91E6')
     'Restore-ConsoleStartup.cmd' = @($null,'FDA8C3674ACB221CCC2F6C643F35AEE0C81A0D511D492318770081B0713C8B4A')
-    'HostMain.cs' = @('DD25344DDF2EFED6CE949A3D2C8D68F7D732FFB512C4BD111D3672B967F065CA',
+    'HostMain.cs' = @('8FFC27FF5A1E959C8157573E1365F42D3D60AF2066F0FCF14094D93139391A5C','DD25344DDF2EFED6CE949A3D2C8D68F7D732FFB512C4BD111D3672B967F065CA',
         'E7C7E29DE5ABA3AFF93DFDDB9D0C0364B76BB197FD701D9276E74F532E1F66F4',
         '2728795E98B4F3403553EAD1BAA821170F0BE012F25069B89651DB228A6CB74C',
         '9E8738BD432E79108736EBA40E9C0E7B7837EE8AE47FF8FA3BBD030EAF131697',
@@ -140,7 +145,7 @@ $old = [ordered]@{
         '194F4807F3255907C5FC20DC034A58A2CD569043D617CCF4150F2FCADD52D67E',
         '552F4B951F2AF7887C77F094BD96689320A8BCFF0CA5AADD5ACE457913165C44'
     )
-    'AutoDesktop.ps1' = @('D46C683C8F9F199CB800663ED050455588AD6EA02A1EC4F420225FD93F4DF6DF',
+    'AutoDesktop.ps1' = @('E45522F76437485831D794EE279E5B160C864C5F272074C87877A65556FE5552','D46C683C8F9F199CB800663ED050455588AD6EA02A1EC4F420225FD93F4DF6DF',
         'A6D70B26A55FDFCDD8C72F89C84674214EA2D4C8628885DFDB81FD26F339E5E7',
         'E4E38B8C7D79C19AC7095228AA86C6C6D5B4F279EE2DF29E736D7E499A538584',
         '718B429D74E7E4E97B7FFE480D3A448D4950543F2C8A7431EDAF21F49B99115C',
@@ -198,7 +203,7 @@ $old = [ordered]@{
         '30457894AF1680137060EEDB850A2020848083E7192B53DFC1F7EB09FB612BA4',
         '28400F5837D944CC6C28CF429F9EE8DCCB47FF7AEDD183E30760AA5A45EDDAB2'
     )
-    'Session.ps1' = @('CE8FDD54F38007F50B54929320C45E2AC65236756E4C9F545FEF6FECDA4DE6D6',
+    'Session.ps1' = @('711172408887BFD8107B1E42382A069E2FFE5416B2CABC3513ABE52B143E7F99','CE8FDD54F38007F50B54929320C45E2AC65236756E4C9F545FEF6FECDA4DE6D6',
         '9BF3AA66C2218AF3FF56A427EE70036FC5092273AE233D5F2F505CE12248C71A',
         '2C83A391B1F96D76B1CCB8DB19AAD11002F1310EB5270A352C1FDB0C1A142A47',
         '9C84C3C7145FBDA1E5CE70C41AF373A3D19B579013FADB24E7CCF2C273006F04',
@@ -293,15 +298,26 @@ try {
         throw 'Unexpected existing RdpCore.dll. No files updated.'
     }
     $upgrade = Test-Path -LiteralPath $binary
+    $startupCurrent=$true
+    foreach ($tool in 'StartupManager','StartupFilter') {
+        $file=Join-Path $root "$tool.exe"
+        if (![IO.File]::Exists($file)) { $startupCurrent=$false; continue }
+        if ((Get-Item -LiteralPath $file -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Unexpected link for $tool."
+        }
+        $assembly=[Reflection.AssemblyName]::GetAssemblyName($file)
+        if ($assembly.Name -cne $tool -or $assembly.Version -ne $currentVersion -or
+            ![IO.File]::Exists("$root\$tool.cs")) { throw "Unexpected existing $tool.exe." }
+    }
     if ($upgrade) {
         if ((Get-Item -LiteralPath $binary).Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw 'Linked desktop host. No files updated.'
         }
         $version = [Reflection.AssemblyName]::GetAssemblyName($binary).Version
-        if ($hasCore -and [Reflection.AssemblyName]::GetAssemblyName($core).Version -eq $currentVersion -and !$changes.Count -and $version -eq $currentVersion -and [IO.File]::Exists($review) -and
+        if ($startupCurrent -and $hasCore -and [Reflection.AssemblyName]::GetAssemblyName($core).Version -eq $currentVersion -and !$changes.Count -and $version -eq $currentVersion -and [IO.File]::Exists($review) -and
             [Reflection.AssemblyName]::GetAssemblyName($review).Version -eq $currentVersion) {
             Set-WorkerHost
-            'v0.3.2 already installed.'
+            'v0.3.3 already installed.'
             return
         }
         if (!(Test-StockBinaryVersion $version 1) -or !(Test-Path -LiteralPath (Join-Path $root 'HostMain.cs'))) {
@@ -313,7 +329,7 @@ try {
     $stage=Join-Path $root ('upgrade-'+[guid]::NewGuid().ToString('N'))
     $saved=Join-Path $stage 'original'
     $installed=[Collections.Generic.List[string]]::new()
-    $files=@($changes)+@('RdpCore.dll','RdpCleanup.exe','RdpDesktop.exe')
+    $files=@($changes)+@('RdpCore.dll','RdpCleanup.exe','RdpDesktop.exe','StartupFilter.exe','StartupManager.exe')
     $preserve=$false
     try {
         [void][IO.Directory]::CreateDirectory("$saved\probe")
@@ -321,6 +337,7 @@ try {
         New-RdpCoreBinary "$stage\RdpCore.dll"
         New-RdpDesktopBinary "$stage\RdpDesktop.exe"
         New-RdpDesktopBinary "$stage\RdpCleanup.exe" -ExitReview
+        New-RdpStartupTools $stage
         foreach ($name in $changes) { [IO.File]::Copy("$PSScriptRoot\$name","$stage\$name") }
         if (![IO.Directory]::Exists($probeDir)) { $null=[IO.Directory]::CreateDirectory($probeDir) }
         if (Test-RdpTaskBusy $task) { throw 'Worker became busy before upgrade.' }
@@ -352,5 +369,5 @@ try {
         }
     }
     Set-WorkerHost
-    "v0.3.2 runner ready. Updated $($changes.Count) source file(s) and built the desktop host and optional exit review."
+    "v0.3.3 runner ready. Updated $($changes.Count) source file(s) and built the desktop host and optional exit review."
 } finally { Exit-RdpLifecycle $gate }

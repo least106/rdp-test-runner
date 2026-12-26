@@ -47,11 +47,11 @@ $probeKey = [guid]::NewGuid().ToString('N')
 
 这项配置是可选的。存在该条目时，专用连接进程优先使用它，只接受当前账号和本机子会话。**同一用户身份运行的其他软件也可能读取普通凭据。** 不接受该风险时，保留手动连接方式。要撤销此设置，在凭据管理器中删除该条目。卸载、换机或更改密码后也应检查该条目。
 
-### 启动诊断和 PicPick
+### 自启动管理器
 
-在执行器安装目录运行 `Get-StartupDiagnostics.ps1 -Name picpick,explorer -Json`。只有 `scope=managed` 才有本次登录的进程及工作集观测。来源按文件名匹配，检查 `partialSources`。只有本次登录的 `skipRecorded=true` 能证明跳过了 PicPick 自启动，不能仅凭进程数为零推断。
+启动项由用户本人选择。只读检查可用执行器目录的 `Get-StartupDiagnostics.ps1 -Name picpick,explorer -Json`。仅 `scope=managed` 含本次登录的进程数据。来源按名称匹配，留意 `partialSources`。只有 `skipRecorded=true` 才能确认同名程序至少有一次自启动被跳过。
 
-默认不改变登录项。用户明确要求时才用普通权限运行 `Set-PicPickStartup.ps1 -Action Apply`，只处理已启用的当前用户标准 `PicPick Start` 项。备份保存在 `picpick\original.json`。工作桌面、手动 RDP 和无法核实的连接继续启动 PicPick。检查 `-Action Status`。移动或删除安装目录前先双击 `Restore-PicPickStartup.cmd`，或用 `-Action Restore` 确认返回 `original`。遇到外部修改不要覆盖。
+用户需要调整时，提供安装目录下 `StartupManager.exe` 的路径，由本人核对勾选并保存。AI 不修改名单、不代操作窗口、不绕过受保护行。只支持当前用户的普通 Run 项和标准快捷方式。旧 PicPick 规则仍然有效，可手动恢复后重新勾选。移动或卸载前请本人在管理器里全部恢复，或使用 `Restore-Startup.cmd`。备份留在本机。
 
 ### 可选的启动配置
 
@@ -78,15 +78,15 @@ Set-Location (Join-Path $env:LOCALAPPDATA 'RdpTestRunner')
 
 等所有任务结束、自动桌面释放，关闭退出授权窗口并备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，默认保留原计划任务、项目和历史结果。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.21 及 v0.3.0 升级。
 
-先更新执行器，再替换 Skill。v0.3.2 会在安装目录生成 `RdpCore.dll`。它负责会话筛选、队列和调度。安装后保留现有项目、历史结果、授权及计划任务。旧 PowerShell 窗口如已加载过调度代码，请关闭后用新进程调用。
+先更新执行器，再替换 Skill。v0.3.3 会在安装目录生成 `RdpCore.dll`。它负责会话筛选、队列和调度。安装后保留现有项目、历史结果、授权及计划任务。旧 PowerShell 窗口如已加载过调度代码，请关闭后用新进程调用。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 & .\scripts\runner\Update-Runner.ps1 -InstallRoot $runner
 if (!$?) { throw 'Runner upgrade failed' }
-foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe') {
+foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.2.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.3.0') { throw "Unexpected version of $name" }
 }
 & .\scripts\Invoke-RdpTest.ps1 -Action desktop -InstallRoot $runner
 ~~~

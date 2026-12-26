@@ -19,10 +19,27 @@ function Add-StartupSource($Index,[string]$Image,[string]$Source) {
     if ($Source -notin $Index[$Image]) { $Index[$Image] += $Source }
 }
 
+function Add-ManagedSource($Index,$Source,$Name,$Id) {
+    if ($Id -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid startup reference.' }
+    $file=Get-RdpLocalPath "$PSScriptRoot\startup\$Id.json"
+    if ((Get-Item -LiteralPath $file).Length -gt 1MB -or (Get-FileHash -LiteralPath $file).Hash -ne $Id) {
+        throw 'Cannot verify startup backup.'
+    }
+    $data=Read-RdpJson $file
+    if ($data.Version -ne 1 -or $data.Name -cne $Name -or $data.Source -cne $Source -or
+        $data.Sid -ne (Get-RdpExecutionIdentity).UserSid) { throw 'Changed startup entry.' }
+    $image=Get-StartupImage ('"'+$data.Image+'"')
+    if (!$image) { throw 'Unknown startup image.' }
+    Add-StartupSource $Index $image "filtered$Source"
+    $managedEntries[$Id]=$image
+}
+
 function Add-RunSource($Index,$Source,$Key,$Command) {
     if ($Source -eq 'userRun' -and $Key -eq 'PicPick Start' -and
         $Command -eq ('"' + $PSScriptRoot + '\picpick\PicPickStartup.exe"')) {
         Add-StartupSource $Index 'picpick.exe' 'managedPicPickRun'
+    } elseif ($Source -eq 'userRun' -and $Command -cmatch ('^'+[regex]::Escape('"'+$PSScriptRoot+'\StartupFilter.exe" ')+'([a-f0-9]{64})$')) {
+        Add-ManagedSource $Index 'Run' $Key $Matches[1]
     } else {
         Add-StartupSource $Index (Get-StartupImage $Command) $Source
     }
@@ -50,7 +67,12 @@ function Read-StartupFolder($Index,[Environment+SpecialFolder]$Folder,$Source) {
         if ([IO.Path]::GetExtension($file) -eq '.lnk') {
             if (!$shell) { $shell = New-Object -ComObject WScript.Shell }
             # Open existing links for their direct target only. Never Save or execute a link.
-            $image = $shell.CreateShortcut($file).TargetPath
+            $link = $shell.CreateShortcut($file)
+            $image = $link.TargetPath
+            if ($Source -eq 'userStartup' -and $image -eq "$PSScriptRoot\StartupFilter.exe") {
+                Add-ManagedSource $Index 'Startup' ([IO.Path]::GetFileName($file)) $link.Arguments
+                continue
+            }
         }
         Add-StartupSource $Index (Get-StartupImage ('"'+$image+'"')) $Source
     }
@@ -167,6 +189,22 @@ function Get-StartupSample($Partial) {
             $skip = $receipt.session -eq $before.session -and $receipt.logonFileTime -eq $before.logonFileTime
         }
     } catch { $partial.picPickSkip = $true; $skip = $null }
+    $skips=@{}
+    foreach ($key in $managedEntries.Keys) {
+        $name=$managedEntries[$key]
+        $file="$PSScriptRoot\startup\$key.skip.json"
+        try {
+            $recorded=$false
+            if ([IO.File]::Exists($file)) {
+                $safe=Get-RdpLocalPath $file
+                if ([IO.FileInfo]::new($safe).Length -gt 256) { throw 'Oversize skip receipt.' }
+                $r=Read-RdpJson $safe
+                if (!(Test-IsolatedInteger $r.session) -or !(Test-IsolatedInteger $r.logonFileTime)) { throw 'Invalid skip receipt.' }
+                $recorded=$r.session -eq $before.session -and $r.logonFileTime -eq $before.logonFileTime
+            }
+            if (!$skips.ContainsKey($name) -or $recorded) { $skips[$name]=$recorded }
+        } catch { $Partial.startupSkip=$true; if (!$skips[$name]) { $skips[$name]=$null } }
+    }
     $rows = @(Read-StartupProcesses $before.session $Partial)
     $after = Get-StartupOwner
     if (!$after -or $after.session -ne $before.session -or $after.token -cne $before.token -or
@@ -174,10 +212,11 @@ function Get-StartupSample($Partial) {
         $Partial.desktopChanged = $true
         return
     }
-    [pscustomobject]@{ session=$before.session; rows=$rows; picPickSkipped=$skip }
+    [pscustomobject]@{ session=$before.session; rows=$rows; picPickSkipped=$skip; skips=$skips }
 }
 
 function Get-StartupReport([string[]]$Names) {
+    $managedEntries = @{}
     $index = @{}
     $partial = @{}
     # -File passes comma-separated values as one string.
@@ -211,7 +250,8 @@ function Get-StartupReport([string[]]$Names) {
         [pscustomobject]@{ name=$image
             sources=@(if ($index[$image].Count) { $index[$image] | Sort-Object } else { 'unknown' })
             instances=$(if ($sample) { $rows.Count })
-            skipRecorded=$(if ($image -eq 'picpick.exe' -and $sample) { $sample.picPickSkipped })
+            skipRecorded=$(if ($sample -and $sample.skips.ContainsKey($image)) { $sample.skips[$image] }
+                           elseif ($image -eq 'picpick.exe' -and $sample) { $sample.picPickSkipped })
             workingSetBytes=$(if ($sample) { [long]($rows.bytes | Measure-Object -Sum).Sum })
         }
     }

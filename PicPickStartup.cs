@@ -1,5 +1,5 @@
-// Opt-in per-user startup for PicPick only. Built from trusted installation
-// sources when the user applies the filter. No dependency on an installed DLL.
+// The legacy PicPick launcher and the generic filter share exactly one
+// ownership check. The new filter never embeds an application's command.
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -9,7 +9,9 @@ using System.Runtime.Serialization.Json;
 using System.Security.Principal;
 using System.Threading;
 
-[assembly: System.Reflection.AssemblyVersion("0.3.2.0")]
+#if !GENERIC
+[assembly: System.Reflection.AssemblyVersion("0.3.3.0")]
+#endif
 
 namespace RdpTest {
     [DataContract]
@@ -21,11 +23,15 @@ namespace RdpTest {
         [DataMember] public long logonFileTime { get; set; }
     }
 
-    static class PicPickStartup {
+    static class StartupIdentity {
+#if !GENERIC
         // Replaced with one verified absolute path, never a command or a script.
         const string Application = @"@@PICPICK_EXE@@";
         static readonly string Folder = AppDomain.CurrentDomain.BaseDirectory;
         static readonly string Root = Path.GetDirectoryName(Folder.TrimEnd('\\'));
+#else
+        static readonly string Root = AppDomain.CurrentDomain.BaseDirectory;
+#endif
 
         internal static bool Matches(StartupOwner owner, int id, int console, long logon,
                                      TestSessionInfo[] rows, string sid) {
@@ -66,28 +72,29 @@ namespace RdpTest {
                     !viewer.HasExited && live.WaitOne(0);
             }
         }
-        static void RecordSkip(int id, long logon) {
-            string path = Path.Combine(Folder,"last-skip.json");
-            string temp = Path.Combine(Folder, Guid.NewGuid().ToString("N") + ".tmp");
+        static void RecordSkip(string path, int id, long logon) {
+            string temp = Path.Combine(Path.GetDirectoryName(path), Guid.NewGuid().ToString("N") + ".tmp");
             try {
                 File.WriteAllText(temp,"{\"session\":" + id + ",\"logonFileTime\":" + logon + "}");
                 if (File.Exists(path)) File.Replace(temp,path,null);
                 else File.Move(temp,path);
             } finally { if (File.Exists(temp)) File.Delete(temp); }
         }
-        static bool Skip() {
+        internal static bool Skip(string path, Func<bool> unchanged) {
             int id = Process.GetCurrentProcess().SessionId;
             int console = TestSessionApi.ConsoleSessionId();
             if (id <= 0 || console <= 0 || id == console) return false;
             long logon = TestSessionApi.LogonTime(id);
             var owner = ReadOwner(console);
-            if (owner == null || !Live(owner,id,console,logon)) return false;
-            RecordSkip(id,logon);
+            if (owner == null || owner.session != id || owner.logonFileTime != logon ||
+                !unchanged() || !Live(owner,id,console,logon)) return false;
+            RecordSkip(path,id,logon);
             return true;
         }
+#if !GENERIC
         static int Main(string[] args) {
             if (args.Length != 0) return 2;
-            try { if (Skip()) return 0; }
+            try { if (Skip(Path.Combine(Folder,"last-skip.json"),delegate { return true; })) return 0; }
             catch (Exception) { /* Uncertain ownership or failed diagnostics: keep normal startup. */ }
             try {
                 using (var app = Process.Start(new ProcessStartInfo(Application,"/startup") {
@@ -95,5 +102,6 @@ namespace RdpTest {
                 })) return app == null ? 1 : 0;
             } catch (Exception) { return 1; }
         }
+#endif
     }
 }
