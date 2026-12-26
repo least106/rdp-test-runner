@@ -58,12 +58,17 @@ try {
     'PASS upgrade blocks busy tasks, custom files and live viewers'
     $null = & "$source\Update-Runner.ps1" -InstallRoot $lab
     foreach ($exe in 'RdpDesktop.exe','RdpCleanup.exe','RdpCore.dll') {
-        if ([Reflection.AssemblyName]::GetAssemblyName("$lab\$exe").Version -ne [version]'0.3.0.0') { throw 'Incorrect version.' }
+        if ([Reflection.AssemblyName]::GetAssemblyName("$lab\$exe").Version -ne [version]'0.3.1.0') { throw 'Incorrect version.' }
     }
     if ((Get-FileHash "$lab\probe\Test-Desktop.ps1").Hash -cne (Get-FileHash "$source\probe\Test-Desktop.ps1").Hash) {
         throw 'Probe was not upgraded.'
     }
     'PASS upgrade includes probe, refuses customized probe'
+    $core=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes("$lab\RdpCore.dll"))
+    if (!$core.GetType('RdpTest.PrivateViewer') -or !$core.GetType('RdpTest.DesktopIdle') -or
+        $core.GetType('RdpTest.Viewer') -or $core.GetType('RdpTest.ChildLogin')) { throw 'Unexpected dispatcher components.' }
+    Write-RdpJson "$lab\desktop-idle.json" @{idleSeconds=30}
+    $idleHash=(Get-FileHash "$lab\desktop-idle.json").Hash
     $binary = (Get-FileHash -LiteralPath "$lab\RdpDesktop.exe").Hash
     $null = & "$source\Update-Runner.ps1" -InstallRoot $lab
     if ($configHash -ne (Get-FileHash -LiteralPath "$lab\runner.json").Hash -or
@@ -130,6 +135,9 @@ try {
             throw "Missing or changed source $name"
         }
     }
+    if ((Get-FileHash "$lab\desktop-idle.json").Hash -cne $idleHash -or
+        [IO.File]::Exists("$fresh\desktop-idle.json")) {throw 'Upgrade changed the idle policy.'}
+    'PASS precompiled session code excludes ActiveX and upgrades preserve idle policy'
     'PASS fresh install uses the full allowlist, protected inbox and limited windowless task'
 } finally {
     $resolved = (Get-Item -LiteralPath $lab).FullName

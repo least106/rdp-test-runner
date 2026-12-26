@@ -10,7 +10,7 @@ After registering a project, try this request.
 
 > Use $rdp-test-runner to run smoke for this project on the isolated desktop. Queue it if busy. Report the job ID, result and location of any failure screenshots.
 
-On supported machines the runner can create a desktop on demand, reuse it across jobs and sign out after about a minute of inactivity. You can also specify your own dedicated RDP connection. The runner leaves that connection open.
+On supported machines the runner can create a desktop on demand, reuse it across jobs and sign out after [a configurable idle period](docs/installation.en.md#idle-timeout) (60 seconds by default). You can also specify your own dedicated RDP connection. The runner leaves that connection open.
 
 ## Get started
 

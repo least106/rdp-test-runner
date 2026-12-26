@@ -76,7 +76,7 @@ if (!(Test-Path -LiteralPath $shell)) { throw 'Install PowerShell 7.6 or later.'
 & $shell -NoProfile -NonInteractive -File $entry -Action desktop
 ~~~
 
-v0.3.0 沿用原任务 ID、回执和调用方式。升级时使用[配套更新流程](references/setup.md#升级执行器)，不要为了排查队列错误重新注册任务。先用 `projects` 定位已登记的套件，用 `inspect` 校验快照和权限。两步均不连接。`recommendedMode` 只说明所需的桌面类型。审批与桌面模式分开判断。
+v0.3.1 沿用原任务 ID、回执和调用方式。升级时使用[配套更新流程](references/setup.md#升级执行器)，不要为了排查队列错误重新注册任务。先用 `projects` 定位已登记的套件，用 `inspect` 校验快照和权限。两步均不连接。`recommendedMode` 只说明所需的桌面类型。审批与桌面模式分开判断。
 
 - `unsupported` 或 `reason=elevationRequired` 时停止。报告程序要求管理员权限，建议将一次性准备和日常普通权限测试分开。切换可见会话无法为执行器提权。禁止代点 UAC、使用提权任务、要求降低系统防护或索取密码。
 - `auto` 是默认桌面模式。只在任务范围内操作。只读检查、查询本次结果与核对产物不需要新建授权。
@@ -87,7 +87,7 @@ v0.3.0 沿用原任务 ID、回执和调用方式。升级时使用[配套更新
 - `sessions`、`desktop` 只读。默认只复用 `managed=true` 的专用桌面，或在 `canCreate=true` 时创建。其他客户端的会话即使 `eligible=true` 也可能有人在用。用户明确指定已有专用测试连接时，在探测和运行两步都传 `-SessionId`。不要把 `-ExistingOnly` 当作自动重试。
 - `logonConflicts` 非空时，新登录可能重复启动程序或唤起工作桌面窗口。报告冲突并停止创建。保留用户进程、启动项、任务和系统设置。登录前检查不能识别所有第三方自启动行为。只有仍在运行且设置了“忽略新实例”的任务可以免于重名拦截。用户另行要求调整 FanControl 和 Wallpaper Engine 启动行为时，参阅[可选的启动配置](references/setup.md#可选的启动配置)。普通测试、安装或升级都不运行应用或恢复配置的命令。
 - 自动创建要求同账号、未提权的本地控制台和已启用的 Windows 子会话。失败后停止，绝不回退到调用会话、控制台或会话 0。若系统拒绝自动登录，提示用户查阅[部署与接入](references/setup.md)。不要请求、查看或传递密码，不自动重试登录。
-- `managed=true` 表示本工具维护的专用测试桌面。任务结束后默认空闲 60 秒自动注销，连续任务可复用。仅在用户要求提前释放且所有任务已结束时使用 `-Action release`。禁止手动注销其他连接或按会话号结束进程。
+- `managed=true` 表示本工具维护的专用测试桌面。任务结束后默认空闲 60 秒自动注销，连续任务可复用。仅在用户明确要求时用安装目录的 `Set-DesktopIdle.ps1 -Seconds 15` 修改下一次自动连接的等待时间（15 至 3600 秒，默认 60）。`desktop` 返回 `configuredIdleSeconds` 和当前的 `idleSeconds`。不要为测试临时改变其他项目正在使用的桌面。仅在用户要求提前释放且所有任务已结束时使用 `-Action release`。禁止手动注销其他连接或按会话号结束进程。
 - 只选当前项目已登记的套件。目录中的 `snapshot` 标识已登记版本。验证新代码时按下节处理，运行时用 `-Manifest $manifest` 核对整份快照。不能把旧快照的结果归给新代码。
 - 执行器默认在 `%LOCALAPPDATA%\RdpTestRunner`，也可用 `RDP_TEST_RUNNER_HOME` 或 `-InstallRoot` 指定可信的本机安装目录。缺少执行器、项目或需更换快照时读 [部署与接入](references/setup.md)。注册系统任务、登记或替换可执行内容要有相应授权，不自动改机器设置。
 

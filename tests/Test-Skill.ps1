@@ -29,7 +29,7 @@ try {
     $kit = "$root\portable\rdp-test-runner"
     $entry = "$kit\scripts\Invoke-RdpTest.ps1"
     $all = @(Get-ChildItem -LiteralPath "$root\portable" -Recurse -File -Force)
-    Require ($all.Count -eq 30 -and (Test-Path -LiteralPath "$kit\scripts\runner\Dispatch.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\Launch.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\Queue.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Set-AutoApproval.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Install-Runner.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\ExitReview.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\ProcessActivity.cs")) 'Unexpected kit contents.'
+    Require ($all.Count -eq 32 -and (Test-Path -LiteralPath "$kit\scripts\runner\Viewer.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\Set-DesktopIdle.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Dispatch.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\Launch.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\Queue.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Set-AutoApproval.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Install-Runner.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\ExitReview.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\ProcessActivity.cs")) 'Unexpected kit contents.'
     foreach ($file in $all) {
         $relative = $file.FullName.Substring($kit.Length + 1)
         Require (($relative -ceq 'LICENSE' -or $relative -ceq 'scripts\runner\Restore-ConsoleStartup.cmd' -or $file.Extension -in '.md','.yaml','.ps1','.cs') -and

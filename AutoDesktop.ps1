@@ -51,14 +51,14 @@ function New-RdpFrameworkImage {
 
 function New-RdpCoreBinary([string]$Destination) {
     . "$PSScriptRoot\Session.ps1"
-    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.0.0")]'
-    New-RdpFrameworkImage -Destination $Destination -Sources (@($stamp) + @(Get-RdpCoreSources)) -Target library
+    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.1.0")]'
+    New-RdpFrameworkImage -Destination $Destination -Sources (@($stamp) + @(Get-RdpCoreSources) + @([IO.File]::ReadAllText("$PSScriptRoot\DesktopHost.cs"))) -Target library
 }
 
 function New-RdpDesktopBinary([string]$Destination,[switch]$ExitReview,[string]$LaunchPlan) {
     . "$PSScriptRoot\Session.ps1"
     if ($LaunchPlan -and ($ExitReview -or $LaunchPlan -cnotmatch '\A[A-Za-z0-9+/]+=*\z')) { throw 'Invalid launch payload.' }
-    $files = if ($LaunchPlan) { 'ProcessActivity.cs','Launch.cs' } elseif ($ExitReview) { 'ProcessActivity.cs','ExitReview.cs' } else { 'DesktopHost.cs','HostMain.cs' }
+    $files = if ($LaunchPlan) { 'ProcessActivity.cs','Launch.cs' } elseif ($ExitReview) { 'ProcessActivity.cs','ExitReview.cs' } else { 'DesktopHost.cs','Viewer.cs','HostMain.cs' }
     $sources = [string[]]@((Get-IsolatedTestSessionSource); foreach ($file in $files) { [IO.File]::ReadAllText("$PSScriptRoot\$file").Replace('@@LAUNCH_PLAN@@',$LaunchPlan) })
     New-RdpFrameworkImage $Destination $sources -Automation:([bool]$LaunchPlan)
 }
@@ -239,8 +239,14 @@ function Get-RdpTask($Config,[string]$Root=$PSScriptRoot) {
 
 function Initialize-RdpHost {
     if (!('RdpTest.ChildSession' -as [type])) {
-        $refs = if ($PSEdition -eq 'Core') { Get-RdpCoreReferences } else { 'System.Windows.Forms','System.Drawing','System.Core' }
-        Add-Type -Path "$PSScriptRoot\DesktopHost.cs" -ReferencedAssemblies $refs
+        # Installed commands share the precompiled session code. Only the viewer loads ActiveX.
+        if ([IO.File]::Exists("$PSScriptRoot\RdpCore.dll")) {
+            . "$PSScriptRoot\Session.ps1"
+            Initialize-IsolatedTestSessionApi
+            if (!('RdpTest.ChildSession' -as [type])) { throw 'Update the installed core in a new process.' }
+        } else {
+            Add-Type -Path "$PSScriptRoot\DesktopHost.cs" -ErrorAction Stop
+        }
     }
 }
 
@@ -261,9 +267,14 @@ function Get-RdpHostPath($Config, $Identity) {
     Join-Path $Config.stateRoot "desktops\host-$($Identity.Session).json"
 }
 
+function Read-RdpHostReceipt([string]$Path) {
+    Initialize-RdpHost
+    ConvertFrom-RdpJson ([RdpTest.HostReceipt]::Read($Path))
+}
+
 function Get-RdpLiveHost([string]$Path) {
     if (![IO.File]::Exists($Path)) { return }
-    $record = Read-RdpJson $Path
+    $record = Read-RdpHostReceipt $Path
     if ($record.state -cne 'ready' -or $record.token -cnotmatch '^[a-f0-9]{32}$') { return }
     # A disk record alone is never ownership. The live viewer holds this event.
     $signal = $null
@@ -345,10 +356,17 @@ function Get-RdpDesktopInfo($Config, $Identity) {
     $owned = $null -ne $live -and $id -gt 0 -and $live.session -eq $id -and $Config.targetSid -eq $Identity.UserSid
     $vacant = $enabled -and ($id -eq -1 -or $reserved) -and !$live -and (Test-RdpAutoOrigin $Config $Identity)
     $conflicts = @(if ($vacant) { Get-RdpLogonConflicts $Identity | Sort-Object -Unique })
+    # A broken next-login policy must not block status or release of a live desktop.
+    $configured = $null
+    $idleError = $null
+    try { $configured = [RdpTest.DesktopIdle]::Read($PSScriptRoot) }
+    catch { $idleError = $_.Exception.GetBaseException().Message }
     [pscustomobject]@{enabled=$enabled; originSessionId=$Identity.Session; childSessionId=$id; reserved=$reserved; managed=$owned
         viewerPid=$(if ($owned) { $live.viewerPid } else { $null }); shell=$(if ($owned) { $live.shell } else { $null })
         idleSeconds=$(if ($owned) { $live.idleSeconds } else { $null }); logonConflicts=$conflicts
-        canCreate=($vacant -and !$conflicts.Count)}
+        configuredIdleSeconds=$configured; idleConfigError=$idleError
+        diagnostics=$(if ($owned) { $live | Select-Object shellEvidence,shellRequested,initialProgram,loginMs,shellWaitMs,persistentCacheBefore,persistentCache,frameBufferRequested } else { $null })
+        canCreate=($vacant -and !$conflicts.Count -and !$idleError)}
 }
 
 function Start-RdpPrivateViewer($Config, $Identity, [switch]$Check, [string]$CheckRoot) {
@@ -362,11 +380,14 @@ function Start-RdpPrivateViewer($Config, $Identity, [switch]$Check, [string]$Che
         while ($timer.Elapsed.TotalSeconds -lt 45) {
             $ended = $process.Exited
             if ([IO.File]::Exists($path)) {
-                $state = Read-RdpJson $path
+                $state = Read-RdpHostReceipt $path
                 if ($state.token -ceq $nonce) {
                     if ($state.state -ceq 'error') { throw "Private viewer failed: $($state.error)" }
                     if ($Check -and $state.state -ceq 'checked' -and $ended) { return $state }
-                    if (!$Check -and $state.state -ceq 'ready' -and !$ended -and (Get-RdpLiveHost $path)) { return $state }
+                    if (!$Check -and $state.state -ceq 'ready' -and !$ended) {
+                        $live = Get-RdpLiveHost $path
+                        if ($live -and $live.token -ceq $nonce) { return $live }
+                    }
                 }
             }
             if ($ended) { throw 'Private viewer exited before connection. Check the Windows .NET Framework and RDP control.' }
@@ -399,6 +420,7 @@ function Get-RdpSubmissionTarget($Config,$Identity,$Selection,[bool]$ExistingOnl
         if ($info.logonConflicts.Count) {
             throw "New login blocked to protect the console. Potential startup conflicts: $($info.logonConflicts -join ', '). Use a dedicated existing test desktop."
         }
+        if ($info.idleConfigError) { throw $info.idleConfigError }
         if (!$info.canCreate) {
             throw "No safe automatic desktop (enabled=$($info.enabled), child=$($info.childSessionId)). Use an active independent RDP or check child-session support and the console identity."
         }
@@ -446,7 +468,7 @@ function Stop-RdpManagedDesktop($Config,$Identity,$Task) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
         Start-Sleep -Milliseconds 200
-        $last = Read-RdpJson $path
+        $last = Read-RdpHostReceipt $path
         if ($last.token -cne $live.token) { throw 'Desktop owner changed during release.' }
         if ($last.state -eq 'released') { return [pscustomobject]@{released=$true;session=$live.session} }
         if ($last.state -eq 'error') { throw $last.error }

@@ -32,9 +32,23 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 
 From a source checkout, you can instead use `$kit = .\Install-Skill.ps1`. This bundles the deployment scripts as well as the Skill. An empty session list is fine when automatic creation is available. The Skill refuses the calling desktop, the console and session 0.
 
+## Idle timeout
+
+Managed desktops sign out after 60 idle seconds by default. Choose a whole number from 15 to 3600 for the next managed connection. Existing desktops and manual RDP connections keep their current behavior.
+
+~~~powershell
+$runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
+& "$runner\Set-DesktopIdle.ps1"             # Inspect the next connection
+& "$runner\Set-DesktopIdle.ps1" -Seconds 15 # Pass 60 to restore the default
+~~~
+
+`-Action desktop` shows `configuredIdleSeconds` for the next connection and `idleSeconds` for the current managed desktop. Invalid `desktop-idle.json` blocks new logins until corrected. Run the setter again to repair it. Active jobs keep the desktop alive. Allow extra time for Windows to sign out.
+
+Only managed connections request the minimal shell. `diagnostics.shellEvidence` reports a handshake, detected Explorer or timeout. The viewer attempts to disable persistent bitmap caching and share the local frame buffer. Client settings alone do not establish the actual graphics memory cost.
+
 ## Upgrade
 
-For stock v0.1.0 or v0.2.0 through v0.2.21, wait for all jobs to finish and the managed desktop to close. Close any cleanup window and back up local settings. Extract the verified ZIP to a fresh directory. Open PowerShell inside the extracted `rdp-test-runner` folder. Set `$runner` to your existing worker directory if you used a custom path.
+For stock v0.1.0, v0.2.0 through v0.2.21, or v0.3.0, wait for all jobs to finish and the managed desktop to close. Close any cleanup window and back up local settings. Extract the verified ZIP to a fresh directory. Open PowerShell inside the extracted `rdp-test-runner` folder. Set `$runner` to your existing worker directory if you used a custom path.
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -42,7 +56,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.0.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.1.0') { throw "Unexpected version of $name" }
 }
 ~~~
 
@@ -71,7 +85,7 @@ Expect `passed` and exit code 0 for the probe. A new project list is empty. If s
 - Before a new login, the runner compares console processes to visible interactive logon task actions outside the Microsoft folder and checks for Wallpaper Engine in the current user's Run key. An IgnoreNew task is exempt only while the scheduler reports a live running instance. Other matches appear under `logonConflicts` and block creation. Name matches can give false positives. Services, group tasks, indirect launches and changes after the check may be missed. Ordinary testing never changes startup settings.
 - Optional local setup for machines running both FanControl and Wallpaper Engine is documented in [setup](../skills/rdp-test-runner/references/setup.md#可选的启动配置). Run `Set-ConsoleStartup.ps1 -Action Preview` first. Back up with `-Action Backup`. Only the operator can use `-Action Apply` as the same administrator. It preserves the original fan action and 30-second delay and moves the wallpaper Run value to a limited task. Both use a console sign-in event filter for LOCAL or its Simplified Chinese equivalent. Manual RDP also skips them. Verify both at the next physical login. Use `Restore-ConsoleStartup.cmd` to undo the change before uninstalling.
 - Installation builds a small local .NET Framework viewer on a non-input Win32 desktop. `desktop` reports its `viewerPid` and `shell`. Windows may ignore the per-connection start program. With `system`, Explorer and its startup apps may still run. Even with `minimal`, scheduled logon tasks can fire. Test programs run in a separate RDP session.
-- After the last job, a managed child logs off after about 60 seconds of inactivity. Use `-Action release` for early cleanup. Keep unsaved work out of that desktop. Existing external sessions are left connected. Their clients control pointer synchronization.
+- After the last job, a managed child logs off after the configured idle period. Use `-Action release` for early cleanup. Keep unsaved work out of that desktop. Existing external sessions are left connected. Their clients control pointer synchronization.
 - If single sign-on fails with error 2055 or login times out, check the local policy. If permitted, use **Control Panel → Credential Manager → Windows Credentials → Add a generic credential**. Enter `rdp-test-runner/localhost` as the address, the exact output of `whoami` as the username, and the Windows account password in that local dialog. A PIN will not work. The local child viewer uses this optional entry only for the current account. Other software running as the same user may read a generic credential. Delete the entry in Credential Manager to revoke it. Never put secrets into chats, command lines, manifests or logs.
 
 Each worker serializes access to the test desktop across installations. To coordinate with another tool using exclusive file locking, pass its existing local `.lock` file to `-SharedLockFile` during installation. The worker opens it read-only and exclusively for the job. A missing or inaccessible file blocks execution.

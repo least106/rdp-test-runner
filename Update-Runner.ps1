@@ -1,5 +1,5 @@
 #requires -Version 5.1
-# Upgrade stock v0.1.0 through v0.2.21 files. Registration changes require an explicit selection.
+# Upgrade stock v0.1.0 through v0.3.0 files. Registration changes require an explicit selection.
 param([Parameter(Mandatory)][string]$InstallRoot,
     [ValidateSet('Keep','Windowless','Legacy')][string]$WorkerHost='Keep')
 $ErrorActionPreference = 'Stop'
@@ -12,8 +12,11 @@ if ($root -notmatch '^[a-zA-Z]:\\' -or (Get-Item -LiteralPath $root).Attributes 
 $config = Read-RdpJson "$root\runner.json"
 if ($config.version -ne 1 -or $config.stateRoot -ine "$root\state") { throw 'Unexpected installation.' }
 # Normalized hashes of unmodified earlier releases. New files may be absent.
-$currentVersion=[version]'0.3.0.0'
+$currentVersion=[version]'0.3.1.0'
+$priorCoreVersion=[version]'0.3.0.0'
 $old = [ordered]@{
+    'Set-DesktopIdle.ps1' = @($null)
+    'Viewer.cs' = @($null)
     'Session.cs' = @($null)
     'Queue.cs' = @($null)
     'Dispatch.cs' = @($null)
@@ -29,6 +32,7 @@ $old = [ordered]@{
         '5701B9ED93FE7E071D01A29633FAC96BEB43289D56A64D60C8DE261D38E5B014'
     )
     'Launch.cs' = @(
+        '1F427A425171EFF479E05465054326E0581419C33FAA94A9B89949E1F18D0052',
         '179FFC7D63B2A785A5554854E951207A883CDB28465BAE1F126F0CDBEBF111FC',
         $null,
         'FDF1940562944D98B35514954FE518C697F1FA363CB7A6E432C45877DE7EC17E',
@@ -36,6 +40,7 @@ $old = [ordered]@{
         '9479D8C80AF2A33E80F639B74DBA8B85C172099AE59DFC072F4BEA02B78A48A3'
     )
     'ExitReview.cs' = @(
+        '46FFBB71231E4C0118E3A823B2B1BE992C73665DFC3B73FFC5AD9E09DACBD75C',
         '221FECE4DC42F1B2631854F513BC8BF765251A8793D4E596B977D3006F53AA08',
         $null,
         'DD413BD0257662139E990AAC08C3F22EBBB24A3C04F731403BABBD4DC3A30A6A',
@@ -75,6 +80,7 @@ $old = [ordered]@{
         '9196C1E00C5054D97C38F71A96B992FC9E553AF7C4D26168B31A70F656A3958B'
     )
     'Common.ps1' = @(
+        '494DA374E3694AC48D240B0FC5AA313C341E002247737E1DFB358ED5DE9C5AE1',
         'CBB455E0EB899F907F9EB99EEBCC2AB35E13BB70F8000EAD2627CC2C071CDCB6',
         'ECEDC8A30BDAD7865C081096CEB97D7F3B8830027D8928AF588DE8F21E5C0F5E',
         'FC25381834E7FCE865088CDA1B7F84147328CD798AB520CB69BC513BB202348F',
@@ -99,6 +105,7 @@ $old = [ordered]@{
     'Set-ConsoleStartup.ps1' = @($null,'BF1105B725CAC9A4CC35B18BD0A0AA12957DEEDFE8DDF1C1623C86FF350A91E6')
     'Restore-ConsoleStartup.cmd' = @($null,'FDA8C3674ACB221CCC2F6C643F35AEE0C81A0D511D492318770081B0713C8B4A')
     'HostMain.cs' = @(
+        'E7C7E29DE5ABA3AFF93DFDDB9D0C0364B76BB197FD701D9276E74F532E1F66F4',
         '2728795E98B4F3403553EAD1BAA821170F0BE012F25069B89651DB228A6CB74C',
         '9E8738BD432E79108736EBA40E9C0E7B7837EE8AE47FF8FA3BBD030EAF131697',
         $null,
@@ -124,11 +131,13 @@ $old = [ordered]@{
         '5C1C6B375A48B9261FB1AE7E3ECCBE55ADF18F9E593CF8015FF8E78B44BA966D'
     )
     'DesktopHost.cs' = @(
+        'AA2EFEB9CFA6A4C0F8BD19C9A5D3EEB99B540CB6C258DB91F72E27637E30E9C8',
         $null,
         '194F4807F3255907C5FC20DC034A58A2CD569043D617CCF4150F2FCADD52D67E',
         '552F4B951F2AF7887C77F094BD96689320A8BCFF0CA5AADD5ACE457913165C44'
     )
     'AutoDesktop.ps1' = @(
+        'A6D70B26A55FDFCDD8C72F89C84674214EA2D4C8628885DFDB81FD26F339E5E7',
         'E4E38B8C7D79C19AC7095228AA86C6C6D5B4F279EE2DF29E736D7E499A538584',
         '718B429D74E7E4E97B7FFE480D3A448D4950543F2C8A7431EDAF21F49B99115C',
         $null,
@@ -186,6 +195,7 @@ $old = [ordered]@{
         '28400F5837D944CC6C28CF429F9EE8DCCB47FF7AEDD183E30760AA5A45EDDAB2'
     )
     'Session.ps1' = @(
+        '9BF3AA66C2218AF3FF56A427EE70036FC5092273AE233D5F2F505CE12248C71A',
         '2C83A391B1F96D76B1CCB8DB19AAD11002F1310EB5270A352C1FDB0C1A142A47',
         '9C84C3C7145FBDA1E5CE70C41AF373A3D19B579013FADB24E7CCF2C273006F04',
         '6F3C7578930C9777F5DE008DE024354BAF412876B643851A42F834C99A9A6F15',
@@ -205,7 +215,7 @@ function Get-NormalizedHash([string]$Path) {
     finally { $hash.Dispose() }
 }
 function Test-StockBinaryVersion([version]$Version,[int]$MinimumBuild) {
-    if ($Version -eq $currentVersion) { return $true }
+    if ($Version -in $currentVersion,$priorCoreVersion) { return $true }
     $Version.Major -eq 0 -and $Version.Minor -eq 2 -and $Version.Build -ge $MinimumBuild -and
         $Version.Revision -eq 0 -and $Version -le [version]'0.2.21.0'
 }
@@ -274,7 +284,7 @@ try {
     $core = Join-Path $root 'RdpCore.dll'
     $hasCore = Test-Path -LiteralPath $core
     if ($hasCore -and (((Get-Item -LiteralPath $core -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-        [Reflection.AssemblyName]::GetAssemblyName($core).Version -ne $currentVersion -or
+        [Reflection.AssemblyName]::GetAssemblyName($core).Version -notin $currentVersion,$priorCoreVersion -or
         [Reflection.AssemblyName]::GetAssemblyName($core).Name -cne 'RdpCore')) {
         throw 'Unexpected existing RdpCore.dll. No files updated.'
     }
@@ -284,10 +294,10 @@ try {
             throw 'Linked desktop host. No files updated.'
         }
         $version = [Reflection.AssemblyName]::GetAssemblyName($binary).Version
-        if ($hasCore -and !$changes.Count -and $version -eq $currentVersion -and [IO.File]::Exists($review) -and
+        if ($hasCore -and [Reflection.AssemblyName]::GetAssemblyName($core).Version -eq $currentVersion -and !$changes.Count -and $version -eq $currentVersion -and [IO.File]::Exists($review) -and
             [Reflection.AssemblyName]::GetAssemblyName($review).Version -eq $currentVersion) {
             Set-WorkerHost
-            'v0.3.0 already installed.'
+            'v0.3.1 already installed.'
             return
         }
         if (!(Test-StockBinaryVersion $version 1) -or !(Test-Path -LiteralPath (Join-Path $root 'HostMain.cs'))) {
@@ -338,5 +348,5 @@ try {
         }
     }
     Set-WorkerHost
-    "v0.3.0 runner ready. Updated $($changes.Count) source file(s) and built the desktop host and optional exit review."
+    "v0.3.1 runner ready. Updated $($changes.Count) source file(s) and built the desktop host and optional exit review."
 } finally { Exit-RdpLifecycle $gate }

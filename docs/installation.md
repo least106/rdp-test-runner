@@ -63,9 +63,23 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
 外部连接请明确指定已确认的专用会话号。自动登录可能触发已有登录项。遇到冲突先查看[登录检查与启动配置](../skills/rdp-test-runner/references/setup.md#自动桌面的前提)。不要在聊天、命令行或日志中提供密码。
 
+## 空闲释放
+
+默认空闲 60 秒后自动注销。可按安装目录设置 15 至 3600 的整数秒数。连续测试可保留默认值，想尽快回收内存可设为 15 秒。设置只在下次自动创建时读取，已连接的桌面和手动 RDP 保持原状。
+
+~~~powershell
+$runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
+& "$runner\Set-DesktopIdle.ps1"             # 查询
+& "$runner\Set-DesktopIdle.ps1" -Seconds 15 # 改为 15 秒，传 60 恢复默认
+~~~
+
+`-Action desktop` 的 `configuredIdleSeconds` 表示下次新建值，`idleSeconds` 表示当前受管桌面的值。配置文件 `desktop-idle.json` 无效会阻止新建，可重新设置修复。等待期间有任务会继续保留桌面，Windows 注销另需时间。不要在自动桌面保存未完成的工作。
+
+仅对自动连接请求精简外壳。`shell=minimal` 表示专用外壳已响应。若 Windows 启动了资源管理器，`shell=system` 会保留它和原有策略。`diagnostics.shellEvidence` 区分已确认的外壳与等待超时。连接器尝试关闭持久位图缓存并共享本地帧缓冲，`diagnostics` 反映客户端设置，实际内存占用以测量为准。
+
 ## 升级
 
-支持未定制的 v0.1.0 和 v0.2.0 至 v0.2.21。等任务结束、自动桌面释放，关闭退出授权窗口并备份本地配置。把校验过的 ZIP 解压到新的空目录，在新解压的 `rdp-test-runner` 目录打开 PowerShell，先用 `$PSVersionTable.PSVersion` 确认调用端版本。自定义安装请将 `$runner` 改为原执行器目录。
+支持未定制的 v0.1.0 和 v0.2.0 至 v0.2.21 及 v0.3.0。等任务结束、自动桌面释放，关闭退出授权窗口并备份本地配置。把校验过的 ZIP 解压到新的空目录，在新解压的 `rdp-test-runner` 目录打开 PowerShell，先用 `$PSVersionTable.PSVersion` 确认调用端版本。自定义安装请将 `$runner` 改为原执行器目录。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -73,11 +87,11 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.0.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.1.0') { throw "Unexpected version of $name" }
 }
 ~~~
 
-三项版本均应为 `0.3.0.0`。将旧 Skill 备份到技能目录以外，把新解压的 `rdp-test-runner` 放到原位置。使用新 PowerShell 进程和新的 Codex 对话。无需重新登记项目或重建计划任务。升级脚本先检查原文件，遇到自定义修改会停止。若报告回滚未完成，保留提示中的备份目录，核对后再继续。
+三项版本均应为 `0.3.1.0`。将旧 Skill 备份到技能目录以外，把新解压的 `rdp-test-runner` 放到原位置。使用新 PowerShell 进程和新的 Codex 对话。无需重新登记项目或重建计划任务。升级脚本先检查原文件，遇到自定义修改会停止。若报告回滚未完成，保留提示中的备份目录，核对后再继续。
 
 ### 无控制台执行器
 

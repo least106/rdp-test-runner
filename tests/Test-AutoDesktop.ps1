@@ -32,6 +32,41 @@ $rows = @((Row 1 2))
 Require (!(Test-RdpAutoOrigin $config $caller)) 'Nested RDP was accepted.'
 'PASS automatic startup requires an active matching non-elevated console identity'
 
+# Use an isolated installation. No viewer, Task Scheduler or system setting is involved.
+$site = $config.stateRoot
+$null = [IO.Directory]::CreateDirectory($site)
+$sources = 'Common.ps1','AutoDesktop.ps1','DesktopHost.cs','Set-DesktopIdle.ps1'
+$policy = "$site\desktop-idle.json"
+$tool = "$site\Set-DesktopIdle.ps1"
+try {
+    foreach ($name in $sources) { [IO.File]::Copy("$root\$name","$site\$name") }
+    Write-RdpJson "$site\runner.json" @{version=1;stateRoot="$site\state"}
+    $original = [IO.File]::ReadAllText("$site\runner.json")
+    $show = & $tool | ConvertFrom-Json
+    Require ($show.configuredIdleSeconds -eq 60 -and ![IO.File]::Exists($policy)) 'Read changed the default.'
+    foreach ($seconds in 15,3600,30) {
+        $answer = & $tool -Seconds $seconds | ConvertFrom-Json
+        Require ($answer.configuredIdleSeconds -eq $seconds -and $answer.appliesTo -ceq 'nextManagedDesktop') 'Policy write failed.'
+    }
+    foreach ($bad in '0','14','3601','-20','30.2','+60','60s') {
+        Reject { & $tool -Seconds $bad } '*'
+        Require ([RdpTest.DesktopIdle]::Read($site) -eq 30) 'Rejected input changed the policy.'
+    }
+    Require ($original -ceq [IO.File]::ReadAllText("$site\runner.json")) 'Installation settings changed.'
+    'PASS idle policy defaults to 60, updates within bounds and leaves runner.json intact'
+    foreach ($raw in '{}','{"idleSeconds":14}','{"idleSeconds":3601}','{"idleSeconds":"15"}',
+        '{"idleSeconds":1.5}','{"idleSeconds":15,"idleSeconds":60}','{"idleSeconds":15,"extra":0}',(' '*257)) {
+        [IO.File]::WriteAllText($policy,$raw)
+        Reject { [RdpTest.DesktopIdle]::Read($site) } '*desktop-idle.json*'
+    }
+    $null = & $tool -Seconds 60
+    Require ([RdpTest.DesktopIdle]::Read($site) -eq 60) 'Could not repair a malformed policy.'
+    'PASS malformed, duplicate, oversized and out-of-range policy files cannot shorten a lease'
+} finally {
+    foreach ($name in $sources + @('runner.json','desktop-idle.json')) { [IO.File]::Delete("$site\$name") }
+    [IO.Directory]::Delete($site)
+}
+
 $action = @{Type=0;Path='"C:\Example Apps\FanControl.exe"'}
 $trigger = @{Type=9;Enabled=$true;UserId=''}
 $definition = @{Principal=@{LogonType=3};Triggers=@($trigger);Actions=@($action)}
@@ -154,6 +189,34 @@ $stubTask = [pscustomobject]@{State=4}
 $stop = $null
 try {
     Write-RdpJson $path @{state='ready';session=9;token=$nonce}
+    # A reader can race an atomic replace. Never retry dispatch or accept a stale receipt.
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Threading;
+public static class ReceiptLock {
+    public static Thread Hold(string path) {
+        var handle = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var thread = new Thread(new ThreadStart(delegate { Thread.Sleep(80); handle.Dispose(); }));
+        thread.Start();
+        return thread;
+    }
+}
+'@
+    $lockThread = [ReceiptLock]::Hold($path)
+    try {
+        $read = Read-RdpHostReceipt $path
+        Require ($read.token -ceq $nonce -and $read.state -ceq 'ready') 'Transient receipt lock lost a valid host.'
+    } finally { $lockThread.Join() }
+    $lockHandle = [IO.File]::Open($path,'Open','ReadWrite','None')
+    try {
+        $refused = $false
+        try { $null = Read-RdpHostReceipt $path }
+        catch { $refused = ($_.Exception.GetBaseException().HResult -band 65535) -eq 32 }
+        Require $refused 'A persistent lock did not preserve the Windows sharing error.'
+    } finally { $lockHandle.Dispose() }
+    'PASS viewer receipt tolerates a transient lock and reports a persistent one'
+
     $answer = Stop-RdpManagedDesktop $config $caller $stubTask
     Require (!$answer.released -and $answer.reason -eq 'unmanaged') 'Stale receipt authorized release.'
     $stop = [Threading.EventWaitHandle]::new($false,'ManualReset',"Local\RdpTestRunner.Stop.$nonce")

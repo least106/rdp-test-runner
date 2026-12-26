@@ -11,7 +11,7 @@ using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("0.3.0.0")]
+[assembly: AssemblyVersion("0.3.1.0")]
 
 namespace RdpTest {
     [DataContract]
@@ -31,8 +31,12 @@ namespace RdpTest {
         [DataMember] public string error {get;set;}
         [DataMember] public int session = -1;
         [DataMember] public int viewerPid = Process.GetCurrentProcess().Id;
-        [DataMember] public int idleSeconds = 60;
+        [DataMember] public int idleSeconds = DesktopIdle.DefaultSeconds;
         [DataMember] public string shell = "pending";
+        [DataMember] public string shellEvidence, initialProgram;
+        [DataMember] public bool shellRequested;
+        [DataMember] public bool? persistentCacheBefore, persistentCache, frameBufferRequested;
+        [DataMember] public long loginMs, shellWaitMs;
 
         public void Publish(string path, string status) {
             state = status;
@@ -40,8 +44,7 @@ namespace RdpTest {
             try {
                 using (var writer = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     new DataContractJsonSerializer(typeof(Receipt)).WriteObject(writer, this);
-                if (File.Exists(path)) File.Replace(temp, path, null);
-                else File.Move(temp, path);
+                HostReceipt.Publish(temp, path);
             } finally { if (File.Exists(temp)) File.Delete(temp); }
         }
     }
@@ -69,6 +72,20 @@ namespace RdpTest {
                 }
             }
             return 0;
+        }
+        // The connection is already owned. This signal only shortens the startup
+        // wait. Never treat a process on another desktop as our shell.
+        internal static bool HasExplorer(int session) {
+            string expected = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+            bool found = false;
+            foreach (var p in Process.GetProcessesByName("explorer")) using (p) {
+                try {
+                    if (p.SessionId == session && String.Equals(p.MainModule.FileName, expected, StringComparison.OrdinalIgnoreCase))
+                        found = true;
+                } catch (InvalidOperationException) { } // May have exited.
+                  catch (System.ComponentModel.Win32Exception) { } // No evidence. Keep waiting.
+            }
+            return found;
         }
         public static bool Ready(string token, int session) {
             EventWaitHandle signal;
@@ -139,6 +156,8 @@ namespace RdpTest {
                     if (Eligible(id, false)) {
                         viewer.Claim(id);
                         report.session = id;
+                        report.loginMs = clock.ElapsedMilliseconds;
+                        report.initialProgram = ChildSession.InitialProgram(id, TestShell.Command(report.token));
                         return;
                     }
                 }
@@ -188,11 +207,23 @@ namespace RdpTest {
         }
         void MonitorJobs(Mutex gate) {
             var startup = Stopwatch.StartNew();
+            // A client can accept StartProgram even when Windows starts Explorer.
+            // Keep the bounded fallback for a slow or unobservable shell.
+            bool explorer = false;
+            long checkAt = 0;
             while (!TestShell.Ready(report.token,report.session) && startup.ElapsedMilliseconds < 2500) {
                 viewer.Pump();
-                Thread.Sleep(50);
+                if (startup.ElapsedMilliseconds >= checkAt) {
+                    explorer = TestShell.HasExplorer(report.session);
+                    if (explorer) break;
+                    checkAt = startup.ElapsedMilliseconds + 150;
+                }
+                Thread.Sleep(40);
             }
-            report.shell = TestShell.Ready(report.token,report.session) ? "minimal" : "system";
+            bool minimal = TestShell.Ready(report.token,report.session);
+            report.shell = minimal ? "minimal" : "system";
+            report.shellEvidence = minimal ? "handshake" : explorer ? "explorer" : "timeout";
+            report.shellWaitMs = startup.ElapsedMilliseconds;
             report.Publish(path,"ready");
             var idle = Stopwatch.StartNew();
             var poll = Stopwatch.StartNew();
@@ -218,7 +249,12 @@ namespace RdpTest {
             PrivateViewer.Check(token);
             try {
                 if (!checkOnly) Prepare();
+                report.idleSeconds = DesktopIdle.Read(directory);
                 using (viewer = new Viewer(token,TestShell.Command(token))) {
+                    report.shellRequested = viewer.ShellRequested;
+                    report.persistentCacheBefore = viewer.PersistentCacheBefore;
+                    report.persistentCache = viewer.PersistentCache;
+                    report.frameBufferRequested = viewer.FrameBufferRequested;
                     if (checkOnly) report.Publish(path,"checked");
                     else Serve();
                 }

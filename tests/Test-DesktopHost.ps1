@@ -35,8 +35,18 @@ exit 23
         } finally { $test.Dispose() }
     }
     'PASS worker has no console, returns exact exit code and rejects extra arguments and invalid IDs'
+    Write-RdpJson "$temp\desktop-idle.json" @{idleSeconds=15}
     $result = Start-RdpPrivateViewer -Check -CheckRoot $temp
+    if (!$result.shellRequested -or $result.shell -cne 'pending' -or $result.shellEvidence) {
+        throw 'The child shell request must be retained without claiming an active shell.'
+    }
+    if ($null -ne $result.persistentCache -and $result.persistentCache -ne $false) { throw 'Persistent cache still enabled.' }
+    "PASS child shell requested, persistent cache $($result.persistentCacheBefore) -> $($result.persistentCache), shared buffer requested $($result.frameBufferRequested)"
+    Write-RdpJson "$temp\desktop-idle.json" @{idleSeconds=30} -Replace
+    if ($result.idleSeconds -ne 15 -or [RdpTest.DesktopIdle]::Read($temp) -ne 30) { throw 'Viewer idle setting mismatch.' }
+    'PASS compiled viewer reads its own configured idle period at startup'
 } finally {
+    [IO.File]::Delete("$temp\desktop-idle.json")
     if ([IO.File]::Exists("$temp\Worker.ps1")) { [IO.File]::Delete("$temp\Worker.ps1") }
     if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }
     [IO.Directory]::Delete($temp)
