@@ -28,7 +28,7 @@ if ($Behavior -in 'child-hang','child-finish') {
 Write-FixtureRecord 'parent.json'
 # The script path comes from the registered snapshot; Behavior is an enumerated value.
 $start = [Diagnostics.ProcessStartInfo]::new()
-$start.FileName = Join-Path $PSHOME 'powershell.exe'
+$start.FileName = if ($PSEdition -eq 'Core') { Join-Path $PSHOME 'pwsh.exe' } else { Join-Path $PSHOME 'powershell.exe' }
 $start.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" child-' + $Behavior
 $start.UseShellExecute = $false
 $start.CreateNoWindow = $true

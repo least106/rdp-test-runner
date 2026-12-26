@@ -3,7 +3,8 @@
 $ErrorActionPreference = 'Stop'
 $source = Split-Path $PSScriptRoot -Parent
 $installer = Join-Path $source 'Install-Skill.ps1'
-$shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+. "$PSScriptRoot\..\Common.ps1"
+$shell = Get-RdpPowerShell
 $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 $leaf = 'rdp-skill-' + [guid]::NewGuid().ToString('N')
 $root = Join-Path $temp $leaf
@@ -155,13 +156,13 @@ exit 0
     $detail=Call-Entry $confirmArgs 1
     Require ($detail -like '*Update the runner to v0.2.20*') 'Missing helper accepted.'
     $helper="$runner\RdpCleanup.exe"
-    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.19.0")] public class OldReview { public static void Main() {} }' -OutputAssembly $helper -OutputType WindowsApplication
+    . "$kit\scripts\runner\AutoDesktop.ps1"
+    New-RdpFrameworkImage $helper @('[assembly:System.Reflection.AssemblyVersion("0.2.19.0")] public class OldReview { public static void Main() {} }')
     $detail=Call-Entry $confirmArgs 1
     Require ($detail -like '*Update the runner to v0.2.20*') 'An old helper was accepted.'
     $detail=Call-Entry @('-Action','recover') 1
     Require ($detail -like '*Update the runner to v0.2.20*') 'Recovery reached an old installation.'
     [IO.File]::Delete($helper)
-    . "$kit\scripts\runner\AutoDesktop.ps1"
     New-RdpDesktopBinary $helper -ExitReview
     $paths='D:\Sample A\First.exe|D:\Sample B\Second.exe'
     $opts=@('-JobId',$id,'-LaunchPaths',$paths)
@@ -170,6 +171,13 @@ exit 0
     Require (($reply.tokens -join ' ') -ceq "preparelaunch $id --paths $paths") 'Launch preview changed.'
     $reply=Call-Entry (@('-Action','launch','-LaunchId',$digest)+$opts) 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "launch $id --paths $paths --launch-id $digest") 'Launch confirmation binding changed.'
+    $reply=Call-Entry (@('-Action','prepareLaunch','-ForegroundLast')+$opts) 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "preparelaunch $id --paths $paths --foreground-last") 'Foreground preview changed.'
+    $reply=Call-Entry (@('-Action','launch','-ForegroundLast','-LaunchId',$digest)+$opts) 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "launch $id --paths $paths --launch-id $digest --foreground-last") 'Foreground selection not forwarded.'
+    $null=Call-Entry ($run+@('-ForegroundLast')) 1
+    $null=Call-Entry @('-Action','status','-JobId',$id,'-ForegroundLast') 1
+    'PASS foreground choice only applies to the preview and matching launch'
     $null=Call-Entry (@('-Action','launch')+$opts) 1
     $null=Call-Entry (@('-Action','prepareLaunch','-LaunchId',$digest)+$opts) 1
     $null=Call-Entry ($run+@('-LaunchPaths',$paths)) 1

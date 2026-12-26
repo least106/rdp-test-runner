@@ -44,7 +44,7 @@ function Invoke-TestCli([string[]]$Tokens,[int]$Expected=0,[string]$Pattern) {
     $rc=$LASTEXITCODE
     $err=Get-Content -Raw -LiteralPath "$lab\err.txt"
     if ($rc -ne $Expected -or ($Pattern -and $err -notlike $Pattern)) { throw "Unexpected exit $rc for $Tokens. $err $raw" }
-    if (!$Pattern) { $raw -join ' ' | ConvertFrom-Json }
+    if (!$Pattern) { ConvertFrom-RdpJson ($raw -join ' ') }
 }
 function Submit-Probe([string]$Id) { Invoke-TestCli @('probe','--session','3','--request-id',$Id,'--wait','0') }
 function Wait-ForFile([string]$File,[int]$Timeout=16) {
@@ -59,7 +59,8 @@ try {
     foreach ($file in 'Common.ps1','Session.ps1','rdp-test.ps1','Queue.ps1','Register-Project.ps1','JobProcess.cs') {
         [IO.File]::WriteAllText("$lab\$file",[IO.File]::ReadAllText("$runner\$file").Replace('Local\RdpTestRunner.QueueActive',"Local\$leaf.active"))
     }
-    Add-Type -TypeDefinition '[assembly:System.Reflection.AssemblyVersion("0.2.20.0")] public class CheckVersion { public static void Main() {} }' -OutputAssembly "$lab\RdpCleanup.exe" -OutputType WindowsApplication
+    . "$runner\AutoDesktop.ps1"
+    New-RdpFrameworkImage "$lab\RdpCleanup.exe" @('[assembly:System.Reflection.AssemblyVersion("0.2.20.0")] public class CheckVersion { public static void Main() {} }')
     [IO.File]::WriteAllText("$lab\AutoDesktop.ps1",@'
 function Get-RdpExecutionIdentity { [pscustomobject]@{Session=1;UserSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value} }
 function Enter-RdpLifecycle {
@@ -802,15 +803,18 @@ function Get-RdpCleanup($Status,$Request,$Identity,$Inbox,[switch]$Stop) {
 
 } finally {
     if ($lock) { $lock.Dispose() }
+    $canClean=$true
     foreach ($child in $observers) {
-        if (!$child.HasExited) { $null=$child.WaitForExit(23000) }
+        if (!$child.HasExited -and !$child.WaitForExit(23000)) { $canClean=$false }
         $child.Dispose()
     }
     if ($owner) {
         $process=Get-Process -Id $owner.pid -ErrorAction SilentlyContinue
-        if ($process -and $process.StartTime.ToUniversalTime().Ticks -eq $owner.start) { $null=$process.WaitForExit(4000) }
+        if ($process -and $process.StartTime.ToUniversalTime().Ticks -eq $owner.start) { if (!$process.WaitForExit(4000)) { $canClean=$false } }
     }
-    if (Test-Path -LiteralPath $lab) {
+    # Never mask the failed assertion by deleting a live observer's files.
+    if (!$canClean) { Write-Warning "A test client is still running. Preserved $lab." }
+    elseif (Test-Path -LiteralPath $lab) {
         $resolved=(Get-Item -LiteralPath $lab).FullName
         if ([IO.Path]::GetDirectoryName($resolved) -ieq $parent -and [IO.Path]::GetFileName($resolved) -ceq $leaf) {
             Remove-Item -LiteralPath $resolved -Recurse -Force

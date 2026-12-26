@@ -8,7 +8,7 @@ $leaf = 'rdp-upgrade-' + [guid]::NewGuid().ToString('N')
 $lab = Join-Path $parent $leaf
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $fixture = [pscustomobject]@{State=3;Enabled=$true;Type=0;WorkingDirectory=$lab;Definition=$null
-    Count=1;Path=(Get-RdpPowerShell);Arguments=(Get-RdpActionArguments $lab);Updates=0}
+    Count=1;Path=(Get-RdpLegacyPowerShell);Arguments=(Get-RdpActionArguments $lab);Updates=0}
 $fixture.Definition = [pscustomobject]@{Actions=$fixture;Settings=@{AllowDemandStart=$true;MultipleInstances=0}
     Principal=@{RunLevel=0;LogonType=3};Triggers=@()
     XmlText="<Task><Principals><Principal><UserId>$sid</UserId></Principal></Principals></Task>"}
@@ -43,6 +43,11 @@ try {
     Reject-Update '*modified file*'
     if ([IO.File]::Exists("$lab\HostMain.cs") -or [IO.File]::Exists("$lab\RdpDesktop.exe")) { throw 'Partial update.' }
     [IO.File]::Delete("$lab\DesktopHost.cs")
+    $null=[IO.Directory]::CreateDirectory("$lab\probe")
+    [IO.File]::WriteAllText("$lab\probe\Test-Desktop.ps1",'customized')
+    Reject-Update '*modified file*'
+    if ([IO.File]::ReadAllText("$lab\probe\Test-Desktop.ps1") -ne 'customized') { throw 'Local probe changed.' }
+    [IO.File]::Delete("$lab\probe\Test-Desktop.ps1")
     $token = [guid]::NewGuid().ToString('N')
     $signal = [Threading.EventWaitHandle]::new($false,'ManualReset',"Local\RdpTestRunner.Stop.$token")
     try {
@@ -53,8 +58,12 @@ try {
     'PASS upgrade blocks busy tasks, custom files and live viewers'
     $null = & "$source\Update-Runner.ps1" -InstallRoot $lab
     foreach ($exe in 'RdpDesktop.exe','RdpCleanup.exe') {
-        if ([Reflection.AssemblyName]::GetAssemblyName("$lab\$exe").Version -ne [version]'0.2.20.0') { throw 'Incorrect version.' }
+        if ([Reflection.AssemblyName]::GetAssemblyName("$lab\$exe").Version -ne [version]'0.2.21.0') { throw 'Incorrect version.' }
     }
+    if ((Get-FileHash "$lab\probe\Test-Desktop.ps1").Hash -cne (Get-FileHash "$source\probe\Test-Desktop.ps1").Hash) {
+        throw 'Probe was not upgraded.'
+    }
+    'PASS upgrade includes probe, refuses customized probe'
     $binary = (Get-FileHash -LiteralPath "$lab\RdpDesktop.exe").Hash
     $null = & "$source\Update-Runner.ps1" -InstallRoot $lab
     if ($configHash -ne (Get-FileHash -LiteralPath "$lab\runner.json").Hash -or
@@ -72,9 +81,38 @@ try {
     if (!$denied -or $fixture.Updates -ne 1) { throw 'Unexpected worker action admitted.' }
     $fixture.Arguments = '--worker "$(Arg0)"'
     $null = & "$source\Update-Runner.ps1" -InstallRoot $lab -WorkerHost Legacy
-    if ($fixture.Updates -ne 2 -or $fixture.Path -ine (Get-RdpPowerShell) -or
+    if ($fixture.Updates -ne 2 -or $fixture.Path -ine (Get-RdpLegacyPowerShell) -or
         $fixture.Arguments -cne (Get-RdpActionArguments $lab)) { throw 'Rollback failed.' }
     'PASS opt-in action migration and rollback preserve task identity, reject edited actions and keep permissions'
+    # Exercise a fresh installation and its protected directories. The fake COM
+    # object captures the task, so nothing is registered on the test machine.
+    $fresh="$lab\fresh worker"
+    $fixture | Add-Member ScriptMethod GetTasks { @() }
+    $fixture | Add-Member ScriptMethod NewTask {
+        $actions=[pscustomobject]@{Path='';WorkingDirectory='';Arguments=''}
+        $actions | Add-Member ScriptMethod Create { return $this }
+        [pscustomobject]@{Actions=$actions;RegistrationInfo=[pscustomobject]@{Description=''}
+            Principal=[pscustomobject]@{UserId='';RunLevel=1;LogonType=0}
+            Settings=[pscustomobject]@{AllowDemandStart=$false;MultipleInstances=1;ExecutionTimeLimit=''
+                DisallowStartIfOnBatteries=$true;StopIfGoingOnBatteries=$true}}
+    }
+    $fixture | Add-Member -Force ScriptMethod RegisterTaskDefinition {
+        $task=$args[1]
+        if ($args[2] -ne 2 -or $args[3] -cne $sid -or $args[4] -or $args[5] -ne 3 -or
+            $task.Principal.RunLevel -ne 0 -or $task.Principal.LogonType -ne 3 -or
+            $task.Actions.Path -ine "$fresh\RdpDesktop.exe" -or $task.Actions.WorkingDirectory -ine $fresh -or
+            $task.Actions.Arguments -cne '--worker "$(Arg0)"') { throw 'Wrong task definition.' }
+        $this.Updates++
+    }
+    $freshConfig=& "$source\Install-Runner.ps1" -InstallRoot $fresh -TaskName test-only -TargetUser $sid -Submitter $sid | ConvertFrom-Json
+    if ($fixture.Updates -ne 3 -or $freshConfig.stateRoot -ine "$fresh\state" -or
+        !(Get-Acl -LiteralPath "$fresh\state\inbox\$sid").AreAccessRulesProtected) { throw 'Fresh install or ACL failed.' }
+    foreach ($name in Get-RdpRunnerFiles) {
+        if ((Get-FileHash -LiteralPath "$fresh\$name").Hash -cne (Get-FileHash -LiteralPath "$source\$name").Hash) {
+            throw "Missing or changed source $name"
+        }
+    }
+    'PASS fresh install uses the full allowlist, protected inbox and limited windowless task'
 } finally {
     $resolved = (Get-Item -LiteralPath $lab).FullName
     if ([IO.Path]::GetDirectoryName($resolved) -ieq $parent -and [IO.Path]::GetFileName($resolved) -ceq $leaf) {

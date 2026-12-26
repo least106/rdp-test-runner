@@ -35,6 +35,7 @@ try {
 function Get-RdpExecutionIdentity { [pscustomobject]@{Session=1;UserSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value} }
 function Get-RdpTask {
     $task = [pscustomobject]@{}
+    $task | Add-Member ScriptMethod GetInstances { @() }
     $task | Add-Member ScriptMethod RunEx { [pscustomobject]@{InstanceGuid=[guid]::NewGuid()} }
     $task
 }

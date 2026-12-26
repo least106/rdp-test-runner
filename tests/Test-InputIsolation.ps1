@@ -8,7 +8,8 @@ $origin = [Diagnostics.Process]::GetCurrentProcess().SessionId
 if ($origin -eq 0 -or $origin -eq $SessionId) { throw 'Source and target must be separate interactive sessions.' }
 $cli = (Get-Item -LiteralPath (Join-Path $InstallRoot 'rdp-test.ps1')).FullName
 $config = Get-Content -LiteralPath (Join-Path $InstallRoot 'runner.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-$shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+. "$PSScriptRoot\..\Common.ps1"
+$shell = Get-RdpPowerShell
 $id = [guid]::NewGuid().ToString('N')
 $directory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $OutputDirectory "input-isolation-$id"))
 $null = New-Item -ItemType Directory -Path $directory

@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $cli = (Get-Item -LiteralPath (Join-Path $InstallRoot 'rdp-test.ps1')).FullName
 $config = [IO.File]::ReadAllText((Join-Path $InstallRoot 'runner.json')) | ConvertFrom-Json
+. "$PSScriptRoot\..\Common.ps1"
 $terminal = 'passed','testFailed','environmentFailed','timedOut','cancelled'
 $owned = [Collections.Generic.HashSet[string]]::new()
 $audit = [Collections.Generic.List[object]]::new()
@@ -19,7 +20,7 @@ function Require-RdpFields($Value, [string[]] $Names, [string] $Description) {
 
 function Invoke-RecoveryCli([string[]] $Tokens) {
     # Reconnect as an ordinary new CLI process each time, including after wait timeout.
-    $output = @(& (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe') -NoProfile -NonInteractive -File $cli @Tokens)
+    $output = @(& (Get-RdpPowerShell) -NoProfile -NonInteractive -File $cli @Tokens)
     $code = $LASTEXITCODE
     $json = $output -join [Environment]::NewLine
     try { $value = $json | ConvertFrom-Json -ErrorAction Stop }

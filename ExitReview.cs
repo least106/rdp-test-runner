@@ -18,8 +18,13 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32.SafeHandles;
+#if RDP_CORE
+using EventAccess = System.Threading.EventWaitHandleAcl;
+#else
+using EventAccess = System.Threading.EventWaitHandle;
+#endif
 
-[assembly: AssemblyVersion("0.2.20.0")]
+[assembly: AssemblyVersion("0.2.21.0")]
 namespace RdpTest {
     [DataContract]
     sealed class Seen {
@@ -336,10 +341,14 @@ namespace RdpTest {
             var access = new EventWaitHandleSecurity();
             access.AddAccessRule(new EventWaitHandleAccessRule(new SecurityIdentifier(sid),
                 EventWaitHandleRights.Synchronize,AccessControlType.Allow));
+#if RDP_CORE
+            ready = EventAccess.Create(false,EventResetMode.ManualReset,signal,out created,access);
+#else
             ready = new EventWaitHandle(false,EventResetMode.ManualReset,signal,out created,access);
+#endif
             if (!created) { ready.Dispose(); ready=null; throw new InvalidOperationException(); }
             EventWaitHandle stale;
-            if (EventWaitHandle.TryOpenExisting(signal+".request",EventWaitHandleRights.Synchronize,out stale)) {
+            if (EventAccess.TryOpenExisting(signal+".request",EventWaitHandleRights.Synchronize,out stale)) {
                 stale.Dispose();
                 throw new InvalidOperationException();
             }
@@ -348,7 +357,7 @@ namespace RdpTest {
         public bool Finished(Func<bool> valid) {
             if (WaitForSingleObject(handle,0) != 258) return true;
             EventWaitHandle request;
-            if (!EventWaitHandle.TryOpenExisting(signal+".request",
+            if (!EventAccess.TryOpenExisting(signal+".request",
                 EventWaitHandleRights.Modify | EventWaitHandleRights.ReadPermissions,out request)) return false;
             using (request) {
                 ready.Reset();
@@ -476,8 +485,8 @@ namespace RdpTest {
         // The elevated path writes no files. It cannot select a different
         // instance or complete without a fresh answer from the test session.
         internal static bool Recheck(string digest) {
-            using (var ask=EventWaitHandle.OpenExisting(Channel(digest)+".ask",EventWaitHandleRights.Modify))
-            using (var ok=EventWaitHandle.OpenExisting(Channel(digest)+".ok",EventWaitHandleRights.Synchronize)) {
+            using (var ask=EventAccess.OpenExisting(Channel(digest)+".ask",EventWaitHandleRights.Modify))
+            using (var ok=EventAccess.OpenExisting(Channel(digest)+".ok",EventWaitHandleRights.Synchronize)) {
                 return ask.Set() && ok.WaitOne(8000);
             }
         }
@@ -518,7 +527,13 @@ namespace RdpTest {
         string consoleLogon;
         static readonly StringComparison IgnoreCase=StringComparison.OrdinalIgnoreCase;
         static string Hash(Stream stream) {
-            using (var sha=new SHA256CryptoServiceProvider()) return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","");
+#if RDP_CORE
+            using (var sha=SHA256.Create())
+#else
+            // The managed Framework default is slow on large snapshots.
+            using (var sha=new SHA256CryptoServiceProvider())
+#endif
+                return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","");
         }
         static string FileHash(string path) {
             using (var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,131072,FileOptions.SequentialScan)) return Hash(file);

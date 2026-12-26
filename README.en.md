@@ -2,19 +2,23 @@
 
 [简体中文](README.md) · [Download the Skill](https://github.com/least106/rdp-test-runner/releases/latest/download/rdp-test-runner.zip) · [SHA-256](https://github.com/least106/rdp-test-runner/releases/latest/download/rdp-test-runner.zip.sha256) · [MIT](LICENSE)
 
-Run Windows GUI tests in another active RDP session **on the same machine**. Keep using your work desktop while tests move the pointer, activate windows and capture screenshots in the test session. Submit a named suite from Codex or Windows PowerShell, then inspect its result and artifacts by job ID.
+Run Windows GUI tests in another active RDP session **on the same machine**. Keep using your work desktop while tests move the pointer, activate windows and capture screenshots in the test session. Submit a named suite from Codex or PowerShell, then inspect its result and artifacts by job ID.
 
 > Use $rdp-test-runner to run this project's smoke suite in a separate RDP session and report the job ID and result.
 
 ## Requirements
 
-**v0.2.20** can create an isolated desktop on demand from the local console. Use Windows PowerShell 5.1, the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
+Use [PowerShell 7.6 or later in the 7.x series](https://learn.microsoft.com/en-us/powershell/scripting/install/install-powershell-on-windows) for Windows. Install the 64-bit version for all users in `%ProgramFiles%\PowerShell\7`. Windows PowerShell 5.1 is optional. The Windows .NET Framework compiler builds the local helpers without an SDK or package download.
+
+The windowless worker prefers that machine-wide `pwsh.exe` and falls back to the system Windows PowerShell executable only when a compatible machine-wide 7.x installation is absent. A failed job is never retried under another shell. Script suites and the drawing probe run in the worker edition. The queue coordinator follows the submitting shell. Read `workerEdition` and `workerPowerShell` in `started.json` or `result.json` to verify the worker. Updating files preserves existing direct Windows PowerShell task actions. Use the `-WorkerHost Windowless` migration below to switch one explicitly.
+
+**v0.2.21** can create an isolated desktop on demand from the local console. Use the built-in RDP ActiveX control, an enabled [Windows child session feature](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) and the same Windows account for the caller and the limited, on-demand worker. No service is installed. You can also supply an existing, unlocked test RDP.
 
 Only register trusted test programs. Sessions separate desktop input. Accounts can still share files and audio hardware, so configure silent playback in the suite and use different accounts for different trust levels.
 
 ## Install the portable Skill
 
-Download the ZIP and checksum linked above. Open Windows PowerShell in the download directory. For a new installation, run the entire block. For an existing installation, run only the first three lines to verify the download, then [upgrade to v0.2.20](#upgrade-to-v0220).
+Download the ZIP and checksum linked above. Open PowerShell in the download directory. For a new installation, run the entire block. For an existing installation, run only the first three lines to verify the download, then [upgrade to v0.2.21](#upgrade-to-v0221).
 
 ~~~powershell
 $zip = Join-Path $PWD 'rdp-test-runner.zip'
@@ -32,9 +36,9 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 
 From a source checkout, you can instead use `$kit = .\Install-Skill.ps1`. This bundles the deployment scripts as well as the Skill. An empty session list is fine when automatic creation is available. The Skill refuses the calling desktop, the console and session 0.
 
-### Upgrade to v0.2.20
+### Upgrade to v0.2.21
 
-For stock v0.1.0 or v0.2.0 through v0.2.19, wait for all jobs to finish and the managed desktop to close. Close any cleanup window and back up local settings. Extract the verified ZIP to a fresh directory. Open Windows PowerShell inside the extracted `rdp-test-runner` folder. Set `$runner` to your existing worker directory if you used a custom path.
+For stock v0.1.0 or v0.2.0 through v0.2.20, wait for all jobs to finish and the managed desktop to close. Close any cleanup window and back up local settings. Extract the verified ZIP to a fresh directory. Open PowerShell inside the extracted `rdp-test-runner` folder. Set `$runner` to your existing worker directory if you used a custom path.
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -42,11 +46,11 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpDesktop.exe','RdpCleanup.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.2.19.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.2.21.0') { throw "Unexpected version of $name" }
 }
 ~~~
 
-After both version checks pass, move the old Skill outside the skills directory. Put the extracted `rdp-test-runner` folder in its place and open a new chat. The default upgrade keeps your scheduled task, registrations, approvals and results. Skip provisioning on machines with a working installation. The new exit flow requires both the updated worker and the new Skill.
+After both version checks pass, move the old Skill outside the skills directory. Put the extracted `rdp-test-runner` folder in its place and open a new chat. The default upgrade keeps your scheduled task, registrations, approvals and results. Skip provisioning on machines with a working installation. Update both the worker and the Skill to use foreground handoff.
 
 ## Provision a worker once per machine
 
@@ -80,7 +84,7 @@ Each worker serializes access to the test desktop across installations. To coord
 
 New installations use `RdpDesktop.exe --worker` to launch PowerShell without allocating a console. Application windows remain visible on the test desktop. Older installations detach the worker from its own console after validation, so a terminal may still flash.
 
-To switch an existing installation, wait for the queue and managed desktop to finish, close the exit review window and back up the scheduled task definition and permissions. An authorized operator can run the command below from the new kit. Use `-WorkerHost Legacy` to restore the original action. Check the next probe for `workerConsole=none`. A value of `detached` indicates an existing console.
+To switch an existing installation, wait for the queue and managed desktop to finish, close the exit review window and back up the scheduled task definition and permissions. An authorized operator can run the command below from the new kit. Restoring the original action with `-WorkerHost Legacy` requires Windows PowerShell 5.1. Check the next probe for `workerConsole=none`. A value of `detached` indicates an existing console.
 
 ~~~powershell
 & "$kit\scripts\runner\Update-Runner.ps1" -InstallRoot $runner -WorkerHost Windowless
@@ -167,6 +171,8 @@ For a dedicated, visible RDP under the same account, start a trusted, **limited*
 2. Only after a specific request for a console prompt, run `-Action launch -JobId $id -LaunchPaths $paths -LaunchId $preview.launchId`. Review the locally compiled, unsigned `RdpLaunch.exe` in Windows within 60 seconds. Choosing Yes permits the listed apps to run as administrator in the RDP session. The helper uses an admin-only on-demand task with no triggers, verifies its removal before starting any apps, then exits. There is no privileged service.
 3. Check `status` for the launch receipt and actual instances. The helper waits up to eight seconds for the first window in a pair. A refusal, timeout or partial launch consumes this attempt. Windows can decline to activate a window. Verify foreground state independently if the test depends on it.
 4. Exit requires a separate choice for the observed instances. For this run only, choose `showConsoleUac` to review `RdpCleanup.exe` on the console. Both prompts interrupt work. Individual apps may require additional interaction or prompts.
+
+To request foreground activation, put the intended program last and pass `-ForegroundLast` to **both** `prepareLaunch` and `launch`. Check `foregroundLast=true` before asking for consent. The launcher may briefly show its own status window in the dedicated RDP. It only targets the new instance, checks ownership and verifies foreground over four consecutive samples. `launch.foreground` reports `activated` or `alreadyForeground` on success. If `launch.state` is `foregroundUnconfirmed`, inspect the existing processes and use the original job ID for cleanup. Never repeat the launch as a focus retry.
 
 ## Review external apps and request an exit
 

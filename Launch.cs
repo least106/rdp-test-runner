@@ -13,8 +13,9 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Threading;
+using System.Windows.Automation;
 
-[assembly: AssemblyVersion("0.2.20.0")]
+[assembly: AssemblyVersion("0.2.21.0")]
 [assembly: AssemblyTitle("RdpLaunch")]
 namespace RdpTest {
     [DataContract]
@@ -41,6 +42,7 @@ namespace RdpTest {
         [DataMember(IsRequired=true)] public long sessionTime { get; set; }
         [DataMember(IsRequired=true)] public long observerTime { get; set; }
         [DataMember(IsRequired=true)] public long issued { get; set; }
+        [DataMember(IsRequired=true)] public bool foregroundLast { get; set; }
         [DataMember(IsRequired=true)] public LaunchImage[] targets { get; set; }
 
         public bool Route(int here, int console, string account, long source, long target, long now) {
@@ -49,6 +51,156 @@ namespace RdpTest {
                 sessionTime == target && source > 0 && target > 0 && observerTime > 0 && observer > 0 &&
                 targets != null && targets.Length >= 1 && targets.Length <= 2 &&
                 issued > 0 && now >= issued && now - issued < TimeSpan.TicksPerSecond * 60;
+        }
+    }
+
+    // Called only for the last Process returned by this one-shot launch.
+    // A visible window or a successful API call alone is not foreground proof.
+    static class LaunchFocus {
+        internal const int Already=10, Activated=11, NoWindow=49, NotConfirmed=50,
+            Changed=51, TimedOut=52, Unavailable=53;
+        [StructLayout(LayoutKind.Sequential)] struct Input { public uint size, time; }
+        [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref Input input);
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out int pid);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+        static uint LastInput() {
+            var value=new Input { size=(uint)Marshal.SizeOf(typeof(Input)) };
+            if (!GetLastInputInfo(ref value)) throw new InvalidOperationException();
+            return value.time;
+        }
+        static bool Owns(Process p, IntPtr window, int session) {
+            int owner;
+            return window!=IntPtr.Zero && !p.HasExited && p.SessionId==session &&
+                GetWindowThreadProcessId(window,out owner)!=0 && owner==p.Id &&
+                IsWindowVisible(window) && !IsIconic(window);
+        }
+        static bool InFront(Process p, IntPtr window,int session) {
+            return GetForegroundWindow()==window && Owns(p,window,session);
+        }
+        internal static bool Ready(int here,int target,int console,uint initial,uint current,int idle) {
+            return here>0 && here==target && here!=console && console>0 && initial==current && idle>=1000;
+        }
+        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+        static bool Quiet(int session,uint input) {
+            uint now=LastInput();
+            return Ready(Process.GetCurrentProcess().SessionId,session,TestSessionApi.ConsoleSessionId(),
+                input,now,unchecked(Environment.TickCount-(int)now));
+        }
+        internal static bool CanTransfer(IntPtr status,IntPtr foreground,uint stamp,uint current,long elapsed) {
+            return status!=IntPtr.Zero && foreground==status && stamp==current && elapsed>=0 && elapsed<2200;
+        }
+
+        // Native borderless applications need not expose a WindowPattern.
+        // Use UI Automation only on the launcher's own RDP window, off its UI thread.
+        static int Prepare(IntPtr status,Process p,IntPtr window,int session,uint input,
+                           Func<IDisposable> admit,Stopwatch clock) {
+            if (GetForegroundWindow()!=status) {
+                var element=AutomationElement.FromHandle(status);
+                object pattern;
+                if (!element.TryGetCurrentPattern(WindowPattern.Pattern,out pattern)) return Unavailable;
+                using (admit()) {
+                    if (!Quiet(session,input) || !Owns(p,window,session) || clock.ElapsedMilliseconds>=1800 ||
+                        element.Current.ProcessId!=Process.GetCurrentProcess().Id || !IsWindowVisible(status) ||
+                        IsIconic(status)) return Changed;
+                    if (InFront(p,window,session)) return Already;
+                    ((WindowPattern)pattern).SetWindowVisualState(WindowVisualState.Normal);
+                }
+            } else if (!Quiet(session,input)) return Changed;
+            return Activated;
+        }
+
+        static int Activate(Process p,IntPtr window,int session,uint input,Func<IDisposable> admit) {
+            using (admit()) {
+                if (!Owns(p,window,session) || !Quiet(session,input)) return Changed;
+                if (InFront(p,window,session)) return Already;
+            }
+            using (var status=new System.Windows.Forms.Form())
+            using (var timeout=new System.Windows.Forms.Timer { Interval=2200 }) {
+                status.Text="RDP test runner";
+                status.ShowIcon=false;
+                status.MaximizeBox=status.MinimizeBox=false;
+                status.FormBorderStyle=System.Windows.Forms.FormBorderStyle.FixedSingle;
+                status.StartPosition=System.Windows.Forms.FormStartPosition.CenterScreen;
+                status.ClientSize=new System.Drawing.Size(278,50);
+                status.Controls.Add(new System.Windows.Forms.Label {
+                    Text="Activating the test window...",Dock=System.Windows.Forms.DockStyle.Fill,
+                    TextAlign=System.Drawing.ContentAlignment.MiddleCenter
+                });
+                int result=TimedOut;
+                var clock=Stopwatch.StartNew();
+                timeout.Tick+=delegate { status.Close(); };
+                status.Shown+=async delegate {
+                    try {
+                        var handle=status.Handle;
+                        await System.Threading.Tasks.Task.Delay(330);
+                        if (status.IsDisposed) return;
+                        int stage=await System.Threading.Tasks.Task.Run(
+                            ()=>Prepare(handle,p,window,session,input,admit,clock));
+                        if (stage!=Activated) { result=stage; return; }
+                        // A provider can update the session's input timestamp. From
+                        // here on any further input or loss of the status window cancels.
+                        uint stamp=LastInput();
+                        for (int n=0;n<25 && GetForegroundWindow()!=handle;n++)
+                            await System.Threading.Tasks.Task.Delay(25);
+                        using (admit()) {
+                            if (status.IsDisposed || !Owns(p,window,session) ||
+                                !CanTransfer(handle,GetForegroundWindow(),stamp,LastInput(),clock.ElapsedMilliseconds))
+                                result=Changed;
+                            else result=SetForegroundWindow(window) ? Activated : NotConfirmed;
+                        }
+                    } catch (TimeoutException) { result=48; }
+                      catch (InvalidOperationException) { result=Changed; }
+                      catch (Exception) { result=Unavailable; }
+                    finally { if (!status.IsDisposed) status.Close(); }
+                };
+                using (admit()) {
+                    if (!Quiet(session,input) || !Owns(p,window,session)) return Changed;
+                    if (InFront(p,window,session)) return Already;
+                    timeout.Start();
+                    status.Show();
+                }
+                System.Windows.Forms.Application.Run(status);
+                return result;
+            }
+        }
+
+        internal static int Request(Process p,int session,Func<IDisposable> admit) {
+            var clock=Stopwatch.StartNew();
+            IntPtr window=IntPtr.Zero;
+            int settled=0;
+            uint initial=LastInput();
+            while (clock.ElapsedMilliseconds<18000) {
+                if (p.WaitForExit(200)) return 43;
+                p.Refresh();
+                IntPtr next=p.MainWindowHandle;
+                settled=next==window && Owns(p,next,session) ? settled+1 : 0;
+                window=next;
+                if (settled>=5) break;
+            }
+            if (settled<5) return NoWindow;
+            int result=Unavailable;
+            // Providers can be unresponsive. A late provider must revalidate
+            // admission and cannot keep the privileged helper alive.
+            var activation=new Thread(new ThreadStart(delegate {
+                try { result=Activate(p,window,session,initial,admit); }
+                catch (TimeoutException) { result=48; }
+                catch (InvalidOperationException) { result=Changed; }
+                catch (Exception) { result=Unavailable; }
+            }));
+            activation.IsBackground=true;
+            activation.SetApartmentState(ApartmentState.STA);
+            activation.Start();
+            if (!activation.Join(3200)) return TimedOut;
+            if (result!=Already && result!=Activated) return result;
+            int consecutive=0;
+            for (int n=0;n<12;n++) {
+                if (p.WaitForExit(150)) return 43;
+                consecutive=InFront(p,window,session) ? consecutive+1 : 0;
+                if (consecutive>=4) return result;
+            }
+            return NotConfirmed;
         }
     }
 
@@ -131,6 +283,15 @@ namespace RdpTest {
             return false;
         }
 
+        static IDisposable EnterFocus() {
+            var gate=File.OpenRead(Path.Combine(plan.folder,"launch.open"));
+            try {
+                Demand(Here==plan.session && plan.foregroundLast && Held(FileIn("live")));
+                Recheck();
+                return gate;
+            } catch { gate.Dispose(); throw; }
+        }
+
         // Only the reviewed, embedded images can be started. No shell or
         // arguments. Keep both files locked against replacement until launch.
         static int StartInSession() {
@@ -167,6 +328,8 @@ namespace RdpTest {
                                 p.Refresh();
                                 return p.MainWindowHandle;
                             }));
+                        } else if (plan.foregroundLast) {
+                            return LaunchFocus.Request(p,plan.session,EnterFocus);
                         } else Demand(!p.WaitForExit(700));
                     }
                 }
@@ -204,7 +367,7 @@ namespace RdpTest {
             catch (Exception ex) { if (ex.HResult!=unchecked((int)0x80070002)) throw; }
             Recheck();
             Mark("removed");
-            if (!WaitFor("done",25000)) return 46;
+            if (!WaitFor("done",plan.foregroundLast ? 39000 : 25000)) return 46;
             return Int32.Parse(File.ReadAllText(FileIn("result")),CultureInfo.InvariantCulture);
         }
         static int Approve() {

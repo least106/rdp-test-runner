@@ -1,4 +1,4 @@
-# Run with Windows PowerShell 5.1. All fixture processes are silent and windowless.
+# Run with PowerShell on Windows. All fixture processes are silent and windowless.
 [CmdletBinding()]
 param([string] $OutputDirectory = (Join-Path $PWD '.deps/rdp-test-runner'))
 
@@ -7,7 +7,8 @@ Set-StrictMode -Version Latest
 $run = [IO.Directory]::CreateDirectory((Join-Path $OutputDirectory ('job-' + [Guid]::NewGuid().ToString('N')))).FullName
 $exe = Join-Path $run 'fixture with spaces.exe'
 Add-Type -Path (Join-Path (Split-Path $PSScriptRoot) 'JobProcess.cs')
-Add-Type -Path (Join-Path $PSScriptRoot 'JobFixture.cs') -OutputAssembly $exe -OutputType ConsoleApplication
+. "$PSScriptRoot\..\AutoDesktop.ps1"
+New-RdpFrameworkImage $exe @([IO.File]::ReadAllText("$PSScriptRoot\JobFixture.cs")) -Target exe
 
 function Assert-Condition([bool] $Condition, [string] $Message) {
     if (!$Condition) { throw $Message }

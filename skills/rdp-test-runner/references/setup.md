@@ -4,7 +4,11 @@
 
 ## 一次性部署
 
-在安装后的 Skill 目录打开 Windows PowerShell 5.1。以下示例使用同一账号的两个会话。先用 `sessions` 核对候选项。仅在已获授权时为该账号创建新的最低权限、按需运行的交互式任务。已有适用执行器直接复用。不要提交密码、提升执行权限、覆盖已有任务或修改远程桌面策略。
+推荐使用 [PowerShell 7.6 或更高的 7.x 版本](https://learn.microsoft.com/zh-cn/powershell/scripting/install/install-powershell-on-windows)，Windows PowerShell 5.1 为可选兼容环境。请使用 64 位安装程序，为所有用户安装到 `%ProgramFiles%\PowerShell\7`。部署和运行使用 Windows 自带的 .NET Framework 编译器，无需安装 .NET SDK。
+
+无控制台执行器优先选用上述目录中的 `pwsh.exe`。没有合适的版本时才查找系统的 `powershell.exe`。任务开始后不会换版本重试。脚本套件和绘制探针沿用执行进程的版本，队列调度沿用提交端版本。可在 `started.json` 和 `result.json` 中查看 `workerEdition` 与 `workerPowerShell`。旧版直接以 Windows PowerShell 启动的计划任务会保留原入口。
+
+在安装后的 Skill 目录打开 PowerShell，运行 `$PSVersionTable.PSVersion` 查看调用端版本。以下示例使用同一账号的两个会话。先用 `sessions` 核对候选项。仅在已获授权时为该账号创建新的最低权限、按需运行的交互式任务。已有适用执行器直接复用。不要提交密码、提升执行权限、覆盖已有任务或修改远程桌面策略。
 
 ~~~powershell
 $entry = Join-Path $PWD 'scripts\Invoke-RdpTest.ps1'
@@ -48,7 +52,7 @@ $probeKey = [guid]::NewGuid().ToString('N')
 仅适用于同时有两项标准配置、使用简体中文或英文登录事件的 Windows 电脑。需要当前用户的 FanControl 任务（唯一触发器为任意用户登录、延迟 30 秒、最高权限交互令牌），以及当前用户 `Run` 中的 `WallpaperEngine`（双引号包围的本地 wallpaper32.exe 或 wallpaper64.exe 路径，参数仅为 `-silent`）。不符合条件时保留原状。普通测试、安装和升级都不自动调整启动配置。
 
 1. 在工作桌面从可信的安装目录运行预览和备份。首次备份会把原任务 XML、权限、启动值及类型写到 `%LOCALAPPDATA%\RdpTestRunner-Startup\original.json`。在本机保留文件，不要上传、替换或复制到其他账号。再次运行不会覆盖它。
-2. 核对预览后，只在同一账号的管理员 Windows PowerShell 5.1 中执行 Apply。不要更换用户。该步骤单独进行，之后的桌面测试继续使用普通权限。
+2. 核对预览后，只在同一账号的管理员 PowerShell 中执行 Apply。不要更换用户。该步骤单独进行，之后的桌面测试继续使用普通权限。
 3. 在下一次正常本地登录后，确认风扇控制和壁纸按预期运行。如应用自行重写设置、日志不可用或本地语言发生变化，先核对实际状态。不要自动触发 FanControl 进行试验。
 
 ~~~powershell
@@ -66,9 +70,9 @@ Set-Location (Join-Path $env:LOCALAPPDATA 'RdpTestRunner')
 
 ### 升级执行器
 
-等所有任务结束、自动桌面释放，关闭退出授权窗口并备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，默认保留原计划任务、项目和历史结果。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.19 升级。
+等所有任务结束、自动桌面释放，关闭退出授权窗口并备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，默认保留原计划任务、项目和历史结果。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.20 升级。
 
-**v0.2.20 升级要点**　先升级执行器，再替换 Skill 并开启新对话。新版 Skill 会拒绝用旧执行器处理 `-CleanupPaths`、`-ConfirmCleanup`、退出选择和跨对话恢复。使用交接保护、资源查询和暂停控制也需要同时更新执行器、退出助手和 Skill。
+**v0.2.21 升级要点**　先升级执行器，再替换 Skill 并开启新对话。新版 Skill 会拒绝用旧执行器处理 `-CleanupPaths`、`-ConfirmCleanup`、退出选择和跨对话恢复。使用交接保护、资源查询和暂停控制也需要同时更新执行器、退出助手和 Skill。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -76,7 +80,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpDesktop.exe','RdpCleanup.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.2.19.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.2.21.0') { throw "Unexpected version of $name" }
 }
 & .\scripts\Invoke-RdpTest.ps1 -Action desktop -InstallRoot $runner
 ~~~
@@ -120,9 +124,17 @@ $preview | Format-List session, targets, expiresAt
 & $entry -Action launch -JobId $job.id -LaunchPaths $files -LaunchId $preview.launchId
 ```
 
-本人在主桌面核对 Windows 显示的 `RdpLaunch.exe`，请在 60 秒内处理。启动助手由本机 .NET Framework 按本轮清单临时生成，没有发布者签名。命令行不接受目标程序参数。Windows 任务计划程序只在本人同意后用于选择 RDP 会话。临时任务没有触发器和密码，权限限管理员和系统。核实任务已删除后才按顺序启动。两个程序时，最多等首个主窗口稳定 8 秒，未出现便停止并报告部分启动。助手不切换前台，测试如需特定窗口获得焦点，应在专用 RDP 内自行核对。启动助手随后退出，不改变原执行器的权限。系统策略限制时停止，不降低 UAC 防护。
+本人在主桌面核对 Windows 显示的 `RdpLaunch.exe`，请在 60 秒内处理。启动助手由本机 .NET Framework 按本轮清单临时生成，没有发布者签名。命令行不接受目标程序参数。Windows 任务计划程序只在本人同意后用于选择 RDP 会话。临时任务没有触发器和密码，权限限管理员和系统。核实任务已删除后才按顺序启动。两个程序时，最多等首个主窗口稳定 8 秒，未出现便停止并报告部分启动。默认不切换前台，需要最后一个程序获得焦点时见下节。启动助手随后退出，不改变原执行器的权限。系统策略限制时停止，不降低 UAC 防护。
 
 同一任务只能请求启动一次。拒绝、过期、部分启动或结果未知时，查询原 ID 的 `launch.state`、`activity` 和 `cleanup`，不要自动重发。`started` 仅表示助手启动了清单内进程，仍需核对实际窗口和用例结果。若助手意外中断并报告清理不完整，先核对任务计划程序和 Program Files 下的 `RdpTestRunner-Launch-` 临时项，不通过重试处理。正常退出授权仍独立进行，可选 `showConsoleUac`。未获授权不强制结束。应用自行触发的额外 UAC 不由本工具接管。
+
+#### 仅让最后一个程序在测试桌面取得前台
+
+从 v0.2.21 起，启动前明确需要窗口焦点时，可在上面的预览和确认两条命令末尾都加 `-ForegroundLast`。原生命令行在对应命令末尾都加 `--foreground-last`。预览必须返回 `foregroundLast=true`。它只适用于清单末位的本次新实例，不能给出 PID 或切到旧窗口。清单顺序、路径、文件和前台选项均绑定本次 `launchId`。这不增加一次 UAC。
+
+启动助手在已绑定的测试 RDP 内等待目标主窗口稳定，最多等 18 秒。已在前台时直接复核。否则核对两边登录、原任务存活、窗口归属、可见性和测试桌面的输入活动，短暂显示自己的 RDP 状态窗口（无需点击），仅在取得前台且目标仍匹配时把焦点交给目标。Windows UI 自动化只访问启动器自己的状态窗口，原生无边框目标无需支持窗口自动化。助手不切换工作桌面的窗口，不更改前台锁定设置，不最小化其他程序。用户正在操作测试桌面、窗口最小化、提供程序超时或身份变化时停止。
+
+`status` 的 `launch.foregroundImage` 标明目标。`launch.foreground` 为 `alreadyForeground` 或 `activated` 表示连续 4 次采样均确认前台窗口属于新进程。命令返回 4 且 `launch.state=foregroundUnconfirmed` 时，查 `windowNotReady`、`contextChanged`、`providerTimeout`、`providerUnavailable` 或 `notConfirmed`。目标可能已经在运行，不要重发启动。测试是否全屏、后续窗口是否保持前台须按实际用例验收，失败时保留原结论和退出流程。
 
 ### 一次确认
 
@@ -224,7 +236,7 @@ if ($notice.reminderClaimed) {
 
 #### 跨对话恢复
 
-v0.2.20 在新对话首次使用 Skill 时后台执行一次 `& $entry -Action recover`。它检查当前账号、当前 Windows 调度会话在同一安装中的各项目，只接管首次明确选择显示、却因桌面忙碌而被跳过的未发提醒。无需任务 ID。不会扫描聊天历史，也不会创建计划任务或后台服务。
+在新对话首次使用 Skill 时后台执行一次 `& $entry -Action recover`。它检查当前账号、当前 Windows 调度会话在同一安装中的各项目，只接管首次明确选择显示、却因桌面忙碌而被跳过的未发提醒。无需任务 ID。不会扫描聊天历史，也不会创建计划任务或后台服务。
 
 - **原监听者优先**。按 ID 等待与自动恢复共用每个任务的 Windows 互斥量。等待进程结束或被中断时系统自动释放。原进程仍在时，其他恢复调用跳过该项。没有可接管项时立即返回。最初的两小时期限不会重置。
 - **领取 60 秒**。仅处理 `reminderClaimed=true` 的 `items` 或按 ID 等待的 `reminderClaim`。按 `claimExpiresAt` 核对时间。领取期间普通状态仍为 `busy`。新会话可后台等到领取到期后自动接管，重新核对目标，换发新编号。过期客户端既不能确认送达，也不能提交选择。领取不占用测试桌面。
@@ -289,13 +301,13 @@ if ($job.state -in 'queued','running') {
 - `& $entry -Action wait -JobId $key -Until review` 现在等待用例结束。`reviewPending=true` 表示本轮有可供用户选择的实例，按[一次确认](#一次确认)处理。直接查询旧任务时不要重复提问。
 - 只在本次显示请求遇到占用且 `reminderPending=true` 时，用 `-Until reminder` [等待一次空闲提醒](#队列空闲后补问一次)。下方后台示例中，在 `-Action wait` 后加上 `-Until reminder`。收到结果只在 `reminderClaimed=true` 时核对和补问。
 - `wait` 默认最多等 86400 秒，`-WaitSeconds 0` 只查一次。等候到期返回 3 和 `waitExpired=true`，原任务继续。用原 ID 重新等待。测试本身也可能返回 3，要核对回执。人工待办立即返回 4，先处理人工步骤。
-- 在有 `functions.exec`、`notify` 和后台命令会话的 Codex 环境里，替换下面的 ID，在一个后台调用内运行。示例使用 Windows PowerShell 和默认 Skill 路径。自定义目录时沿用原入口与 `-InstallRoot`。只把任务 ID 带入命令，不拼接测试输出。 外层 PowerShell 用 `exit $LASTEXITCODE` 保留具体退出码。
+- 在有 `functions.exec`、`notify` 和后台命令会话的 Codex 环境里，替换下面的 ID，在一个后台调用内运行。示例使用默认安装位置的 PowerShell 7 和默认 Skill 路径。5.1 环境用系统目录下的 `powershell.exe`。自定义目录时沿用原入口与 `-InstallRoot`。只把任务 ID 带入命令，不拼接测试输出。 外层 PowerShell 用 `exit $LASTEXITCODE` 保留具体退出码。
 
 ~~~javascript
 // @exec: {"yield_time_ms": 1}
 const id = "REPLACE_WITH_JOB_ID"
 if (!/^[0-9a-f]{32}$/.test(id)) throw Error("Invalid job ID")
-const cmd = 'powershell.exe -NoProfile -NonInteractive -File "$HOME\\.codex\\skills\\rdp-test-runner\\scripts\\Invoke-RdpTest.ps1" -Action wait -JobId ' + id + '\nexit $LASTEXITCODE'
+const cmd = '& "$env:ProgramFiles\\PowerShell\\7\\pwsh.exe" -NoProfile -NonInteractive -File "$HOME\\.codex\\skills\\rdp-test-runner\\scripts\\Invoke-RdpTest.ps1" -Action wait -JobId ' + id + '\nexit $LASTEXITCODE'
 let task = await tools.exec_command({cmd, yield_time_ms: 30000})
 let output = task.output
 while (task.session_id) {
@@ -343,7 +355,7 @@ try {
 
 授权保存在这台电脑执行器的登记目录，随工具包复制的只有代码。使用前确认测试程序和依赖可信、静音、只在独立会话操作，核对参数、环境变量和产物。普通权限程序依然能访问当前账号的文件。两种授权都绑定同一个提交和执行账号、项目、套件与固定参数。默认快照授权还绑定一次登记和完整快照。仅支持嵌入 `asInvoker` 清单且未申请 UIAccess 的直接 EXE。脚本、交互、管理员、权限不明的入口和参数覆盖均不支持自动审批。
 
-部署者在 Windows PowerShell 5.1 中用下面的命令管理授权。先检查 `$report`，从实际审查的版本填写 `$reviewed`，不要自动把当前快照当作已授权版本。将套件名和项目名替换为本机已登记的值。
+部署者在 PowerShell 中用下面的命令管理授权。先检查 `$report`，从实际审查的版本填写 `$reviewed`，不要自动把当前快照当作已授权版本。将套件名和项目名替换为本机已登记的值。
 
 ~~~powershell
 $project = 'my-app'

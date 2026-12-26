@@ -1,6 +1,7 @@
 # Exercise the installed CLI and registration using a private temporary registry.
 # Every CLI run below either queries synthetic job records or rejects input before scheduling.
 $ErrorActionPreference = 'Stop'
+
 $runner = Split-Path $PSScriptRoot -Parent
 . "$runner\Common.ps1"
 . "$runner\WorkerSupport.ps1"
@@ -52,6 +53,15 @@ try {
     [IO.File]::WriteAllText((Join-Path $source 'suite.ps1'), 'throw "This fixture must never execute"')
     [void][IO.Directory]::CreateDirectory((Join-Path $source 'nested\empty'))
     [IO.File]::WriteAllText((Join-Path $source 'nested\fixture.txt'), 'immutable test evidence')
+    Check 'script host follows the current edition and ISO-looking data stays literal' {
+        $expected=if ($PSEdition -eq 'Core') { Join-Path $PSHOME 'pwsh.exe' } else { Join-Path $PSHOME 'powershell.exe' }
+        Require ($shell -ieq $expected) 'Unexpected script runtime.'
+        $iso='2026-01-02T03:04:05.1234567+08:00'
+        $file=Join-Path $root 'wire.json'
+        Write-RdpJson $file @{argument=$iso;deadline=$iso}
+        $doc=Read-RdpJson $file
+        Require ($doc.argument -is [string] -and $doc.argument -ceq $iso -and $doc.deadline -ceq $iso) 'Timestamp shape changed.'
+    }
     Save-TestManifest (New-Manifest)
     Check 'buffered snapshot hashes match the original byte index, including empty directories and rebuilt EXE exclusions' {
         $sample=Join-Path $root 'digest-check'

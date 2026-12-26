@@ -14,6 +14,7 @@ param(
     [string]$ConfirmCleanup,
     [ValidateNotNullOrEmpty()][string]$CleanupPaths,
     [ValidateNotNullOrEmpty()][string]$LaunchPaths,
+    [switch]$ForegroundLast,
     [ValidatePattern('\A[A-F0-9]{64}\z')][string]$LaunchId,
     [string]$CleanupDescription,
     [ValidateRange(0,300)][int]$CleanupGraceSeconds,
@@ -35,12 +36,14 @@ function Wait-RdpReceipt {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $token = 'RdpReceipt.' + [guid]::NewGuid().ToString('N')
     $watch = $null
+    $parse = @{}
+    if ($PSVersionTable.PSVersion -ge [version]'7.5') { $parse.DateKind='String' }
     try {
         while ($true) {
             $raw = & $cli status $JobId
             $code = $LASTEXITCODE
             if (!$raw) { throw "No status returned for $JobId." }
-            $receipt = ConvertFrom-Json -InputObject ($raw -join ' ')
+            $receipt = ConvertFrom-Json -InputObject ($raw -join ' ') @parse
             if ($receipt.id -cne $JobId) { throw 'Unexpected status ID.' }
             if ($code -ne 0 -or $receipt.state -cnotin 'queued','running' -or
                 ($Until -eq 'started' -and $receipt.state -ceq 'running') -or !$WaitSeconds) {
@@ -124,7 +127,8 @@ try {
         }
         $options+=@('--paths',$LaunchPaths)
         if ($Action -eq 'launch') { $options+=@('--launch-id',$LaunchId) }
-    } elseif ($LaunchPaths -or $LaunchId) { throw 'Launch options require prepareLaunch or launch.' }
+        if ($ForegroundLast) { $options+='--foreground-last' }
+    } elseif ($LaunchPaths -or $LaunchId -or $ForegroundLast) { throw 'Launch options require prepareLaunch or launch.' }
     if ($BatchId -and ($Action -ne 'review' -or $Choice -cnotin 'showUac','showConsoleUac')) { throw '-BatchId requires review and a specific UAC choice.' }
     if ($Action -eq 'delivered') {
         if (!$OfferId -or $OfferId -ceq ('0'*32) -or $OfferId -ceq $JobId -or $Choice) {
@@ -223,6 +227,9 @@ try {
     # Never direct a chat-only workflow at an installation with a desktop preview.
     if ($LaunchPaths -or $HighLoadApps -or $Action -in 'pause','resumeQueue','allowHandoff','resources' -or $CleanupPaths -or $ConfirmCleanup -or $PromptForCleanup -or $Action -in 'review','recover','delivered' -or $Until -eq 'reminder') {
         $helper=Join-Path $InstallRoot 'RdpCleanup.exe'
+        if ($ForegroundLast -and (![IO.File]::Exists($helper) -or [Reflection.AssemblyName]::GetAssemblyName($helper).Version -lt [version]'0.2.21.0')) {
+            throw 'Update the runner to v0.2.21 or later for foreground verification.'
+        }
         if (![IO.File]::Exists($helper) -or [Reflection.AssemblyName]::GetAssemblyName($helper).Version -lt [version]'0.2.20.0') {
             throw 'Update the runner to v0.2.20 or later for console launch, handoff protection and exit review.'
         }

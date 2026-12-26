@@ -43,7 +43,8 @@ function Exit-RdpLifecycle {}
     $manifest = "$dir\desktop-tests.json"
     $xml = [IO.File]::ReadAllText("$dir\Sample.manifest").Replace('requireAdministrator','asInvoker')
     [IO.File]::WriteAllText("$dir\TestApp.manifest",$xml)
-    $compiler = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
+    . "$runner\AutoDesktop.ps1"
+    $compiler = Join-Path (Get-RdpFrameworkDirectory) 'csc.exe'
     & $compiler /nologo /target:winexe "/win32manifest:$dir\TestApp.manifest" "/out:$dir\TestApp.exe" "$dir\Sample.cs"
     if ($LASTEXITCODE) { throw 'Compilation failed.' }
     $suite = @{executable='TestApp.exe';workingDirectory='.';timeoutSeconds=5;arguments=@('default')

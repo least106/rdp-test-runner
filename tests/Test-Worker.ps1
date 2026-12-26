@@ -290,6 +290,7 @@ exit 0
         New-Submission @{mode='probe';project=$null;suite=$null;snapshot=$null}
         $r = Run-Submitted 'passed'
         Require ($r.inputDesktop -eq 'Default' -and $null -eq $r.processExitCode -and
+            $r.workerEdition -ceq $PSEdition -and $r.workerPowerShell -ceq $PSVersionTable.PSVersion.ToString() -and
             $r.workerConsole -eq 'unrelated') 'Bad probe result or attempted console change in a simulated RDP.'
         $original = [IO.File]::ReadAllText("$root\jobs\$script:job\result.json")
         Reject { Invoke-RdpWorker $config $script:job } '*claimed*'

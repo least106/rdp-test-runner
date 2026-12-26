@@ -2,19 +2,23 @@
 
 [English](README.en.md) · [下载 Skill](https://github.com/least106/rdp-test-runner/releases/latest/download/rdp-test-runner.zip) · [SHA-256](https://github.com/least106/rdp-test-runner/releases/latest/download/rdp-test-runner.zip.sha256) · [MIT](LICENSE)
 
-在 Windows 工作桌面发起 GUI 测试，让点击、拖动和窗口激活发生在**同一台电脑的另一个 RDP 会话**。可以用 Codex Skill，也可以直接用 Windows PowerShell。每个任务都有独立的 ID、退出码、日志和产物目录。
+在 Windows 工作桌面发起 GUI 测试，让点击、拖动和窗口激活发生在**同一台电脑的另一个 RDP 会话**。可以用 Codex Skill，也可以直接用 PowerShell。每个任务都有独立的 ID、退出码、日志和产物目录。
 
 > 用 $rdp-test-runner 在独立 RDP 会话跑当前项目的 smoke，给我任务 ID 和测试结果。
 
 ## 使用前
 
-- **v0.2.20 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上运行 Windows PowerShell 5.1。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
+推荐使用 [PowerShell 7.6 或更高的 7.x 版本](https://learn.microsoft.com/zh-cn/powershell/scripting/install/install-powershell-on-windows)，Windows PowerShell 5.1 为可选兼容环境。请使用 64 位安装程序，为所有用户安装到 `%ProgramFiles%\PowerShell\7`。部署和运行使用 Windows 自带的 .NET Framework 编译器，无需安装 .NET SDK。
+
+无控制台执行器优先选用上述目录中的 `pwsh.exe`。没有合适的版本时才查找系统的 `powershell.exe`。任务开始后不会换版本重试。脚本套件和绘制探针沿用执行进程的版本，队列调度沿用提交端版本。可在 `started.json` 和 `result.json` 中查看 `workerEdition` 与 `workerPowerShell`。旧版直接以 Windows PowerShell 启动的计划任务会保留原入口。
+
+- **v0.2.21 默认只复用工具管理的测试桌面。** 在同一账号的本机控制台上发起测试。系统支持并已启用 [Windows 子会话](https://learn.microsoft.com/zh-cn/windows/win32/termserv/child-sessions) 并通过登录前检查时，可以从没有 RDP 连接的状态直接发起测试。
 - 每台电脑只需配置一次最低权限的按需计划任务。无需常驻服务。使用外部 RDP 时需指定专用测试连接。系统无法自动登录时，可选择[一次性本地配置或手动连接](skills/rdp-test-runner/references/setup.md#windows-要求额外登录时)。
 - 只登记可信的静音测试程序。桌面分离不会隔离同一账号的文件权限或音频设备。不同信任级别的项目应使用独立账号和安装目录。
 
 ## 1. 安装 Codex Skill
 
-下载上方 ZIP 和校验文件，在下载目录打开 Windows PowerShell。首次安装运行整个代码块。已有安装时，只运行前三行校验文件，然后转到[升级到 v0.2.20](#升级到-v0220)。
+下载上方 ZIP 和校验文件，在下载目录打开 PowerShell，先用 `$PSVersionTable.PSVersion` 确认调用端版本。首次安装运行整个代码块。已有安装时，只运行前三行校验文件，然后跳到[升级到 v0.2.21](#升级到-v0221)。
 
 ~~~powershell
 $zip = Join-Path $PWD 'rdp-test-runner.zip'
@@ -34,9 +38,9 @@ $entry = Join-Path $kit 'scripts\Invoke-RdpTest.ps1'
 
 `sessions` 在安装执行器前也能运行。没有候选时，安装执行器后可查询自动桌面条件。Skill 始终拒绝工作会话、控制台和会话 0。换电脑时重复本节和下一节，不复制旧电脑的安装状态。
 
-### 升级到 v0.2.20
+### 升级到 v0.2.21
 
-支持未定制的 v0.1.0 和 v0.2.0 至 v0.2.19。等任务结束、自动桌面释放，关闭退出授权窗口并备份本地配置。把校验过的 ZIP 解压到新的空目录，在新解压的 `rdp-test-runner` 目录打开 Windows PowerShell。自定义安装请将 `$runner` 改为原执行器目录。
+支持未定制的 v0.1.0 和 v0.2.0 至 v0.2.20。等任务结束、自动桌面释放，关闭退出授权窗口并备份本地配置。把校验过的 ZIP 解压到新的空目录，在新解压的 `rdp-test-runner` 目录打开 PowerShell，先用 `$PSVersionTable.PSVersion` 确认调用端版本。自定义安装请将 `$runner` 改为原执行器目录。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -44,11 +48,11 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpDesktop.exe','RdpCleanup.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.2.19.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.2.21.0') { throw "Unexpected version of $name" }
 }
 ~~~
 
-两项版本检查都通过后，把旧 Skill 备份到技能目录之外，将新解压的 `rdp-test-runner` 放到原位置，再开启新对话。默认保留计划任务、项目、授权和历史结果，无需重新注册。仅替换 Skill 不能启用新版退出流程。详见[升级执行器](skills/rdp-test-runner/references/setup.md#升级执行器)。
+两项版本检查都通过后，把旧 Skill 备份到技能目录之外，将新解压的 `rdp-test-runner` 放到原位置，再开启新对话。默认保留计划任务、项目、授权和历史结果，无需重新注册。执行器与 Skill 需一同更新才能使用前台交接。详见[升级执行器](skills/rdp-test-runner/references/setup.md#升级执行器)。
 
 ## 2. 每台电脑配置一次执行器
 
@@ -74,7 +78,7 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
 从 v0.2.8 起，新安装通过 `RdpDesktop.exe --worker` 启动执行器，避免为测试脚本打开额外的终端。测试应用自己的窗口照常显示。旧安装升级后保留原动作，执行器会先核验身份再脱离自己的控制台，启动瞬间仍可能闪窗。
 
-要切换旧入口，请等所有任务结束、受管桌面释放，关闭退出授权窗口，备份计划任务定义和权限。由部署者在新版 Skill 目录运行下面的命令。回退时换成 `-WorkerHost Legacy`。更新只接受符合原安装路径、账号及最低权限要求的任务。
+要切换旧入口，请等所有任务结束、受管桌面释放，关闭退出授权窗口，备份计划任务定义和权限。由部署者在新版 Skill 目录运行下面的命令。仅在有 Windows PowerShell 5.1 的机器上，可用 `-WorkerHost Legacy` 回退。更新只接受符合原安装路径、账号及最低权限要求的任务。
 
 ~~~powershell
 & .\scripts\runner\Update-Runner.ps1 -InstallRoot $runner -WorkerHost Windowless
@@ -231,9 +235,11 @@ Skill 提交默认立即返回任务 ID。保存这个 ID，在同一提交账�
 
 ### 在主桌面分别确认启动和退出
 
-v0.2.20 可为**可见、同账号的专用 RDP** 一次启动一到两个用户指定的可信桌面程序。先运行普通权限观察用例。用 `prepareLaunch` 核对清单，明确选择后才由 `launch` 提请本人在主桌面确认 `RdpLaunch.exe`。程序只在指定 RDP 启动。结束时按实际观察到的实例重新询问，选 `showConsoleUac` 才在主桌面确认 `RdpCleanup.exe`。两次独立决定，不保存启动授权。
+v0.2.21 可为**可见、同账号的专用 RDP** 一次启动一到两个用户指定的可信桌面程序。先运行普通权限观察用例。用 `prepareLaunch` 核对清单，明确选择后才由 `launch` 提请本人在主桌面确认 `RdpLaunch.exe`。程序只在指定 RDP 启动。结束时按实际观察到的实例重新询问，选 `showConsoleUac` 才在主桌面确认 `RdpCleanup.exe`。两次独立决定，不保存启动授权。
 
 无管理员常驻服务。启动助手通过 Windows 任务计划程序短暂进入本轮 RDP，删除无触发器的临时任务后才能启动程序。只用可信程序及其安装目录，不接受命令行参数。应用自身的额外提示、系统策略、启动失败或退出归属不明，均可能使两次确认无法完成。详见[主桌面启动](skills/rdp-test-runner/references/setup.md#主桌面启动)。
+
+需要全屏程序主动取得前台时，把它放在核准列表的最后一项，并在预览和启动时都加 `-ForegroundLast`。启动器只在指定的 RDP 内短暂显示状态窗口，无需点击。`launch.foreground` 返回 `activated` 或 `alreadyForeground` 表示已连续核对前台。`foregroundUnconfirmed` 表示程序可能已启动，先按原 ID 查看状态，不要重发启动。全屏状态仍由测试用例独立验证。详见[前台选项](skills/rdp-test-runner/references/setup.md#仅让最后一个程序在测试桌面取得前台)。
 
 ### 手动启动的程序和退出授权
 
@@ -296,7 +302,7 @@ CLI 可用 `inspect --project NAME --suite NAME`、`run --mode auto|interactive|
 
 ### 本地回归
 
-下列检查使用普通权限 Windows PowerShell 5.1，无需交互桌面。退出授权检查只使用临时创建的静默样例，不提升权限。逐个运行，失败时查看具体报错。
+下列检查在普通权限 PowerShell 7.6 和兼容的 Windows PowerShell 5.1 中均可运行。每个脚本用独立进程运行。退出授权检查只使用临时创建的静默样例，不提升权限。逐个运行，失败时查看具体报错。
 
 ~~~powershell
 .\tests\Test-JobProcess.ps1

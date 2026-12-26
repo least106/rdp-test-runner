@@ -11,7 +11,7 @@ using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("0.2.20.0")]
+[assembly: AssemblyVersion("0.2.21.0")]
 
 namespace RdpTest {
     [DataContract]
@@ -229,13 +229,26 @@ namespace RdpTest {
                 return 1;
             }
         }
-        // Task Scheduler must start a GUI-subsystem image. Starting powershell.exe
+        // Only machine installations, never the task's PATH or project environment.
+        // Pick once. A failed worker must never replay a job in a different shell.
+        internal static string WorkerShell() {
+            string core = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                                       @"PowerShell\7\pwsh.exe");
+            if (File.Exists(core)) {
+                var info = FileVersionInfo.GetVersionInfo(core);
+                if (info.FileMajorPart==7 && info.FileMinorPart>=6) return core;
+            }
+            string legacy=Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+            if (File.Exists(legacy)) return legacy;
+            throw new FileNotFoundException("Install PowerShell 7.6+ for all users on this PC.");
+        }
+        // Task Scheduler must start a GUI-subsystem image. Starting a console shell
         // with -WindowStyle Hidden may already have created a Windows Terminal tab.
         static int RunWorker(string id) {
             string root = AppDomain.CurrentDomain.BaseDirectory;
             string script = Path.Combine(root, "Worker.ps1");
             var start = new ProcessStartInfo {
-                FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+                FileName = WorkerShell(),
                 Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script + "\" -JobId " + id,
                 WorkingDirectory = root,
                 UseShellExecute = false,

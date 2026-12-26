@@ -5,7 +5,6 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
@@ -138,11 +137,16 @@ namespace RdpTest {
                 session + "." + Guid.ParseExact(id,"N").ToString("N") + "." + pid + "." +
                 Int64.Parse(stamp, NumberStyles.None, CultureInfo.InvariantCulture);
         }
+        // The Core overload of TryOpenExisting cannot request synchronize-only
+        // access. Never ask for rights to modify the elevated ready event.
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+        static extern SafeWaitHandle OpenEvent(uint rights, bool inherit, string name);
+        [DllImport("kernel32.dll")]
+        static extern uint WaitForSingleObject(SafeWaitHandle handle, uint milliseconds);
         public static bool Approved(string id, int session, int pid, string stamp) {
-            EventWaitHandle ready;
-            if (!EventWaitHandle.TryOpenExisting(Signal(id,session,pid,stamp), EventWaitHandleRights.Synchronize, out ready))
-                return false;
-            using (ready) return ready.WaitOne(0);
+            const uint Synchronize=0x00100000;
+            using (var ready=OpenEvent(Synchronize,false,Signal(id,session,pid,stamp)))
+                return !ready.IsInvalid && WaitForSingleObject(ready,0)==0;
         }
         public static string Request(string id, int session, int pid, string stamp) {
             string name = Signal(id,session,pid,stamp);

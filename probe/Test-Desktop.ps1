@@ -18,7 +18,8 @@ if ($session -eq 0 -or $session -eq (Get-IsolatedConsoleSessionId) -or $match.Co
 }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
-Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+$drawing = if ($PSEdition -eq 'Core') { 'System.Drawing.Primitives' } else { 'System.Drawing' }
+Add-Type -ReferencedAssemblies $drawing -TypeDefinition @'
 using System;
 using System.Drawing;
 using System.Runtime.InteropServices;

@@ -5,7 +5,8 @@ $ErrorActionPreference = 'Stop'
 $root = (New-Item -ItemType Directory -Path $Destination).FullName
 $runner = Split-Path $PSScriptRoot -Parent
 . "$runner\Common.ps1"
-$compiler = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
+. "$runner\AutoDesktop.ps1"
+$compiler = Join-Path (Get-RdpFrameworkDirectory) 'csc.exe'
 [IO.File]::WriteAllText("$root\Sample.cs",'class Sample { static int Main() { return 97; } }')
 [IO.File]::WriteAllText("$root\Sample.manifest",@'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>

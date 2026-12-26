@@ -46,7 +46,7 @@ try {
     Add-Type -AssemblyName System.Runtime.Serialization
     $script:calls=0
     function Invoke-RdpLaunchUac([string]$Helper) {
-        Require ([Reflection.AssemblyName]::GetAssemblyName($Helper).Version -eq [version]'0.2.20.0') 'Missing launch helper.'
+        Require ([Reflection.AssemblyName]::GetAssemblyName($Helper).Version -eq [version]'0.2.21.0') 'Missing launch helper.'
         # Inspect its embedded immutable payload and validate both routes in memory.
         $asm=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($Helper))
         $data=$asm.GetType('RdpTest.Launch').GetField('Payload','NonPublic,Static').GetRawConstantValue()
@@ -54,6 +54,25 @@ try {
         $serializer=[Runtime.Serialization.Json.DataContractJsonSerializer]::new($asm.GetType('RdpTest.LaunchPlan'))
         $bound=$serializer.ReadObject([IO.MemoryStream]::new($bytes))
         Require ($bound.targets.Count -eq 2 -and $bound.targets[1].path -ceq $second -and $bound.id -ceq $job) 'Incorrect targets.'
+        Require ($bound.foregroundLast -and $bound.targets[-1].image -ceq 'TestSecond.exe') 'Lost foreground target.'
+        $guard=$asm.GetType('RdpTest.LaunchFocus').GetMethod('Ready',[Reflection.BindingFlags]'Static,NonPublic')
+        $stamp=[uint32]41323
+        Require ($guard.Invoke($null,@(22,22,11,$stamp,$stamp,1200))) 'Valid RDP route rejected.'
+        foreach($bad in @(@(11,11,11,$stamp,$stamp,1200),@(11,22,11,$stamp,$stamp,1200),
+            @(22,22,0,$stamp,$stamp,1200),@(0,0,11,$stamp,$stamp,1200),@(22,22,11,$stamp,[uint32]41324,1200),
+            @(22,22,11,$stamp,$stamp,999))) {
+            Require (!$guard.Invoke($null,$bad)) 'Unsafe console, unrelated session or recent remote input accepted.'
+        }
+        $transfer=$asm.GetType('RdpTest.LaunchFocus').GetMethod('CanTransfer',[Reflection.BindingFlags]'Static,NonPublic')
+        $status=[IntPtr]::new(66)
+        $otherWindow=[IntPtr]::new(67)
+        Require ($transfer.Invoke($null,@($status,$status,$stamp,$stamp,[long]2199))) 'Valid handoff rejected.'
+        foreach($bad in @(@($status,$otherWindow,$stamp,$stamp,[long]100),
+            @([IntPtr]::Zero,[IntPtr]::Zero,$stamp,$stamp,[long]100),
+            @($status,$status,$stamp,[uint32]41324,[long]100),
+            @($status,$status,$stamp,$stamp,[long]2200))) {
+            Require (!$transfer.Invoke($null,$bad)) 'Lost foreground, user input or deadline ignored.'
+        }
         $at=$bound.issued
         Require ($bound.Route(11,11,$sid,1100,2200,$at) -and $bound.Route(22,11,$sid,1100,2200,$at+599999999)) 'Missing route.'
         Require (!$bound.Route(22,22,$sid,1100,2200,$at) -and !$bound.Route(22,11,$sid,1100,2201,$at) -and
@@ -69,7 +88,9 @@ try {
         $script:calls++
         return 1223
     }
-    function Try-Plan([string]$List=$paths,[string]$Key) { Invoke-RdpLaunch $config $client $lab $job $List $Key }
+    function Try-Plan([string]$List=$paths,[string]$Key,[switch]$Focus) {
+        Invoke-RdpLaunch $config $client $lab $job $List $Key -ForegroundLast:$Focus
+    }
     $client.Elevated=$true
     Reject { Try-Plan }
     $client.Elevated=$false
@@ -100,11 +121,20 @@ try {
     Reject { Try-Plan $paths $key }
     Require (!$script:calls) 'Consent invoked despite changed scope.'
     'PASS preview, stale answer, changed files, cancellation and replay are inert'
-    $choice=Try-Plan
-    $other=Try-Plan
-    $reply=Try-Plan $paths $choice.launchId
-    Require ($reply.state -ceq 'declined' -and $reply.code -eq 1223) 'Wrong decline receipt.'
+    $plain=Try-Plan
+    $choice=Try-Plan -Focus
+    Require (!$plain.foregroundLast -and $choice.foregroundLast) 'A default launch was opted into activation.'
+    Reject { Try-Plan $paths $plain.launchId -Focus }
     Reject { Try-Plan $paths $choice.launchId }
+    Reject { Try-Plan "$second|$first" $choice.launchId -Focus }
+    Require (!$script:calls -and (Get-RdpFocusResult 10) -eq 'alreadyForeground' -and
+        (Get-RdpFocusResult 11) -eq 'activated' -and (Get-RdpFocusResult 50) -eq 'notConfirmed' -and
+        (Get-RdpFocusResult 52) -eq 'providerTimeout') 'Changed focus binding or bad receipt.'
+    'PASS exact foreground selection, no implicit activation, reordered targets and changed choices rejected'
+    $other=Try-Plan
+    $reply=Try-Plan $paths $choice.launchId -Focus
+    Require ($reply.state -ceq 'declined' -and $reply.code -eq 1223) 'Wrong decline receipt.'
+    Reject { Try-Plan $paths $choice.launchId -Focus }
     Reject { Try-Plan $paths $other.launchId }
     Require ($script:calls -eq 1 -and !@(Get-ChildItem -LiteralPath $lab -Directory).Count) 'Retry or leftover.'
     Require ((Get-RdpLaunchCode 43) -ceq 'partialOrEarlyExit' -and (Get-RdpLaunchCode 48) -ceq 'expired') 'Wrong outcome.'

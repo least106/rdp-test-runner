@@ -1,4 +1,4 @@
-// Windows PowerShell 5.1 / .NET Framework. No installed COM wrappers are needed.
+// Windows PowerShell / PowerShell 7 and the .NET Framework viewer. No installed COM wrappers are needed.
 using System;
 using System.ComponentModel;
 using System.Diagnostics;

@@ -1,4 +1,4 @@
-# Run from Windows PowerShell. Each invocation prints one JSON value on stdout.
+# Run from PowerShell on Windows. Each invocation prints one JSON value on stdout.
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Common.ps1"
 . "$PSScriptRoot\Session.ps1"
@@ -78,7 +78,7 @@ function Write-RdpIntakeStatus($Record,$Inbox) {
 try {
     $command = $args[0]
     if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumequeue','allowhandoff','run','resume','status','cancel','stop','review','remind','recover','delivered','drain','preparelaunch','launch') {
-        throw 'Usage: rdp-test sessions | projects | desktop | queue | resources | pause | resumeQueue | allowHandoff ID | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300]] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300]] | prepareLaunch ID --paths PATHS | launch ID --paths PATHS --launch-id DIGEST | status ID | cancel ID | stop ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac|showConsoleUac [--batch ID]'
+        throw 'Usage: rdp-test sessions | projects | desktop | queue | resources | pause | resumeQueue | allowHandoff ID | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300]] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300]] | prepareLaunch ID --paths PATHS [--foreground-last] | launch ID --paths PATHS --launch-id DIGEST [--foreground-last] | status ID | cancel ID | stop ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac|showConsoleUac [--batch ID]'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -120,12 +120,14 @@ try {
     $inbox = Join-Path $config.stateRoot ('inbox\' + $identity.UserSid)
     if ($command -in 'preparelaunch','launch') {
         $prepare=$command -eq 'preparelaunch'
+        $expected=if ($prepare) {4} else {6}
+        $focus=$args.Count -eq ($expected+1) -and $args[-1] -ceq '--foreground-last'
         if ($args[1] -cnotmatch '\A[a-f0-9]{32}\z' -or $args[2] -cne '--paths' -or !$args[3] -or
-            ($prepare -and $args.Count -ne 4) -or (!$prepare -and ($args.Count -ne 6 -or
+            (!$focus -and $args.Count -ne $expected) -or (!$prepare -and (
             $args[4] -cne '--launch-id' -or $args[5] -cnotmatch '\A[A-F0-9]{64}\z'))) {
             throw 'Use prepareLaunch with the job and paths, then launch only for that exact choice.'
         }
-        $reply=Invoke-RdpLaunch $config $identity $inbox $args[1] $args[3] $args[5]
+        $reply=Invoke-RdpLaunch $config $identity $inbox $args[1] $args[3] $args[5] -ForegroundLast:$focus
         Write-RdpReply $reply
         if ($reply.state -notin 'awaitingLaunchChoice','started') { exit 4 }
         exit 0

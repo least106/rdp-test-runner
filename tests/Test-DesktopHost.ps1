@@ -21,6 +21,10 @@ $ErrorActionPreference='Stop'
 Add-Type -Name TestWindow -Namespace Fixture -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")]public static extern System.IntPtr GetConsoleWindow();'
 if ([Fixture.TestWindow]::GetConsoleWindow() -ne [IntPtr]::Zero) { exit 16 }
 if ($args.Count -or $JobId -cne 'JOB_NONCE') { exit 17 }
+$core=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PowerShell\7\pwsh.exe'
+if ([IO.File]::Exists($core) -and (Get-Item $core).VersionInfo.FileMinorPart -ge 6) {
+    if ($PSEdition -ne 'Core' -or $PSHOME -ine (Split-Path $core)) { exit 18 }
+} elseif ($PSEdition -ne 'Desktop') { exit 19 }
 exit 23
 '@.Replace('JOB_NONCE',$nonce))
     foreach ($value in $nonce,('0'*32),"$nonce extra",'invalid') {

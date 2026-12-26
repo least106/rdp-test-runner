@@ -1,25 +1,65 @@
 #requires -Version 5.1
 # CLI and provisioning helpers. The private viewer runs in a separate .NET process.
-function New-RdpDesktopBinary([string]$Destination,[switch]$ExitReview,[string]$LaunchPlan) {
-    if ([IO.File]::Exists($Destination)) { throw "Refusing to overwrite $Destination" }
-    . "$PSScriptRoot\Session.ps1"
-    $provider = [Microsoft.CSharp.CSharpCodeProvider]::new()
-    $settings = [CodeDom.Compiler.CompilerParameters]::new()
-    $settings.GenerateExecutable = $true
-    $settings.OutputAssembly = $Destination
-    $settings.CompilerOptions = '/target:winexe /optimize+ /warnaserror+'
-    $settings.ReferencedAssemblies.AddRange([string[]]@('System.dll','System.Core.dll','System.Drawing.dll',
-        'System.Windows.Forms.dll','System.Runtime.Serialization.dll','System.Xml.dll'))
+# Both PowerShell editions build the same .NET Framework executables. No SDK,
+# package restore, shell string, PATH search or second PowerShell is involved.
+function Get-RdpFrameworkDirectory {
+    $fx = if ([Environment]::Is64BitProcess) { 'Framework64' } else { 'Framework' }
+    Join-Path ([Environment]::GetFolderPath('Windows')) "Microsoft.NET\$fx\v4.0.30319"
+}
+
+function New-RdpFrameworkImage {
+    param([string]$Destination,[string[]]$Sources,
+          [ValidateSet('winexe','exe','library')][string]$Target='winexe',[switch]$Automation)
+    $targetPath = [IO.Path]::GetFullPath($Destination)
+    if ([IO.File]::Exists($targetPath)) { throw "Refusing to overwrite $targetPath" }
+    $runtime = Get-RdpFrameworkDirectory
+    $compiler = Join-Path $runtime 'csc.exe'
+    if (![IO.File]::Exists($compiler)) { throw "Windows .NET Framework compiler missing: $compiler" }
+    $refs = @('mscorlib','System','System.Core','System.Drawing','System.Windows.Forms','System.Runtime.Serialization','System.Xml')
+    if ($Automation) { $refs += 'Microsoft.CSharp','WPF\UIAutomationClient','WPF\UIAutomationTypes','WPF\WindowsBase' }
+    $build = Join-Path ([IO.Path]::GetDirectoryName($targetPath)) ('compile-'+[guid]::NewGuid().ToString('N'))
+    $null = [IO.Directory]::CreateDirectory($build)
+    $image = Join-Path $build ([IO.Path]::GetFileName($targetPath))
+    $files = @()
+    $proc = [Diagnostics.Process]::new()
     try {
-        if ($LaunchPlan) {
-            $null = $settings.ReferencedAssemblies.Add('Microsoft.CSharp.dll')
-            if ($ExitReview -or $LaunchPlan -cnotmatch '\A[A-Za-z0-9+/]+=*\z') { throw 'Invalid launch payload.' }
+        $options = @('/nologo','/noconfig','/nostdlib+','/utf8output','/optimize+','/warnaserror+',"/target:$Target",('/out:"'+$image+'"'))
+        foreach ($ref in $refs) { $options += '/reference:"'+$runtime+'\'+$ref+'.dll"' }
+        foreach ($source in $Sources) {
+            $file = Join-Path $build ("source$($files.Count).cs")
+            $files += $file
+            [IO.File]::WriteAllText($file,$source,[Text.UTF8Encoding]::new($true))
+            $options += '"'+$file+'"'
         }
-        $files = if ($LaunchPlan) { 'ProcessActivity.cs','Launch.cs' } elseif ($ExitReview) { 'ProcessActivity.cs','ExitReview.cs' } else { 'DesktopHost.cs','HostMain.cs' }
-        $sources = [string[]]@((Get-IsolatedTestSessionSource); foreach ($file in $files) { [IO.File]::ReadAllText("$PSScriptRoot\$file").Replace('@@LAUNCH_PLAN@@',$LaunchPlan) })
-        $built = $provider.CompileAssemblyFromSource($settings,$sources)
-        if ($built.NativeCompilerReturnValue -ne 0) { throw ($built.Output -join [Environment]::NewLine) }
-    } finally { $provider.Dispose() }
+        $proc.StartInfo = [Diagnostics.ProcessStartInfo]@{
+            FileName=$compiler; Arguments=($options -join ' '); WorkingDirectory=$runtime
+            UseShellExecute=$false; CreateNoWindow=$true; RedirectStandardOutput=$true; RedirectStandardError=$true
+            StandardOutputEncoding=[Text.Encoding]::UTF8; StandardErrorEncoding=[Text.Encoding]::UTF8
+        }
+        if (!$proc.Start()) { throw 'Compiler did not start.' }
+        $stdout = $proc.StandardOutput.ReadToEndAsync()
+        $stderr = $proc.StandardError.ReadToEndAsync()
+        if (!$proc.WaitForExit(30000)) { $proc.Kill(); $proc.WaitForExit(); throw 'Framework compilation timed out.' }
+        if ($proc.ExitCode) { throw "Framework compiler failed ($($proc.ExitCode)): $($stdout.Result) $($stderr.Result)" }
+        [IO.File]::Move($image,$targetPath)
+    } finally {
+        $proc.Dispose()
+        foreach ($file in $files+@($image)) { [IO.File]::Delete($file) }
+        [IO.Directory]::Delete($build,$false)
+    }
+}
+
+function New-RdpDesktopBinary([string]$Destination,[switch]$ExitReview,[string]$LaunchPlan) {
+    . "$PSScriptRoot\Session.ps1"
+    if ($LaunchPlan -and ($ExitReview -or $LaunchPlan -cnotmatch '\A[A-Za-z0-9+/]+=*\z')) { throw 'Invalid launch payload.' }
+    $files = if ($LaunchPlan) { 'ProcessActivity.cs','Launch.cs' } elseif ($ExitReview) { 'ProcessActivity.cs','ExitReview.cs' } else { 'DesktopHost.cs','HostMain.cs' }
+    $sources = [string[]]@((Get-IsolatedTestSessionSource); foreach ($file in $files) { [IO.File]::ReadAllText("$PSScriptRoot\$file").Replace('@@LAUNCH_PLAN@@',$LaunchPlan) })
+    New-RdpFrameworkImage $Destination $sources -Automation:([bool]$LaunchPlan)
+}
+
+function Get-RdpCoreReferences {
+    # Core replaces its default reference set when extra desktop assemblies are requested.
+    @([IO.Directory]::GetFiles("$PSHOME\ref",'*.dll')) + @('System.Drawing.Common','System.Windows.Forms','System.Windows.Forms.Primitives','System.Private.Windows.Core','System.Threading.AccessControl')
 }
 
 # The launch plan is separate from cleanup. Neither submission, inspection
@@ -116,14 +156,22 @@ function Invoke-RdpLaunchUac([string]$Helper) {
     } finally { if ($p) { $p.Dispose() } }
 }
 
-function Invoke-RdpLaunch($Config,$Identity,$Inbox,[string]$Id,[string]$Paths,[string]$LaunchId) {
+function Get-RdpFocusResult([int]$Code) {
+    switch ($Code) {
+        10 {'alreadyForeground'} 11 {'activated'} 49 {'windowNotReady'} 50 {'notConfirmed'}
+        51 {'contextChanged'} 52 {'providerTimeout'} 53 {'providerUnavailable'} default {'notAttempted'}
+    }
+}
+
+function Invoke-RdpLaunch($Config,$Identity,$Inbox,[string]$Id,[string]$Paths,[string]$LaunchId,[switch]$ForegroundLast) {
     $plan=Get-RdpLaunchPlan $Config $Identity $Inbox $Id $Paths
+    $plan | Add-Member NoteProperty foregroundLast $ForegroundLast.IsPresent
     $prefix=Join-Path $Inbox "$Id.launch"
     if (!$LaunchId) {
         $ticket=[pscustomobject]@{plan=$plan;expires=[DateTime]::UtcNow.AddMinutes(5).Ticks}
         $key=Get-RdpIntent @($ticket)
         Write-RdpJson "$prefix.$key.json" $ticket
-        return [pscustomobject]@{id=$Id;state='awaitingLaunchChoice';session=$plan.session;targets=$plan.targets
+        return [pscustomobject]@{id=$Id;state='awaitingLaunchChoice';session=$plan.session;targets=$plan.targets;foregroundLast=$plan.foregroundLast
             launchId=$key;expiresAt=[DateTime]::new($ticket.expires,[DateTimeKind]::Utc).ToString('o')}
     }
     if ($LaunchId -cnotmatch '\A[0-9A-F]{64}\z') { throw 'Invalid launch digest.' }
@@ -149,6 +197,12 @@ function Invoke-RdpLaunch($Config,$Identity,$Inbox,[string]$Id,[string]$Paths,[s
                 [DateTime]::UtcNow.Ticks -ge $ticket.expires) { throw 'Launch request no longer active.' }
             $record.code=Invoke-RdpLaunchUac $helper
             $record.state=Get-RdpLaunchCode $record.code
+            if ($plan.foregroundLast) {
+                $record | Add-Member NoteProperty foreground (Get-RdpFocusResult $record.code)
+                $record | Add-Member NoteProperty foregroundImage $plan.targets[-1].image
+                if ($record.code -in 10,11) { $record.state='started'; $record.code=0 }
+                elseif ($record.code -in 49,50,51,52,53) { $record.state='foregroundUnconfirmed' }
+            }
         } finally { $pin.Dispose() }
     } finally {
         $claim.Dispose()
@@ -179,7 +233,8 @@ function Get-RdpTask($Config,[string]$Root=$PSScriptRoot) {
 
 function Initialize-RdpHost {
     if (!('RdpTest.ChildSession' -as [type])) {
-        Add-Type -Path "$PSScriptRoot\DesktopHost.cs" -ReferencedAssemblies System.Windows.Forms,System.Drawing,System.Core
+        $refs = if ($PSEdition -eq 'Core') { Get-RdpCoreReferences } else { 'System.Windows.Forms','System.Drawing','System.Core' }
+        Add-Type -Path "$PSScriptRoot\DesktopHost.cs" -ReferencedAssemblies $refs
     }
 }
 
@@ -327,7 +382,7 @@ function Start-RdpPrivateViewer($Config, $Identity, [switch]$Check, [string]$Che
                     if (!$Check -and $state.state -ceq 'ready' -and !$ended -and (Get-RdpLiveHost $path)) { return $state }
                 }
             }
-            if ($ended) { throw 'Private viewer exited before connection. Check Windows PowerShell 5.1 and the RDP control.' }
+            if ($ended) { throw 'Private viewer exited before connection. Check the Windows .NET Framework and RDP control.' }
             Start-Sleep -Milliseconds 150
         }
         throw 'Timeout starting the private RDP viewer. No tests were dispatched.'

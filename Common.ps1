@@ -1,4 +1,13 @@
-# Shared by the installed dispatcher and worker. Windows PowerShell 5.1.
+# Shared by the installed dispatcher and worker. PowerShell 7.6+ or Windows PowerShell 5.1.
+# One allowlist for fresh installs, audited upgrades and portable packaging.
+# Only deploy source files. Worker state, registrations and logs stay on the PC.
+function Get-RdpRunnerFiles {
+    'Common.ps1','Session.ps1','AutoDesktop.ps1','DesktopHost.cs','HostMain.cs',
+    'Set-ConsoleStartup.ps1','Set-AutoApproval.ps1','Restore-ConsoleStartup.cmd',
+    'Worker.ps1','WorkerSupport.ps1','JobProcess.cs','ProcessActivity.cs','Launch.cs','ExitReview.cs',
+    'Queue.ps1','rdp-test.ps1','Register-Project.ps1','Remove-RunnerTask.ps1','probe\Test-Desktop.ps1'
+}
+
 function Write-RdpJson {
     param([string]$Path, $Value, [switch]$Replace)
     $temp = Join-Path ([IO.Path]::GetDirectoryName($Path)) ([guid]::NewGuid().ToString('N') + '.tmp')
@@ -9,8 +18,16 @@ function Write-RdpJson {
     } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
 }
 
+function ConvertFrom-RdpJson([string]$Text) {
+    # Timestamps, command arguments and plan IDs are protocol strings. On 7.5+
+    # ConvertFrom-Json otherwise rewrites ISO values into local DateTime objects.
+    if ($PSVersionTable.PSVersion -ge [version]'7.5') {
+        ConvertFrom-Json -InputObject $Text -DateKind String -ErrorAction Stop
+    } else { ConvertFrom-Json -InputObject $Text -ErrorAction Stop }
+}
+
 function Read-RdpJson([string]$Path) {
-    [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) | ConvertFrom-Json -ErrorAction Stop
+    ConvertFrom-RdpJson ([IO.File]::ReadAllText($Path,[Text.Encoding]::UTF8))
 }
 
 function Get-RdpConfiguration {
@@ -407,7 +424,13 @@ function Get-RdpSid([string]$User) {
     ([Security.Principal.NTAccount]::new($User)).Translate([Security.Principal.SecurityIdentifier]).Value
 }
 
-function Get-RdpPowerShell { Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe' }
+function Get-RdpLegacyPowerShell { Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe' }
+
+function Get-RdpPowerShell {
+    # Child scripts must use the calling edition. Never search PATH or a project directory.
+    if ($PSEdition -eq 'Core') { return (Join-Path $PSHOME 'pwsh.exe') }
+    Get-RdpLegacyPowerShell
+}
 
 function Get-RdpActionArguments([string]$InstallRoot) {
     '-NoProfile -WindowStyle Hidden -NonInteractive -ExecutionPolicy Bypass -File "' + (Join-Path $InstallRoot 'Worker.ps1') + '" -JobId "$(Arg0)"'
@@ -419,7 +442,7 @@ function Test-RdpWorkerAction($Action,[string]$Root) {
         return $Action.Arguments -ceq '--worker "$(Arg0)"'
     }
     # Existing registrations stay valid until the operator switches the action.
-    return $Action.Path -ieq (Get-RdpPowerShell) -and $Action.Arguments -ceq (Get-RdpActionArguments $Root)
+    return $Action.Path -ieq (Get-RdpLegacyPowerShell) -and $Action.Arguments -ceq (Get-RdpActionArguments $Root)
 }
 
 function Initialize-RdpActivity {
@@ -440,7 +463,7 @@ function Read-RdpActivity($Started,[string]$Dir) {
         $stream = [IO.File]::Open($path,'Open','Read','ReadWrite,Delete')
         try {
             $reader = [IO.StreamReader]::new($stream)
-            try { $a = $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop }
+            try { $a = ConvertFrom-RdpJson $reader.ReadToEnd() }
             finally { $reader.Dispose() }
         } finally { $stream.Dispose() }
         if ($a.id -ceq $Started.id -and $a.session -eq $Started.session -and

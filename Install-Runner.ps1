@@ -48,21 +48,17 @@ function New-RunnerDirectory([string]$Path, [string[]]$Writers, [string]$InboxOw
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($ownerSid, 'CreateFiles', 'None', 'None', 'Allow'))
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($ownerSid, 'Modify', 'ObjectInherit', 'InheritOnly', 'Allow'))
     }
-    $null = [IO.Directory]::CreateDirectory($Path, $acl)
+    # Set the protected ACL at creation, including on modern .NET.
+    if ($PSEdition -eq 'Core') { $null = [IO.FileSystemAclExtensions]::CreateDirectory($acl,$Path) }
+    else { $null = [IO.Directory]::CreateDirectory($Path,$acl) }
 }
 
 New-RunnerDirectory $root @()
 New-RdpDesktopBinary (Join-Path $root 'RdpDesktop.exe')
 New-RdpDesktopBinary (Join-Path $root 'RdpCleanup.exe') -ExitReview
-foreach ($file in 'Common.ps1','Session.ps1','AutoDesktop.ps1','DesktopHost.cs','HostMain.cs','Set-ConsoleStartup.ps1','Set-AutoApproval.ps1','Restore-ConsoleStartup.cmd','Worker.ps1','WorkerSupport.ps1','JobProcess.cs','ProcessActivity.cs','Launch.cs','ExitReview.cs','Queue.ps1','rdp-test.ps1','Register-Project.ps1','Remove-RunnerTask.ps1') {
+New-RunnerDirectory (Join-Path $root 'probe') @()
+foreach ($file in Get-RdpRunnerFiles) {
     [IO.File]::Copy((Join-Path $PSScriptRoot $file), (Join-Path $root $file))
-}
-$probe = Join-Path $root 'probe'
-New-RunnerDirectory $probe @()
-foreach ($file in Get-RdpSnapshotFiles (Join-Path $PSScriptRoot 'probe')) {
-    $dest = Join-Path $probe $file
-    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
-    [IO.File]::Copy((Join-Path (Join-Path $PSScriptRoot 'probe') $file), $dest)
 }
 $state = Join-Path $root 'state'
 $registry = Join-Path $root 'registry'

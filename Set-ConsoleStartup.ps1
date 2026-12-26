@@ -306,7 +306,9 @@ if ($Prompt -and $Action -in 'Apply','Restore') {
     $path = $PSCommandPath
     if ($path -notmatch '^[A-Za-z]:\\' -or $path.Contains('"')) { throw 'Expected a trusted local script.' }
     $params = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"'+$path+'"'),'-Action',$Action)
-    $p = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $params -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+    $shell = if ($PSEdition -eq 'Core') { Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PowerShell\7\pwsh.exe' }
+             else { Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe' }
+    $p = Start-Process -FilePath $shell -ArgumentList $params -Verb RunAs -WindowStyle Hidden -Wait -PassThru
     if ($p.ExitCode) { throw 'Elevated configuration failed. Use an administrator PowerShell to view details.' }
     $Action = 'Status'
 }

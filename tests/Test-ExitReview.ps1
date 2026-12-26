@@ -8,24 +8,13 @@ $src=Split-Path $PSScriptRoot -Parent
 . "$src\Session.ps1"
 function Require($value,$message) { if (!$value) { throw $message } }
 function Reject([scriptblock]$action) { try { $null=& $action } catch { return }; throw 'Unsafe request accepted.' }
-$identity=Get-RdpExecutionIdentity
-if ($identity.Elevated) { throw 'Run the exit review checks without elevation.' }
+. "$src\AutoDesktop.ps1"
 $lab=Join-Path ([IO.Path]::GetTempPath()) ('rdp-exit-'+[guid]::NewGuid().ToString('N'))
 $null=[IO.Directory]::CreateDirectory($lab)
 $exe=Join-Path $lab 'SilentFixture.exe'
-$provider=[Microsoft.CSharp.CSharpCodeProvider]::new()
 $children=@()
 try {
-    $options=[CodeDom.Compiler.CompilerParameters]::new()
-    $options.GenerateExecutable=$true
-    $options.OutputAssembly=$exe
-    $options.CompilerOptions='/target:winexe /optimize+ /warnaserror+'
-    $compiled=$provider.CompileAssemblyFromSource($options,'class Fixture { static void Main() { System.Threading.Thread.Sleep(60000); } }')
-    if ($compiled.NativeCompilerReturnValue) { throw ($compiled.Output -join ' ') }
-    $options=[CodeDom.Compiler.CompilerParameters]::new()
-    $options.GenerateInMemory=$true
-    $options.ReferencedAssemblies.AddRange([string[]]@('System.dll','System.Core.dll','System.Drawing.dll',
-        'System.Windows.Forms.dll','System.Runtime.Serialization.dll','System.Xml.dll'))
+    New-RdpFrameworkImage $exe @('class Fixture { static void Main() { System.Threading.Thread.Sleep(60000); } }')
     $fixture=@'
 using System;
 using System.Security.Principal;
@@ -149,8 +138,17 @@ namespace RdpTest {
 '@
     $sources=[string[]]@((Get-IsolatedTestSessionSource),[IO.File]::ReadAllText("$src\ProcessActivity.cs"),
         [IO.File]::ReadAllText("$src\ExitReview.cs"),$fixture)
-    $compiled=$provider.CompileAssemblyFromSource($options,$sources)
-    if ($compiled.NativeCompilerReturnValue) { throw ($compiled.Output -join ' ') }
+    if ($PSEdition -eq 'Core') {
+        [IO.File]::WriteAllText("$lab\Session.cs",$sources[0])
+        [IO.File]::WriteAllText("$lab\GuardFixture.cs",$fixture)
+        Add-Type -Path "$lab\Session.cs","$src\ProcessActivity.cs","$src\ExitReview.cs","$lab\GuardFixture.cs" -ReferencedAssemblies (Get-RdpCoreReferences) -CompilerOptions '/define:RDP_CORE'
+    } else {
+        $dll=Join-Path $lab 'GuardFixture.dll'
+        New-RdpFrameworkImage $dll $sources -Target library
+        $null=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($dll))
+    }
+    $identity=Get-RdpExecutionIdentity
+    if ($identity.Elevated) { throw 'Run the exit review checks without elevation.' }
     [RdpTest.GuardFixture]::VerifyTiming()
     'PASS slow preparations remain eligible, stale starts, stale choices and reversed clocks are rejected'
     [RdpTest.GuardFixture]::Verify($exe)
@@ -512,7 +510,6 @@ namespace RdpTest {
     Require ((Get-RdpAppState $app $session) -eq 'replaced') 'PID reuse was treated as a live old instance.'
     'PASS late exit and reused process ID are recorded separately from the original suite outcome'
 } finally {
-    $provider.Dispose()
     foreach ($child in $children) {
         try { if (!$child.HasExited) { $child.Kill(); $child.WaitForExit() } } finally { $child.Dispose() }
     }

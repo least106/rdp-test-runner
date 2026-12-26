@@ -27,7 +27,7 @@ function Read-RdpSubmission {
     try {
         if ($stream.Length -gt 1048576) { throw 'Job request exceeds 1 MiB.' }
         $reader = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false,$true), $true)
-        try { return ($reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop) }
+        try { return (ConvertFrom-RdpJson $reader.ReadToEnd()) }
         catch { throw 'Request body must be a valid UTF-8 JSON object.' }
         finally { $reader.Dispose() }
     } finally { $stream.Dispose() }
@@ -741,6 +741,7 @@ function Invoke-RdpWorker {
         project=$null; suite=$null; snapshot=$null; mode=$null; originSessionId=$null; managed=$false
         requestedAt=$null; started=[DateTime]::UtcNow.ToString('o'); finished=$null; inputDesktop=$null; protocol=$null; station=$null
         processExitCode=$null; probeExitCode=$null; artifacts=@(); workerPid=$PID; interactive=$false; activity=$null
+        workerEdition=$PSEdition; workerPowerShell=$PSVersionTable.PSVersion.ToString()
     }
     $desktopLock = $null
     $sharedLock = $null

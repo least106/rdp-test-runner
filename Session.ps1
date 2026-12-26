@@ -1,4 +1,4 @@
-# Shared, read-only WTS discovery and fail-closed execution guard (Windows PowerShell 5.1).
+# Shared, read-only WTS discovery and fail-closed execution guard (PowerShell on Windows).
 # A station's display name and the current USERNAME environment variable are not identities.
 function Get-IsolatedTestSessionSource {
     return '
