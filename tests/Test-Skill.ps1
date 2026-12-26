@@ -241,6 +241,12 @@ exit 0
     $batch=[guid]::NewGuid().ToString('N')
     $reply=Call-Entry ($review+@('-Choice','showUac','-BatchId',$batch)) 0|ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "review $id --offer $offer --choice showUac --batch $batch") 'Batch changed.'
+    $retry='-RetryAfterApprovalTimeout'
+    $reply=Call-Entry ($review+@('-Choice','showConsoleUac','-BatchId',$batch,$retry)) 0|ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "review $id --offer $offer --choice showConsoleUac --batch $batch --retry-after-approval-timeout") 'Retry changed scope.'
+    $null=Call-Entry ($review+@('-Choice','keep',$retry)) 1
+    $null=Call-Entry @('-Action','status','-JobId',$id,$retry) 1
+    'PASS pre-execution retry cannot change a keep decision or accompany a status read'
     $null=Call-Entry ($review+@('-Choice','keep','-BatchId',$batch)) 1
     'PASS delivery accepts only claim references while batch review requires an explicit show decision'
     $null=Call-Entry $review 1

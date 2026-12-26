@@ -34,7 +34,7 @@ StartupObservation.cs 由连接器采样，管理器只读展示。仅处理通�
 ~~~powershell
 $shell = Join-Path $PSHOME 'pwsh.exe'
 if (!(Test-Path -LiteralPath $shell)) { $shell = Join-Path $PSHOME 'powershell.exe' }
-foreach ($name in 'Core','Queue','Worker','Launch','ExitReview','JobProcess','Upgrade','Skill',
+foreach ($name in 'Core','Queue','Worker','Launch','ExitReview','ReviewDelivery','JobProcess','Upgrade','Skill',
     'Registration','Assistance','AutoApproval','AutoDesktop','DesktopHost','DesktopResult','StatusRecovery','ConsoleStartup',
     'PicPickStartup','StartupDiagnostics','StartupPolicy','StartupStore','StartupManagerUI','StartupObservation') {
     & $shell -NoProfile -NonInteractive -File ".\tests\Test-$name.ps1"

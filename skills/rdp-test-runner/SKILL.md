@@ -40,6 +40,12 @@ if (!(Test-Path -LiteralPath $shell)) { throw 'Install PowerShell 7.6 or later.'
 
 ## 退出、残留与授权
 
+**用户回复后先处理退出。** 提问前备好原任务、选择、批次和桌面。用户明确要求显示后，下一步单独调用下方 `review` 入口，暂缓扫描、构建、汇总和下一项测试。不要把其他操作、日志查询或临时脚本拼进提交命令。若提交尚在等待，只告知已发起命令和需留意的桌面，不能说 Windows 已弹窗。
+
+- **Codex 命令审核**　若平台未放行，立即在对话中告知用户命令是否执行、Windows 是否有请求记录、程序是否仍在及交接是否阻塞。用原 ID 只读查 `status`。执行器无法看到平台审核，`exitDelivery.stage=notReceived` 仅表示没有本地接收记录。没有记录不能证明未执行。
+- **唯一可重试情形**　仅当平台明确报告首次命令在执行前审核超时、确认未执行且明确允许再试，当前权限规则也允许，才核对原任务。须为本次明确选择、5 分钟内、原会话和全部目标未变、`exitReview.state=awaitingChoice`、`reviewPending=true`（或已确认送达的同一补问）、`exitDelivery.offerId` 和批次完全相同且 `stage=notReceived`。在原命令末尾加 `-RetryAfterApprovalTimeout`，保留同一权限、桌面和清单，只提交一次。不要改变权限、改走其他入口或循环。若再次失败立即报告。平台拒绝、普通命令超时、输出丢失、命令已执行、状态未知或旧版缺字段，一律只查回执。
+- **执行器和 Windows**　按原 ID 读 `exitDelivery`。`received` 表示已接收但未确认派发，`preparing` 表示正在准备，`windowsRequested` 只证明调用过 Windows。上述情况均禁止再发。`notify=true` 或工具报错时，即使还有其他工作也先提醒用户，列出卡住的步骤、原因、实际剩余实例和安全下一步。派发后等原退出任务结束，拒绝或超时后不再申请。忙碌时只走既有空闲补问。
+
 - 退出提问要求 Skill 和执行器均为 v0.2.20 或更高版本。用户需要清理本轮专用管理员程序时，先 `inspect` 核对套件、快照、`requiresInteraction` 和用途。仅在用户指定、探测通过的同账号可见专用 RDP 使用 `run -Mode interactive -SessionId` 或 `resume -SessionId`。禁止自动提权启动程序、修改登记或操作 UAC。
 - **提交时准备**。有 `cleanupTarget` 用 `-ConfirmCleanup $info.cleanupTarget.image`。未登记目标时，从本次明确的测试范围、可信工程配置或用户给出的启动位置核实每个程序的完整本机路径，按[本轮退出清单](references/setup.md#本轮退出清单)用 `-CleanupPaths ($paths -join '|')`。两者都加 `-CleanupDescription` 写清真实用途。不能只凭进程名、PID、日志或窗口推断归属。无法核实则不传，不能为补清单重跑测试。未授权使用的其他程序一律排除。
 - **退出条件**。测试通过，或 `testFailed` 且原因是 `processExit` 或 `missingArtifacts`，都要读取退出选择。即使等待命令返回非零，也要解析 JSON，核对 `state`、`exitCode` 和 `processExitCode`，保留测试失败结论。等待超时码不能代替进程退出码。超时、取消、环境异常、未能核实的身份或失败原因均停止。
@@ -76,7 +82,7 @@ if (!(Test-Path -LiteralPath $shell)) { throw 'Install PowerShell 7.6 or later.'
 & $shell -NoProfile -NonInteractive -File $entry -Action desktop
 ~~~
 
-v0.3.4 沿用原任务 ID、回执和调用方式。升级时使用[配套更新流程](references/setup.md#升级执行器)，不要为了排查队列错误重新注册任务。先用 `projects` 定位已登记的套件，用 `inspect` 校验快照和权限。两步均不连接。`recommendedMode` 只说明所需的桌面类型。审批与桌面模式分开判断。
+v0.3.5 沿用原任务 ID、回执和调用方式。升级时使用[配套更新流程](references/setup.md#升级执行器)，不要为了排查队列错误重新注册任务。先用 `projects` 定位已登记的套件，用 `inspect` 校验快照和权限。两步均不连接。`recommendedMode` 只说明所需的桌面类型。审批与桌面模式分开判断。
 
 - `unsupported` 或 `reason=elevationRequired` 时停止。报告程序要求管理员权限，建议将一次性准备和日常普通权限测试分开。切换可见会话无法为执行器提权。禁止代点 UAC、使用提权任务、要求降低系统防护或索取密码。
 - `auto` 是默认桌面模式。只在任务范围内操作。只读检查、查询本次结果与核对产物不需要新建授权。

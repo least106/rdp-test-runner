@@ -712,18 +712,23 @@ function Update-RdpReviewStatus($Config,$Identity,$Inbox,$Status,$Request) {
     if ([string]$follow.consoleLogon -cne [string]$decision.consoleLogon) { throw 'Consent desktop mismatch.' }
     $r | Add-Member NoteProperty consentDesktop $(if ($follow.consoleLogon) { 'console' } else { 'rdp' })
     $r | Add-Member NoteProperty reviewJobId $follow.id
-    if ($null -eq $next.exitCode) {
-        # A dispatched worker may still be verifying the snapshot. Only the
-        # helper records an actual attempt to call Windows, never just a choice.
-        $marker=Join-Path $next.jobDirectory 'uac.request'
-        $r | Add-Member NoteProperty uacRequested ([IO.File]::Exists($marker)) -Force
-        if ($r.uacRequested) {
+    if ($null -eq $next.exitCode) { $r.state='requested' }
+    elseif ($next.exitReview -and $next.reviewOf -ceq $Status.id -and $next.exitReview.reviewJobId -ceq $follow.id) {
+        $Status.exitReview=$next.exitReview
+    } else {
+        $why=if ($next.reason) { $next.reason } else { 'missingReviewResult' }
+        $r | Add-Member NoteProperty reason $why -Force
+    }
+    # Keep the evidence of an attempt even when the worker died before
+    # publishing its terminal receipt. Neither marker proves UI visibility.
+    $r=$Status.exitReview
+    $marker=Join-Path $next.jobDirectory 'uac.request'
+    if ([IO.File]::Exists($marker)) {
+        $r | Add-Member NoteProperty uacRequested $true -Force
+        if (!$r.uacRequestedAt) {
             $r | Add-Member NoteProperty uacRequestedAt ([IO.File]::GetCreationTimeUtc($marker).ToString('o'))
         }
-        $r.state='requested'
-        return
-    }
-    if ($next.exitReview -and $next.reviewOf -ceq $Status.id) { $Status.exitReview=$next.exitReview }
+    } elseif ($null -eq $next.exitCode) { $r | Add-Member NoteProperty uacRequested $false -Force }
 }
 
 function Get-RdpJobArtifacts {

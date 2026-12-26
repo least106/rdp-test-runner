@@ -79,6 +79,8 @@ Use `& "$runner\Get-StartupDiagnostics.ps1" -Name picpick,explorer -Json` for re
 
 ## Upgrade
 
+Update both the runner and the Skill for v0.3.5. After an exit choice, check the Codex command approval separately from the original job's `exitDelivery` receipt. A missing receipt alone never permits another prompt. See [exit delivery](security.en.md#exit-delivery).
+
 For stock v0.1.0, v0.2.0 through v0.2.21, or v0.3.0, wait for all jobs to finish and the managed desktop to close. Close any cleanup window and back up local settings. Extract the verified ZIP to a fresh directory. Open PowerShell inside the extracted `rdp-test-runner` folder. Set `$runner` to your existing worker directory if you used a custom path.
 
 ~~~powershell
@@ -87,7 +89,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.4.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.5.0') { throw "Unexpected version of $name" }
 }
 ~~~
 

@@ -43,6 +43,7 @@ function Add-RdpCleanupStatus($Status,$Request,[switch]$Stop) {
         $until=Get-RdpHandoffUntil $Status $Request $inbox
         if ($until) { $Status.exitReview | Add-Member NoteProperty handoffUntil $until }
     }
+    Add-RdpReviewDelivery $config $inbox $Status
 }
 
 # Pre-dispatch records stay in the submitter inbox. They are never worker requests
@@ -199,12 +200,15 @@ try {
         exit 0
     }
     if ($command -eq 'review') {
-        if ($args.Count -notin 6,8 -or $args[2] -cne '--offer' -or $args[4] -cne '--choice' -or
-            ($args.Count -eq 8 -and ($args[6] -cne '--batch' -or $args[7] -cnotmatch '\A[a-f0-9]{32}\z'))) {
-            throw 'Expected review ID --offer ID --choice keep|showUac|showConsoleUac'
+        $retry=$args.Count -in 7,9 -and $args[-1] -ceq '--retry-after-approval-timeout'
+        $argc=$args.Count-[int]$retry
+        if ($argc -notin 6,8 -or $args[2] -cne '--offer' -or $args[4] -cne '--choice' -or
+            ($argc -eq 8 -and ($args[6] -cne '--batch' -or $args[7] -cnotmatch '\A[a-f0-9]{32}\z'))) {
+            throw 'Expected review ID --offer ID --choice keep|showUac|showConsoleUac [--batch ID] [--retry-after-approval-timeout]'
         }
         $id=$args[1]
-        Submit-RdpReviewChoice $config $identity $inbox $id $args[3] $args[5] $args[7]
+        $batch=if ($argc -eq 8) { $args[7] } else { '' }
+        Submit-RdpReviewChoice $config $identity $inbox $id $args[3] $args[5] $batch -RetryAfterApprovalTimeout:$retry
         $request=Read-RdpJson "$inbox\$id.json"
         $status=Get-RdpStatus $config $request $inbox $identity.UserSid
         Add-RdpCleanupStatus $status $request

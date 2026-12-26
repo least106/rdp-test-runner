@@ -82,7 +82,7 @@ Set-Location (Join-Path $env:LOCALAPPDATA 'RdpTestRunner')
 
 等所有任务结束、自动桌面释放，关闭退出授权窗口并备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，默认保留原计划任务、项目和历史结果。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.21 及 v0.3.0 升级。
 
-先更新执行器，再替换 Skill。v0.3.4 会在安装目录生成 `RdpCore.dll`。它负责会话筛选、队列和调度。安装后保留现有项目、历史结果、授权及计划任务。旧 PowerShell 窗口如已加载过调度代码，请关闭后用新进程调用。
+先更新执行器，再替换 Skill。v0.3.5 会在安装目录生成 `RdpCore.dll`。它负责会话筛选、队列和调度。安装后保留现有项目、历史结果、授权及计划任务。旧 PowerShell 窗口如已加载过调度代码，请关闭后用新进程调用。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -90,7 +90,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.4.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.5.0') { throw "Unexpected version of $name" }
 }
 & .\scripts\Invoke-RdpTest.ps1 -Action desktop -InstallRoot $runner
 ~~~
@@ -221,6 +221,19 @@ if ($reply.exitReview.reviewJobId -ceq $offer -and $offer) {
 原生命令行使用 `review ID --offer OFFER --choice keep` 、`showUac` 或本次明选的 `showConsoleUac`。多实例显示请求附加 `--batch BATCH_ID`。一次选择只对应同一原任务的固定实例。助手先核对整批并固定全部句柄，逐个复核关键进程保护及授权有效期，遇到失败停止。已经退出的程序无法回滚。`partial` 表示部分退出，分别核对 `exitReview.instances` 与 `cleanup.apps`，禁止重试。退出任务使用独立 ID，启动过迟会拒绝。`result.json` 保留用例原始结果。按原 ID 查询最终 `exitReview.state` 和 `cleanup.apps`，只有 `exited` 表示已确认退出。`busy`、`declined`、`expired`、`unavailable` 或未确认时禁止重试。无法核实时，使用下方手动核对方式。
 
 #### 未看到退出 UAC
+
+先分清 Codex 是否获准运行命令，以及 Windows 是否收到退出请求。原测试的 `status` 会附带 `exitDelivery`，读取不会打开窗口或授予权限。
+
+| `stage` | 含义和处理 |
+| --- | --- |
+| `notReceived` | 尚无执行器接收记录。核对平台原始提示，不能据此断定命令未执行。 |
+| `received`、`preparing` | 已留有接收记录或正在准备。不要重发，查看原任务回执。 |
+| `windowsRequested` | 助手尝试调用了 Windows。本人在所选桌面处理。 |
+| `busy`、`kept` | 忙碌按原流程补问一次，选择保留不弹窗。 |
+| `failed`、`declined`、`expired` | 查看 `reason` 和实际残留，通知用户，不重复请求。 |
+| `completed` | 逐个核实退出记录，原测试结论独立保留。 |
+
+`codexApproval=notObservable` 表示本机无法得知平台结论。仅在平台明确报告执行前审核超时、确认命令未运行且准予再试时，才可按原选择重试一次。先检查同一有效选择、桌面和完整批次、`notReceived` 及实例归属。在相同 `review` 命令末尾加 `-RetryAfterApprovalTimeout`（原生命令行 `--retry-after-approval-timeout`）。`timeoutReported` 表示调用方报告了超时。重试仍经过同样的权限审核和本人 Windows 确认。发现任何不确定记录立即停止。
 
 用原测试 ID 查询 `status` 的 `exitReview`。收到 `state=requested` 只说明退出任务已提交，校验可能仍在进行。等退出任务结束再核对最终结果。不要重发、代点或切换前台窗口。
 

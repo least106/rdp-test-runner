@@ -260,10 +260,81 @@ function Receive-RdpReminders($Config,$Identity,$Inbox,[int]$Seconds,[string]$Jo
     }
 }
 
-function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[string]$BatchId) {
+# A missed tool call has no local side effects. Do not infer *why* it did
+# not arrive. Any trace, including a partial dispatch, closes the retry path.
+function Test-RdpReviewTrace($Config,$Inbox,$Id,$OfferId,$Job) {
+    foreach ($path in [IO.Directory]::EnumerateFileSystemEntries($Inbox,"$OfferId.*")) { return $true }
+    foreach ($path in [IO.Directory]::EnumerateFileSystemEntries($Config.stateRoot+'\jobs',$OfferId)) { return $true }
+    foreach ($suffix in 'reply.json','cancel','allow.json') {
+        foreach ($path in [IO.Directory]::EnumerateFileSystemEntries($Inbox,"$Id.$suffix")) { return $true }
+    }
+    if ([IO.File]::Exists("$Inbox\$Id.cleanup.json")) {
+        $seen=Read-RdpJson "$Inbox\$Id.cleanup.json"
+        if ($seen.id -cne $Id -or $seen.session -ne $Job.session -or $seen.rootPid -ne $Job.activity.rootPid -or
+            (Test-RdpExitObserved $Job.exitReview $seen)) { return $true }
+    }
+    return $false
+}
+
+# Status is a projection. In particular neither claiming an offer nor starting
+# its worker proves that the Windows prompt was displayed.
+function Add-RdpReviewDelivery($Config,$Inbox,$Status) {
+    $r=$Status.exitReview
+    if ($Status.mode -cne 'run' -or !$r) { return }
+    $offer=if ($r.reviewJobId) { $r.reviewJobId } else { $r.offerId }
+    if ($offer -cnotmatch '\A[a-f0-9]{32}\z' -or !$offer) { return }
+    $id=$Status.id
+    $receipt=[ordered]@{offerId=$offer;stage='failed';codexApproval='notObservable'
+        windowsRequestAttempted=$null;reason=$r.reason}
+    if ($r.uacRequested -is [bool]) { $receipt.windowsRequestAttempted=$r.uacRequested }
+    try {
+        $path="$Inbox\$offer.review-attempt.json"
+        if ([IO.File]::Exists($path)) {
+            $a=Read-RdpJson $path
+            if ($a.id -cne $id -or $a.offerId -cne $offer -or $a.desktop -cnotin 'rdp','console' -or
+                $a.retry -isnot [bool]) { throw 'Invalid exit submission receipt.' }
+            $receipt.receivedAt=$a.receivedAt
+            $receipt.desktop=$a.desktop
+            if ($a.retry) { $receipt.codexApproval='timeoutReported' }
+        }
+        switch -CaseSensitive ($r.state) {
+            'awaitingChoice' {
+                if ($receipt.receivedAt) { $receipt.stage='received'; $receipt.reason='decisionNotRecorded' }
+                elseif ($Status.cleanupError -or (Test-RdpReviewTrace $Config $Inbox $id $offer $Status)) {
+                    $receipt.reason='uncertainDelivery'
+                } else { $receipt.stage='notReceived' }
+            }
+            'requested' {
+                $receipt.stage=if ($receipt.windowsRequestAttempted) { 'windowsRequested' } else { 'preparing' }
+            }
+            'exited' { $receipt.stage='completed' }
+            { $_ -cin 'busy','kept','expired','declined' } { $receipt.stage=$r.state }
+            default { if (!$receipt.reason) { $receipt.reason=$r.state } }
+        }
+    } catch { $receipt.reason='uncertainDelivery' }
+    if ($r.state -ceq 'awaitingChoice' -and $receipt.stage -cne 'notReceived') { $Status.reviewPending=$false }
+    $receipt.notify=($receipt.stage -in 'busy','received','failed','declined','expired')
+    $Status | Add-Member NoteProperty exitDelivery ([pscustomobject]$receipt) -Force
+}
+
+function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[string]$BatchId,[switch]$RetryAfterApprovalTimeout) {
     if ($Identity.Elevated -or $Identity.UserSid -cne $Config.targetSid -or $Choice -cnotin 'keep','showUac','showConsoleUac' -or
         $Id -cnotmatch '\A[a-f0-9]{32}\z' -or $OfferId -cnotmatch '\A[a-f0-9]{32}\z') {
         throw 'Use a limited same-account dispatcher and an explicit exit choice.'
+    }
+    if ($RetryAfterApprovalTimeout) {
+        # The caller can report a pre-execution timeout. This grants nothing.
+        # Recheck expensive live bindings outside the shared queue lock.
+        $original=Read-RdpJson "$Inbox\$Id.json"
+        if ($original.id -cne $Id -or $Choice -ceq 'keep') { throw 'Retry requires the original exit UAC choice.' }
+        $prior=Get-RdpStatus $Config $original $Inbox $Identity.UserSid
+        if ((Read-RdpExitChoice $prior $Inbox) -or
+            !(Test-RdpExitOffer $prior $original $Identity.UserSid $Identity.Session $OfferId) -or
+            [string]$prior.exitReview.batchId -cne $BatchId -or
+            (Test-RdpReviewTrace $Config $Inbox $Id $OfferId $prior) -or
+            !(Test-RdpReminderTarget $Config $Identity $prior $original)) {
+            throw 'Exit choice expired, mismatched or already consumed. No retry.'
+        }
     }
     $consoleLogon=$null
     if ($Choice -ceq 'showConsoleUac') {
@@ -289,6 +360,15 @@ function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[s
         if (($Choice -ceq 'showUac' -and [string]$job.exitReview.batchId -cne $BatchId) -or
             ($Choice -ceq 'keep' -and $BatchId)) { throw 'Confirm the exact batch ID for all listed instances.' }
         if ($Choice -ceq 'showUac') {
+            if (Test-RdpReviewTrace $Config $Inbox $Id $OfferId $job) {
+                throw 'Exit choice already consumed or delivery uncertain. Check the original status.'
+            }
+            # First writer wins against a delayed original, a retry or a crash.
+            $desktop=if ($consoleLogon) { 'console' } else { 'rdp' }
+            Write-RdpJson "$Inbox\$OfferId.review-attempt.json" @{
+                id=$Id;offerId=$OfferId;batchId=$BatchId;desktop=$desktop
+                retry=[bool]$RetryAfterApprovalTimeout;receivedAt=[DateTime]::UtcNow.ToString('o')
+            }
             $task=Get-RdpTask $Config
             $turns=@(Get-RdpTurns $Config $Identity $Inbox)
             $slot=[RdpTest.QueueStore]::Review(@($turns | ForEach-Object { $_.queueTicket }),$Id,$repeat,(Test-RdpQueuePaused $Inbox))
@@ -303,9 +383,6 @@ function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[s
         if ($consoleLogon -and $Choice -ceq 'showUac') { $decision.consoleLogon=$consoleLogon }
         Write-RdpJson $file $decision
         if ($Choice -cne 'showUac') { return }
-        foreach ($suffix in 'json','turn.json','queue-end.json','intake.json','cancel') {
-            if ([IO.File]::Exists("$Inbox\$OfferId.$suffix")) { throw 'Reserved review ID.' }
-        }
         $request=[pscustomobject]@{version=1;id=$OfferId;mode='review';reviewOf=$Id;originSessionId=$Identity.Session
             targetSessionId=$job.session;targetUserSid=$Identity.UserSid;targetAccount=$job.account;allowCurrent=$false
             project=$job.project;suite=$job.suite;snapshot=$job.snapshot;requireAutoApproval=$false;approvalId=$null

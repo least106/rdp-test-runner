@@ -110,6 +110,8 @@ if ($p.ExitCode) { throw 'Check the original PicPick rule and backup.' }
 
 ## 升级
 
+v0.3.5 请同时更新执行器和 Skill。用户选择退出后，先核对 Codex 命令审核，再从原任务 `status` 的 `exitDelivery` 区分接收、准备和 Windows 请求。没有回执时不要自行重发，见[未看到退出 UAC](../skills/rdp-test-runner/references/setup.md#未看到退出-uac)。
+
 支持未定制的 v0.1.0 和 v0.2.0 至 v0.2.21 及 v0.3.0。等任务结束、自动桌面释放，关闭退出授权窗口并备份本地配置。把校验过的 ZIP 解压到新的空目录，在新解压的 `rdp-test-runner` 目录打开 PowerShell，先用 `$PSVersionTable.PSVersion` 确认调用端版本。自定义安装请将 `$runner` 改为原执行器目录。
 
 ~~~powershell
@@ -118,11 +120,11 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.4.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.5.0') { throw "Unexpected version of $name" }
 }
 ~~~
 
-五项版本均应为 `0.3.4.0`。将旧 Skill 备份到技能目录以外，把新解压的 `rdp-test-runner` 放到原位置。使用新 PowerShell 进程和新的 Codex 对话。无需重新登记项目或重建计划任务。升级脚本先检查原文件，遇到自定义修改会停止。若报告回滚未完成，保留提示中的备份目录，核对后再继续。
+五项版本均应为 `0.3.5.0`。将旧 Skill 备份到技能目录以外，把新解压的 `rdp-test-runner` 放到原位置。使用新 PowerShell 进程和新的 Codex 对话。无需重新登记项目或重建计划任务。升级脚本先检查原文件，遇到自定义修改会停止。若报告回滚未完成，保留提示中的备份目录，核对后再继续。
 
 ### 无控制台执行器
 

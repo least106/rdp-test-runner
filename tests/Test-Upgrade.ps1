@@ -58,12 +58,26 @@ try {
     'PASS upgrade blocks busy tasks, custom files and live viewers'
     $null = & "$source\Update-Runner.ps1" -InstallRoot $lab
     foreach ($exe in 'RdpDesktop.exe','RdpCleanup.exe','RdpCore.dll','StartupManager.exe','StartupFilter.exe') {
-        if ([Reflection.AssemblyName]::GetAssemblyName("$lab\$exe").Version -ne [version]'0.3.4.0') { throw 'Incorrect version.' }
+        if ([Reflection.AssemblyName]::GetAssemblyName("$lab\$exe").Version -ne [version]'0.3.5.0') { throw 'Incorrect version.' }
     }
     if ((Get-FileHash "$lab\probe\Test-Desktop.ps1").Hash -cne (Get-FileHash "$source\probe\Test-Desktop.ps1").Hash) {
         throw 'Probe was not upgraded.'
     }
     'PASS upgrade includes probe, refuses customized probe'
+    # Simulate a previous release with all five assembly names in place.
+    # No prior binary is run. The upgrade must recognize and replace the set.
+    . "$source\AutoDesktop.ps1"
+    $images='RdpDesktop.exe','RdpCleanup.exe','RdpCore.dll','StartupManager.exe','StartupFilter.exe'
+    foreach ($image in $images) {
+        [IO.File]::Delete("$lab\$image")
+        $kind=if ($image.EndsWith('.dll')) { 'library' } else { 'winexe' }
+        New-RdpFrameworkImage "$lab\$image" @('[assembly:System.Reflection.AssemblyVersion("0.3.4.0")] public class Previous { public static void Main() {} }') $kind
+    }
+    $null=& "$source\Update-Runner.ps1" -InstallRoot $lab
+    foreach ($image in $images) {
+        if ([Reflection.AssemblyName]::GetAssemblyName("$lab\$image").Version -ne [version]'0.3.5.0') { throw "Stale image $image" }
+    }
+    'PASS all five v0.3.4 assembly versions are accepted and replaced'
     $core=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes("$lab\RdpCore.dll"))
     if (!$core.GetType('RdpTest.PrivateViewer') -or !$core.GetType('RdpTest.DesktopIdle') -or
         $core.GetType('RdpTest.Viewer') -or $core.GetType('RdpTest.ChildLogin')) { throw 'Unexpected dispatcher components.' }

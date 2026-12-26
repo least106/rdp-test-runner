@@ -241,7 +241,7 @@ function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
     return ![IO.File]::Exists("$PSScriptRoot\gone")
 }
 '@)
-    foreach ($case in 'expired','keep','busy','showUac') {
+    foreach ($case in 'expired','keep','busy','showUac','retry') {
         $id=[guid]::NewGuid().ToString('N')
         $offer=[guid]::NewGuid().ToString('N')
         $dir="$lab\state\jobs\$id"
@@ -262,10 +262,13 @@ function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
         Require ($pending.reviewPending -eq ($case -ne 'expired') -and !(Test-Path "$inbox\$offer.json") -and
             !(Test-Path "$inbox\$id.choice.json")) 'A read selected a choice, or returned stale state.'
         if($case -eq 'expired'){
+            Invoke-TestCli ($choice+'showUac'+'--retry-after-approval-timeout') 1 '*expired*'
             Invoke-TestCli ($choice+'showUac') 1 '*expired*'
             Require ($pending.exitReview.state -eq 'expired') 'No-answer expiry not recorded.'
             continue
         }
+        Require ($pending.exitDelivery.stage -ceq 'notReceived' -and
+            $pending.exitDelivery.codexApproval -ceq 'notObservable') 'Inferred approval from a missing receipt.'
         if ($case -eq 'busy') {
             $held=[IO.File]::Open("$lab\external.lock",'Open','ReadWrite','None')
             try { $reply=Invoke-TestCli ($choice+'showUac') 4 }
@@ -274,16 +277,26 @@ function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
             $busyOffer=$offer
             Require ($reply.reminderPending -and $reply.exitReview.state -eq 'busy' -and !(Test-Path "$inbox\$offer.turn.json")) 'Busy review was queued.'
         } elseif ($case -eq 'keep') {
+            Invoke-TestCli ($choice+'keep'+'--retry-after-approval-timeout') 1 '*Retry requires*'
             $reply=Invoke-TestCli ($choice+'keep')
             Require ($reply.exitReview.state -eq 'kept') 'Keep was lost.'
+        } elseif ($case -eq 'retry') {
+            $retry=$choice+'showUac'+'--retry-after-approval-timeout'
+            [IO.File]::WriteAllText("$lab\gone",'')
+            try { Invoke-TestCli $retry 1 '*No retry*' } finally { [IO.File]::Delete("$lab\gone") }
+            Require (!(Test-Path "$inbox\$offer.review-attempt.json")) 'Changed target dispatched.'
+            $reply=Invoke-TestCli $retry
+            Require ($reply.exitDelivery.codexApproval -ceq 'timeoutReported' -and
+                $reply.exitDelivery.stage -ceq 'declined' -and $reply.exitDelivery.notify) 'Retry lost the refusal receipt.'
         } else {
             Invoke-TestCli @('review',$id,'--offer',$id,'--choice','showUac') 1 '*mismatched*'
             $reply=Invoke-TestCli ($choice+'showUac')
             Require ($reply.exitReview.state -eq 'declined' -and $reply.exitReview.reviewJobId -eq $offer) 'Wrong follow-up receipt.'
         }
         Invoke-TestCli ($choice+'showUac') 1 '*already consumed*'
+        Invoke-TestCli ($choice+'showUac'+'--retry-after-approval-timeout') 1 '*already consumed*'
         Require (!$reply.reviewPending -and $reply.state -eq 'passed' -and
-            ([IO.File]::Exists("$inbox\$offer.json") -eq ($case -eq 'showUac')) -and
+            ([IO.File]::Exists("$inbox\$offer.json") -eq ($case -in 'showUac','retry')) -and
             $hash -ceq (Get-FileHash "$dir\result.json").Hash) 'Review changed the test result or dispatched unexpectedly.'
     }
     'PASS ignored, expired, kept, busy, explicit, wrong and replayed exit choices with immutable test results'
@@ -417,8 +430,10 @@ finally { Exit-RdpLocalTurn $slot }
     $folder="$lab\state\jobs\$offerKey"
     [void][IO.Directory]::CreateDirectory($folder)
     Require ($chosen.exitReview.uacRequested -eq $false -and !$chosen.exitReview.uacRequestedAt) 'Dispatch is not Windows consent.'
+    Require ($chosen.exitDelivery.stage -ceq 'preparing') 'Worker dispatch mistaken for a Windows request.'
     [IO.File]::WriteAllText("$folder\uac.request",'')
     $attempted=Invoke-TestCli @('status',$heldId) 19
+    Require ($attempted.exitDelivery.stage -ceq 'windowsRequested') 'Missing Windows request receipt.'
     Require ($attempted.exitReview.uacRequested -and $attempted.exitReview.uacRequestedAt -and
         $attempted.exitReview.state -ceq 'requested') 'Missing pending Windows request evidence.'
     'PASS a pending worker and an attempted Windows prompt are distinguishable'
@@ -428,7 +443,8 @@ finally { Exit-RdpLocalTurn $slot }
     Wait-ForFile "$lab\state\jobs\$($p.id)\result.json"
     Require ($child.WaitForExit(5000) -and $child.ExitCode -eq 0 -and
         ((Get-Content "$lab\order.txt" -Tail 2) -join ',') -ceq "$partner,$($p.id)") 'FIFO did not resume after review.'
-    Require ((Invoke-TestCli @('status',$heldId) 19).exitReview.state -eq 'declined') 'Decline rewrote the failed test.'
+    $decline=Invoke-TestCli @('status',$heldId) 19
+    Require ($decline.exitReview.state -eq 'declined' -and $decline.exitDelivery.windowsRequestAttempted) 'Decline lost Windows evidence or rewrote the failed test.'
     'PASS only explicit review inherits the slot, then legacy and async callers run in FIFO order'
 
     $heldJob=New-HandoffRun
@@ -676,7 +692,10 @@ finally { Exit-RdpLocalTurn $slot }
     $null=Invoke-TestCli $args2 1 '*exact batch*'
     $null=Invoke-TestCli ($args2+@('--batch',$key)) 1 '*exact batch*'
     Require (!(Test-Path "$inbox\$key.reply.json") -and !(Test-Path "$inbox\$($item.offerId).json")) 'Mismatched batch dispatched.'
-    $resolved=Invoke-TestCli ($args2+@('--batch',$batchId))
+    $null=Invoke-TestCli ($args2+@('--batch',$key,'--retry-after-approval-timeout')) 1 '*No retry*'
+    $resolved=Invoke-TestCli ($args2+@('--batch',$batchId,'--retry-after-approval-timeout'))
+    Require ($resolved.exitDelivery.codexApproval -ceq 'timeoutReported' -and
+        $resolved.exitDelivery.offerId -ceq $item.offerId) 'Retry lost the delivered batch binding.'
     Require ($resolved.exitReview.state -ceq 'declined' -and $resolved.exitReview.reviewJobId -ceq $item.offerId) 'Batch did not dispatch exactly one review.'
     'PASS explicit batch identity required for the complete recovered set, no implicit single-instance escalation'
 

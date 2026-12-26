@@ -21,6 +21,7 @@ param(
     [ValidatePattern('\A[a-f0-9]{32}\z')][string]$OfferId,
     [ValidatePattern('\A[a-f0-9]{32}\z')][string]$BatchId,
     [ValidateSet('keep','showUac','showConsoleUac')][string]$Choice,
+    [switch]$RetryAfterApprovalTimeout,
     [ValidateRange(1,2147483647)][int]$SessionId,
     [ValidatePattern('\A[0-9a-f]{32}\z')][string]$RequestId,
     [ValidateRange(0,86400)][int]$WaitSeconds = 0,
@@ -129,6 +130,9 @@ try {
         if ($Action -eq 'launch') { $options+=@('--launch-id',$LaunchId) }
         if ($ForegroundLast) { $options+='--foreground-last' }
     } elseif ($LaunchPaths -or $LaunchId -or $ForegroundLast) { throw 'Launch options require prepareLaunch or launch.' }
+    if ($RetryAfterApprovalTimeout -and ($Action -ne 'review' -or $Choice -cnotin 'showUac','showConsoleUac')) {
+        throw 'Only an explicit exit UAC choice can be retried after a pre-execution approval timeout.'
+    }
     if ($BatchId -and ($Action -ne 'review' -or $Choice -cnotin 'showUac','showConsoleUac')) { throw '-BatchId requires review and a specific UAC choice.' }
     if ($Action -eq 'delivered') {
         if (!$OfferId -or $OfferId -ceq ('0'*32) -or $OfferId -ceq $JobId -or $Choice) {
@@ -141,6 +145,7 @@ try {
         }
         $options+=@('--offer',$OfferId,'--choice',$Choice)
         if ($BatchId) { $options+=@('--batch',$BatchId) }
+        if ($RetryAfterApprovalTimeout) { $options+='--retry-after-approval-timeout' }
     } elseif ($Choice -or $OfferId) { throw 'Exit choices require -Action review.' }
     if ($Action -ne 'wait' -and $PSBoundParameters.ContainsKey('Until')) { throw '-Until requires -Action wait.' }
     if ($PSBoundParameters.ContainsKey('RequestId')) {
@@ -227,6 +232,9 @@ try {
     # Never direct a chat-only workflow at an installation with a desktop preview.
     if ($LaunchPaths -or $HighLoadApps -or $Action -in 'pause','resumeQueue','allowHandoff','resources' -or $CleanupPaths -or $ConfirmCleanup -or $PromptForCleanup -or $Action -in 'review','recover','delivered' -or $Until -eq 'reminder') {
         $helper=Join-Path $InstallRoot 'RdpCleanup.exe'
+        if ($RetryAfterApprovalTimeout -and (![IO.File]::Exists($helper) -or [Reflection.AssemblyName]::GetAssemblyName($helper).Version -lt [version]'0.3.5.0')) {
+            throw 'Update the runner to v0.3.5 or later for guarded exit retry.'
+        }
         if ($ForegroundLast -and (![IO.File]::Exists($helper) -or [Reflection.AssemblyName]::GetAssemblyName($helper).Version -lt [version]'0.2.21.0')) {
             throw 'Update the runner to v0.2.21 or later for foreground verification.'
         }
