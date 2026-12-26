@@ -46,6 +46,25 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 
 Only managed connections request the minimal shell. `diagnostics.shellEvidence` reports a handshake, detected Explorer or timeout. The viewer attempts to disable persistent bitmap caching and share the local frame buffer. Client settings alone do not establish the actual graphics memory cost.
 
+After Windows accepts sign-out, `desktop.release.state` becomes `pending`. The viewer waits up to 18 seconds and exits. Later `-Action desktop` calls recheck the original logon without signing it out again. Wait for `released` and `canCreate`. A reused session ID gives `replaced`, missing evidence gives `unknown`, and a failed request gives `error`. Leave other connections alone.
+
+## Startup diagnostics and PicPick
+
+Filtering is off by default. Run these commands as the current user without elevation. Adjust the installation path if needed.
+
+~~~powershell
+$runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
+& "$runner\Get-StartupDiagnostics.ps1" -Name picpick,explorer -Json
+& "$runner\Set-PicPickStartup.ps1" -Action Status
+& "$runner\Set-PicPickStartup.ps1" -Action Apply
+~~~
+
+Source matches are leads based on image names. Only `scope=managed` includes process counts and working sets for that session. Working sets include shared pages. Check `partialSources` for incomplete results. A true `skipRecorded` confirms a skipped PicPick startup in this logon. You can still open it manually.
+
+Apply requires the current user's enabled `Run\PicPick Start` entry with the exact format `"…\picpick.exe" /startup`. It saves the original in `picpick\original.json` and switches the entry to a locally built windowless helper. Only a matching account, logon and live managed RDP connection suppress startup. Console, manual RDP and uncertain sessions retain normal startup. This leaves running processes and the separate FanControl and Wallpaper Engine settings alone.
+
+**Before moving or deleting the installation**, double-click `Restore-PicPickStartup.cmd` there or run `& "$runner\Set-PicPickStartup.ps1" -Action Restore`. Check for `original`. External changes are preserved. Check `Status` again if a PicPick update rewrites the entry. Keep the backup local because it includes an account identifier and a local path.
+
 ## Upgrade
 
 For stock v0.1.0, v0.2.0 through v0.2.21, or v0.3.0, wait for all jobs to finish and the managed desktop to close. Close any cleanup window and back up local settings. Extract the verified ZIP to a fresh directory. Open PowerShell inside the extracted `rdp-test-runner` folder. Set `$runner` to your existing worker directory if you used a custom path.
@@ -56,7 +75,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.1.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.2.0') { throw "Unexpected version of $name" }
 }
 ~~~
 

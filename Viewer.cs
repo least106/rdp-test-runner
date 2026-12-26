@@ -247,12 +247,13 @@ SOFTWARE.
         public bool Live(int id) {
             return Failure == null && LoggedIn && id > 0 && id == ChildSession.Id() && Convert.ToInt32(Get(client, "Connected")) == 1;
         }
-        public void Claim(int id) {
+        public long Claim(int id) {
             long logon = ChildSession.Logon(id);
             if (ownedId != 0 || earliest == 0 || logon < earliest || !Live(id))
                 throw new InvalidOperationException("Cannot prove ownership of this login.");
             ownedId = id;
             ownedLogon = logon;
+            return ownedLogon;
         }
         public void ReleaseChild() {
             Pump();

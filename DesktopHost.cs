@@ -119,6 +119,14 @@ namespace RdpTest {
                 return Marshal.ReadInt64(data, size - 16);
             } finally { WTSFreeMemory(data); }
         }
+        // A disconnected row is still a session. A different logon using the
+        // same ID belongs to someone else and must never inherit the old request.
+        public static string ReleaseState(int id, long original, int child, bool listed, long current) {
+            if (id <= 0 || original <= 0) return "unknown";
+            if (!listed) return child == id ? "pending" : "released";
+            if (current <= 0) return "unknown";
+            return original == current ? "pending" : "replaced";
+        }
         // Never publish an initial program, its arguments or a connection token.
         internal static string InitialProgram(int id, string expected) {
             IntPtr data; int size;

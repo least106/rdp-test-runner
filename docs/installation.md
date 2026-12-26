@@ -77,6 +77,25 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 
 仅对自动连接请求精简外壳。`shell=minimal` 表示专用外壳已响应。若 Windows 启动了资源管理器，`shell=system` 会保留它和原有策略。`diagnostics.shellEvidence` 区分已确认的外壳与等待超时。连接器尝试关闭持久位图缓存并共享本地帧缓冲，`diagnostics` 反映客户端设置，实际内存占用以测量为准。
 
+Windows 接受注销后，`desktop.release.state` 先为 `pending`。18 秒内未完成时，连接器退出，后续 `-Action desktop` 只读复核。等到 `released` 并确认 `canCreate` 后再新建。`replaced` 表示原会话号已换成其他登录，`unknown` 表示证据不足，`error` 表示请求失败。不要重发注销或接管其他连接。
+
+## 启动诊断和 PicPick
+
+默认关闭。以下命令由当前用户在普通权限 PowerShell 中运行。将 `$runner` 换成实际的执行器安装目录。
+
+~~~powershell
+$runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
+& "$runner\Get-StartupDiagnostics.ps1" -Name picpick,explorer -Json
+& "$runner\Set-PicPickStartup.ps1" -Action Status
+& "$runner\Set-PicPickStartup.ps1" -Action Apply
+~~~
+
+诊断按程序名列出可能的启动来源。只有 `scope=managed` 时才有该会话的进程计数和工作集。工作集含共享页。`partialSources` 表示未能完整读取的来源。`skipRecorded=true` 表示本次登录已跳过 PicPick 自启动，仍可手动打开。
+
+启用只支持当前用户已启用的标准 `Run\PicPick Start` 项，格式为 `"…\picpick.exe" /startup`。首次启用会备份到安装目录的 `picpick\original.json`，再切换到本地编译的无窗口启动器。仅当受管 RDP 的账号、登录时间和活动连接都匹配时跳过启动。工作桌面、手动 RDP 或无法确认归属时仍启动 PicPick。已有进程不受影响。此选项独立于 FanControl 和 Wallpaper Engine 的控制台配置。
+
+**删除或移动安装目录之前**，双击其中的 `Restore-PicPickStartup.cmd`，或运行 `& "$runner\Set-PicPickStartup.ps1" -Action Restore`。确认返回 `original`。工具不会覆盖外部修改。若 PicPick 更新后改写入口，请重新检查 `Status`。备份包含本机路径和账号标识，请留在本机。
+
 ## 升级
 
 支持未定制的 v0.1.0 和 v0.2.0 至 v0.2.21 及 v0.3.0。等任务结束、自动桌面释放，关闭退出授权窗口并备份本地配置。把校验过的 ZIP 解压到新的空目录，在新解压的 `rdp-test-runner` 目录打开 PowerShell，先用 `$PSVersionTable.PSVersion` 确认调用端版本。自定义安装请将 `$runner` 改为原执行器目录。
@@ -87,11 +106,11 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.1.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.2.0') { throw "Unexpected version of $name" }
 }
 ~~~
 
-三项版本均应为 `0.3.1.0`。将旧 Skill 备份到技能目录以外，把新解压的 `rdp-test-runner` 放到原位置。使用新 PowerShell 进程和新的 Codex 对话。无需重新登记项目或重建计划任务。升级脚本先检查原文件，遇到自定义修改会停止。若报告回滚未完成，保留提示中的备份目录，核对后再继续。
+三项版本均应为 `0.3.2.0`。将旧 Skill 备份到技能目录以外，把新解压的 `rdp-test-runner` 放到原位置。使用新 PowerShell 进程和新的 Codex 对话。无需重新登记项目或重建计划任务。升级脚本先检查原文件，遇到自定义修改会停止。若报告回滚未完成，保留提示中的备份目录，核对后再继续。
 
 ### 无控制台执行器
 

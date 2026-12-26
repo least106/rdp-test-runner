@@ -11,7 +11,7 @@ using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("0.3.1.0")]
+[assembly: AssemblyVersion("0.3.2.0")]
 
 namespace RdpTest {
     [DataContract]
@@ -37,6 +37,9 @@ namespace RdpTest {
         [DataMember] public bool shellRequested;
         [DataMember] public bool? persistentCacheBefore, persistentCache, frameBufferRequested;
         [DataMember] public long loginMs, shellWaitMs;
+        [DataMember] public long logonFileTime;
+        [DataMember] public string releaseRequestedUtc;
+        [DataMember] public bool releaseFailed;
 
         public void Publish(string path, string status) {
             state = status;
@@ -154,7 +157,7 @@ namespace RdpTest {
                 if (viewer.LoggedIn) {
                     int id = ChildSession.Id();
                     if (Eligible(id, false)) {
-                        viewer.Claim(id);
+                        report.logonFileTime = viewer.Claim(id);
                         report.session = id;
                         report.loginMs = clock.ElapsedMilliseconds;
                         report.initialProgram = ChildSession.InitialProgram(id, TestShell.Command(report.token));
@@ -176,17 +179,30 @@ namespace RdpTest {
                     using (var lease = File.Open(file, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
                     using (var shared = String.IsNullOrEmpty(config.sharedLockFile) ? null :
                            File.Open(config.sharedLockFile, FileMode.Open, FileAccess.Read, FileShare.None)) {
-                        if (!Eligible(id, false)) throw new InvalidOperationException("Desktop identity changed. No logoff requested.");
-                        viewer.ReleaseChild();
+                        try {
+                            if (!Eligible(id, false)) throw new InvalidOperationException("Desktop identity changed. No logoff requested.");
+                            viewer.ReleaseChild();
+                        }
+                        catch { report.releaseFailed = true; throw; }
+                        // WTS accepted the request. From here on, even a sharing or
+                        // observation failure must never enter the logoff path again.
+                        report.releaseRequestedUtc = DateTime.UtcNow.ToString("o");
+                        report.Publish(path, "releasePending");
                         var clock = Stopwatch.StartNew();
                         while (clock.Elapsed.TotalSeconds < 18) {
                             Application.DoEvents();
-                            if (ChildSession.Id() != id && !TestSessionApi.Sessions().Any(r => r.Id == id)) return true;
+                            if (ChildSession.Id() != id && !TestSessionApi.Sessions().Any(r => r.Id == id)) {
+                                report.Publish(path, "released");
+                                return true;
+                            }
                             Thread.Sleep(100);
                         }
-                        throw new TimeoutException("Windows did not confirm child logoff.");
+                        // Disconnect the viewer, free both locks and let desktop
+                        // queries recheck the original login without a resident poller.
+                        return true;
                     }
                 } catch (IOException e) {
+                    if (report.releaseRequestedUtc != null || report.releaseFailed) throw;
                     if ((e.HResult & 65535) == 32 || (e.HResult & 65535) == 33) return false;
                     throw;
                 }
@@ -237,7 +253,7 @@ namespace RdpTest {
                 if (!stop.WaitOne(0) && idle.Elapsed.TotalSeconds < report.idleSeconds) continue;
                 try { if (!gate.WaitOne(0)) continue; } catch (AbandonedMutexException) {}
                 try {
-                    if (TryRelease()) { report.Publish(path,"released"); return; }
+                    if (TryRelease()) return;
                     idle.Restart();
                 } finally { gate.ReleaseMutex(); }
             }
@@ -261,7 +277,8 @@ namespace RdpTest {
                 return 0;
             } catch (Exception e) {
                 report.error = e.GetBaseException().Message;
-                report.Publish(path,"error");
+                if (report.state != "released")
+                    report.Publish(path,report.releaseRequestedUtc == null ? "error" : "releasePending");
                 return 1;
             }
         }

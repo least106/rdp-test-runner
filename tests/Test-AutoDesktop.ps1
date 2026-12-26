@@ -117,6 +117,7 @@ Require (!(Get-RdpWallpaperConflict '' @{wallpaper64=$true})) 'Missing startup v
 
 $attempts = 0
 $allowed = $true
+$actualDesktopInfo = (Get-Command Get-RdpDesktopInfo).ScriptBlock
 function Get-RdpDesktopInfo {
     [pscustomobject]@{canCreate=($allowed -and !$script:risks.Count);logonConflicts=$script:risks;enabled=$allowed;childSessionId=$(if ($script:managed) { 9 } else { -1 });managed=$script:managed}
 }
@@ -226,6 +227,66 @@ public static class ReceiptLock {
     Reject { Stop-RdpManagedDesktop $config $caller $stubTask } '*busy*'
     Require (!$stop.WaitOne(0)) 'Signalled a busy or replaced desktop.'
     'PASS stale, replaced and busy desktops cannot be released'
+
+    # Observe the same ID across active, disconnected, replaced and absent WTS
+    # rows. Keep a live Stop signal throughout to detect accidental second requests.
+    function Get-RdpChildSnapshot { $script:child }
+    function Get-RdpChildLogonStamp([int]$Session) {
+        if ($script:unknown -or $Session -ne 9) { throw 'Unobservable login' }
+        $script:stamp
+    }
+    function Get-RdpLogonConflicts {}
+    $child = @{enabled=$true;id=9;reserved=$false}
+    $stamp = [long]133000000000000001
+    $rows = @($console,(Row 9))
+    $accepted = @{state='ready';session=9;token=$nonce;logonFileTime=$stamp;idleSeconds=60}
+    Write-RdpJson $path $accepted -Replace
+    Require ((Get-RdpLiveHost $path).session -eq 9) 'Matching viewer was lost.'
+    $stamp++
+    Require (!(Get-RdpLiveHost $path)) 'A recycled session inherited the live event.'
+    $stamp--
+    $accepted.state = 'releasePending'
+    $accepted.releaseRequestedUtc = [datetime]::UtcNow.AddSeconds(-130).ToString('o')
+    Write-RdpJson $path $accepted -Replace
+    $pending = [IO.File]::ReadAllText($path)
+    $info = & $actualDesktopInfo $config $caller
+    Require (!$info.managed -and !$info.canCreate -and $info.release.state -ceq 'pending' -and $info.release.rechecked) 'Active release reused.'
+    Reject { Submit 9 } '*logging off*'
+    $rows[1].State = 4
+    $rows[1].Protocol = 0
+    $result = Stop-RdpManagedDesktop $config $caller $stubTask
+    Require (!$result.released -and $result.reason -ceq 'releasePending' -and !$stop.WaitOne(0)) 'Disconnected counted as gone or signalled twice.'
+    $child.id = -1
+    $info = & $actualDesktopInfo $config $caller
+    Require (!$info.canCreate -and $info.release.state -ceq 'pending') 'Missing child pointer alone confirmed logoff.'
+    $child.id = 9
+    $rows = @($console)
+    Require ((& $actualDesktopInfo $config $caller).release.state -ceq 'pending') 'Missing WTS row alone confirmed logoff.'
+    $rows = @($console,(Row 9),(Row 7))
+    $unknown = $true
+    Require ((& $actualDesktopInfo $config $caller).release.state -ceq 'unknown') 'Logon query failure inferred success.'
+    Reject { Submit 9 } '*logging off*'
+    Require ((Submit 7).Id -eq 7) 'Unrelated manual desktop blocked.'
+    $unknown = $false
+    $stamp++
+    $result = Stop-RdpManagedDesktop $config $caller $stubTask
+    Require (!$result.released -and $result.reason -ceq 'sessionChanged' -and $result.release.state -ceq 'replaced' -and !$stop.WaitOne(0)) 'Recycled session inherited old request.'
+    Require ((Submit 9).Id -eq 9) 'Replaced login blocked for manual selection.'
+    $rows = @($console)
+    $child.id = -1
+    $info = & $actualDesktopInfo $config $caller
+    Require ($info.canCreate -and !$info.managed -and $info.release.state -ceq 'released' -and $info.release.rechecked) 'Late logoff not recognized.'
+    Require ($pending -ceq [IO.File]::ReadAllText($path)) 'A status read wrote to the shared receipt.'
+    Require (!$stop.WaitOne(0)) 'Release was repeated.'
+    'PASS pending logoff is read-only, never repeated and verified against the exact login without blocking other desktops'
+    Write-RdpJson $path @{state='error';session=9;releaseFailed=$true} -Replace
+    Require ((& $actualDesktopInfo $config $caller).release.state -ceq 'error') 'Rejected request classified as pending.'
+    Write-RdpJson $path @{state='error';session=9} -Replace
+    Require (!(& $actualDesktopInfo $config $caller).release) 'Unrelated viewer error classified as logoff.'
+    Write-RdpJson $path @{state='released';session=9} -Replace
+    $info = & $actualDesktopInfo $config $caller
+    Require ($info.release.state -ceq 'released' -and !$info.release.rechecked) 'Legacy successful release misread.'
+    'PASS rejected requests, unrelated errors and legacy releases remain distinct'
 } finally {
     if ($stop) { $stop.Dispose() }
     if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }

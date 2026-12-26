@@ -12,6 +12,8 @@
 | `Queue.ps1`、`Session.ps1` | 原调用接口、磁盘格式、项目权限复核和系统调用 |
 | `ExitChoices.ps1` | 一次性退出选择、跨对话提醒和送达确认 |
 | `AutoDesktop.ps1`、`WorkerSupport.ps1` | 连接生命周期、工作进程和产物验证 |
+| `PicPickStartup.cs`、`Set-PicPickStartup.ps1` | 仅在明确启用时构建的登录筛选器及原始入口恢复 |
+| `Get-StartupDiagnostics.ps1` | 只读检查启动来源和受管会话的进程 |
 
 安装和升级时，系统编译器把会话、队列、调度和桌面连接所需的非图形代码编译为 `RdpCore.dll`，普通权限进程按需加载。Viewer.cs 的 ActiveX 连接和登录逻辑只编入桌面宿主，桌面查询无需反复编译。源码回归可在进程内编译。提升权限的临时助手编入所需的会话查询代码，不加载该调度库。
 
@@ -29,7 +31,8 @@
 $shell = Join-Path $PSHOME 'pwsh.exe'
 if (!(Test-Path -LiteralPath $shell)) { $shell = Join-Path $PSHOME 'powershell.exe' }
 foreach ($name in 'Core','Queue','Worker','Launch','ExitReview','JobProcess','Upgrade','Skill',
-    'Registration','Assistance','AutoApproval','AutoDesktop','DesktopHost','DesktopResult','StatusRecovery','ConsoleStartup') {
+    'Registration','Assistance','AutoApproval','AutoDesktop','DesktopHost','DesktopResult','StatusRecovery','ConsoleStartup',
+    'PicPickStartup','StartupDiagnostics') {
     & $shell -NoProfile -NonInteractive -File ".\tests\Test-$name.ps1"
     if ($LASTEXITCODE) { throw "Failed $name" }
 }

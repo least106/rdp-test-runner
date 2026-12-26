@@ -1,5 +1,5 @@
 #requires -Version 5.1
-# Upgrade stock v0.1.0 through v0.3.0 files. Registration changes require an explicit selection.
+# Upgrade stock v0.1.0 through v0.3.1 files. Registration changes require an explicit selection.
 param([Parameter(Mandatory)][string]$InstallRoot,
     [ValidateSet('Keep','Windowless','Legacy')][string]$WorkerHost='Keep')
 $ErrorActionPreference = 'Stop'
@@ -12,11 +12,15 @@ if ($root -notmatch '^[a-zA-Z]:\\' -or (Get-Item -LiteralPath $root).Attributes 
 $config = Read-RdpJson "$root\runner.json"
 if ($config.version -ne 1 -or $config.stateRoot -ine "$root\state") { throw 'Unexpected installation.' }
 # Normalized hashes of unmodified earlier releases. New files may be absent.
-$currentVersion=[version]'0.3.1.0'
-$priorCoreVersion=[version]'0.3.0.0'
+$currentVersion=[version]'0.3.2.0'
+$coreVersions=@($currentVersion,[version]'0.3.1.0',[version]'0.3.0.0')
 $old = [ordered]@{
+    'Set-PicPickStartup.ps1' = @($null)
+    'PicPickStartup.cs' = @($null)
+    'Restore-PicPickStartup.cmd' = @($null)
+    'Get-StartupDiagnostics.ps1' = @($null)
     'Set-DesktopIdle.ps1' = @($null)
-    'Viewer.cs' = @($null)
+    'Viewer.cs' = @('AE040116EEF1DB1D4286FCEF089F992B39E4D24F506127FEEE3DAAE5CF071AEF',$null)
     'Session.cs' = @($null)
     'Queue.cs' = @($null)
     'Dispatch.cs' = @($null)
@@ -31,7 +35,7 @@ $old = [ordered]@{
         '44CDF7CF04922AC24F1167FD2E6E8A9740AFF4B132AF691CB0AD8E315ABB718E',
         '5701B9ED93FE7E071D01A29633FAC96BEB43289D56A64D60C8DE261D38E5B014'
     )
-    'Launch.cs' = @(
+    'Launch.cs' = @('ED7CC6B7204D603A55977E204262778A83A893388C3B688299EECA679E9D5BE3',
         '1F427A425171EFF479E05465054326E0581419C33FAA94A9B89949E1F18D0052',
         '179FFC7D63B2A785A5554854E951207A883CDB28465BAE1F126F0CDBEBF111FC',
         $null,
@@ -39,7 +43,7 @@ $old = [ordered]@{
         '4AD930C1C22215A11E1ED35761029CFC8705B1BAF081B1332C695C4FE1F3F087',
         '9479D8C80AF2A33E80F639B74DBA8B85C172099AE59DFC072F4BEA02B78A48A3'
     )
-    'ExitReview.cs' = @(
+    'ExitReview.cs' = @('2EBCF19C81140829E61F6D343731D10AB31256C2755FD75ACD522A5EC1BBB004',
         '46FFBB71231E4C0118E3A823B2B1BE992C73665DFC3B73FFC5AD9E09DACBD75C',
         '221FECE4DC42F1B2631854F513BC8BF765251A8793D4E596B977D3006F53AA08',
         $null,
@@ -79,7 +83,7 @@ $old = [ordered]@{
         '5D02D3B1FF0F50766BB24CA25532BDE2BB65D85980B0DF435C6801AE5A5C583A',
         '9196C1E00C5054D97C38F71A96B992FC9E553AF7C4D26168B31A70F656A3958B'
     )
-    'Common.ps1' = @(
+    'Common.ps1' = @('3B5330F5F8CE53944F0D36C21595F55748A29F7322F268800C5DFEF2E4171386',
         '494DA374E3694AC48D240B0FC5AA313C341E002247737E1DFB358ED5DE9C5AE1',
         'CBB455E0EB899F907F9EB99EEBCC2AB35E13BB70F8000EAD2627CC2C071CDCB6',
         'ECEDC8A30BDAD7865C081096CEB97D7F3B8830027D8928AF588DE8F21E5C0F5E',
@@ -104,7 +108,7 @@ $old = [ordered]@{
     )
     'Set-ConsoleStartup.ps1' = @($null,'BF1105B725CAC9A4CC35B18BD0A0AA12957DEEDFE8DDF1C1623C86FF350A91E6')
     'Restore-ConsoleStartup.cmd' = @($null,'FDA8C3674ACB221CCC2F6C643F35AEE0C81A0D511D492318770081B0713C8B4A')
-    'HostMain.cs' = @(
+    'HostMain.cs' = @('DD25344DDF2EFED6CE949A3D2C8D68F7D732FFB512C4BD111D3672B967F065CA',
         'E7C7E29DE5ABA3AFF93DFDDB9D0C0364B76BB197FD701D9276E74F532E1F66F4',
         '2728795E98B4F3403553EAD1BAA821170F0BE012F25069B89651DB228A6CB74C',
         '9E8738BD432E79108736EBA40E9C0E7B7837EE8AE47FF8FA3BBD030EAF131697',
@@ -130,13 +134,13 @@ $old = [ordered]@{
         'ACC0AFAED3D0F53EB5891A59EDB7E2FA7890ECF895CBD54515C0F0D29AD86536',
         '5C1C6B375A48B9261FB1AE7E3ECCBE55ADF18F9E593CF8015FF8E78B44BA966D'
     )
-    'DesktopHost.cs' = @(
+    'DesktopHost.cs' = @('26BE872F5EF1C10C5428586D6A9B9332384ECCAEB0FC1B9851A0CE1610031B07',
         'AA2EFEB9CFA6A4C0F8BD19C9A5D3EEB99B540CB6C258DB91F72E27637E30E9C8',
         $null,
         '194F4807F3255907C5FC20DC034A58A2CD569043D617CCF4150F2FCADD52D67E',
         '552F4B951F2AF7887C77F094BD96689320A8BCFF0CA5AADD5ACE457913165C44'
     )
-    'AutoDesktop.ps1' = @(
+    'AutoDesktop.ps1' = @('D46C683C8F9F199CB800663ED050455588AD6EA02A1EC4F420225FD93F4DF6DF',
         'A6D70B26A55FDFCDD8C72F89C84674214EA2D4C8628885DFDB81FD26F339E5E7',
         'E4E38B8C7D79C19AC7095228AA86C6C6D5B4F279EE2DF29E736D7E499A538584',
         '718B429D74E7E4E97B7FFE480D3A448D4950543F2C8A7431EDAF21F49B99115C',
@@ -194,7 +198,7 @@ $old = [ordered]@{
         '30457894AF1680137060EEDB850A2020848083E7192B53DFC1F7EB09FB612BA4',
         '28400F5837D944CC6C28CF429F9EE8DCCB47FF7AEDD183E30760AA5A45EDDAB2'
     )
-    'Session.ps1' = @(
+    'Session.ps1' = @('CE8FDD54F38007F50B54929320C45E2AC65236756E4C9F545FEF6FECDA4DE6D6',
         '9BF3AA66C2218AF3FF56A427EE70036FC5092273AE233D5F2F505CE12248C71A',
         '2C83A391B1F96D76B1CCB8DB19AAD11002F1310EB5270A352C1FDB0C1A142A47',
         '9C84C3C7145FBDA1E5CE70C41AF373A3D19B579013FADB24E7CCF2C273006F04',
@@ -215,7 +219,7 @@ function Get-NormalizedHash([string]$Path) {
     finally { $hash.Dispose() }
 }
 function Test-StockBinaryVersion([version]$Version,[int]$MinimumBuild) {
-    if ($Version -in $currentVersion,$priorCoreVersion) { return $true }
+    if ($Version -in $coreVersions) { return $true }
     $Version.Major -eq 0 -and $Version.Minor -eq 2 -and $Version.Build -ge $MinimumBuild -and
         $Version.Revision -eq 0 -and $Version -le [version]'0.2.21.0'
 }
@@ -284,7 +288,7 @@ try {
     $core = Join-Path $root 'RdpCore.dll'
     $hasCore = Test-Path -LiteralPath $core
     if ($hasCore -and (((Get-Item -LiteralPath $core -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-        [Reflection.AssemblyName]::GetAssemblyName($core).Version -notin $currentVersion,$priorCoreVersion -or
+        [Reflection.AssemblyName]::GetAssemblyName($core).Version -notin $coreVersions -or
         [Reflection.AssemblyName]::GetAssemblyName($core).Name -cne 'RdpCore')) {
         throw 'Unexpected existing RdpCore.dll. No files updated.'
     }
@@ -297,7 +301,7 @@ try {
         if ($hasCore -and [Reflection.AssemblyName]::GetAssemblyName($core).Version -eq $currentVersion -and !$changes.Count -and $version -eq $currentVersion -and [IO.File]::Exists($review) -and
             [Reflection.AssemblyName]::GetAssemblyName($review).Version -eq $currentVersion) {
             Set-WorkerHost
-            'v0.3.1 already installed.'
+            'v0.3.2 already installed.'
             return
         }
         if (!(Test-StockBinaryVersion $version 1) -or !(Test-Path -LiteralPath (Join-Path $root 'HostMain.cs'))) {
@@ -348,5 +352,5 @@ try {
         }
     }
     Set-WorkerHost
-    "v0.3.1 runner ready. Updated $($changes.Count) source file(s) and built the desktop host and optional exit review."
+    "v0.3.2 runner ready. Updated $($changes.Count) source file(s) and built the desktop host and optional exit review."
 } finally { Exit-RdpLifecycle $gate }

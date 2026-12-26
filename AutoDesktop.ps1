@@ -51,7 +51,7 @@ function New-RdpFrameworkImage {
 
 function New-RdpCoreBinary([string]$Destination) {
     . "$PSScriptRoot\Session.ps1"
-    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.1.0")]'
+    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.2.0")]'
     New-RdpFrameworkImage -Destination $Destination -Sources (@($stamp) + @(Get-RdpCoreSources) + @([IO.File]::ReadAllText("$PSScriptRoot\DesktopHost.cs"))) -Target library
 }
 
@@ -272,16 +272,59 @@ function Read-RdpHostReceipt([string]$Path) {
     ConvertFrom-RdpJson ([RdpTest.HostReceipt]::Read($Path))
 }
 
-function Get-RdpLiveHost([string]$Path) {
-    if (![IO.File]::Exists($Path)) { return }
-    $record = Read-RdpHostReceipt $Path
-    if ($record.state -cne 'ready' -or $record.token -cnotmatch '^[a-f0-9]{32}$') { return }
-    # A disk record alone is never ownership. The live viewer holds this event.
+function Test-RdpHostSignal($Record) {
+    if ($Record.token -cnotmatch '^[a-f0-9]{32}$') { return $false }
     $signal = $null
-    if ([Threading.EventWaitHandle]::TryOpenExisting("Local\RdpTestRunner.Stop.$($record.token)",[ref]$signal)) {
+    if ([Threading.EventWaitHandle]::TryOpenExisting("Local\RdpTestRunner.Stop.$($Record.token)",[ref]$signal)) {
         $signal.Dispose()
-        return $record
+        return $true
     }
+    return $false
+}
+
+# The upgrade preflight also calls Get-RdpLiveHost without loading Session.ps1.
+function Get-RdpChildLogonStamp([int]$Session) { [RdpTest.ChildSession]::Logon($Session) }
+
+function Get-RdpLiveHost([string]$Path,$Record) {
+    if (!$Record) {
+        if (![IO.File]::Exists($Path)) { return }
+        $Record = Read-RdpHostReceipt $Path
+    }
+    # Only a live ready viewer is reusable. Pending logoff is irrevocable.
+    if ($Record.state -cne 'ready' -or !(Test-RdpHostSignal $Record)) { return }
+    # A v0.3.2 receipt may still be live while an upgrade is waiting.
+    if ($null -ne $Record.logonFileTime) {
+        try {
+            if ($Record.logonFileTime -le 0 -or (Get-RdpChildLogonStamp $Record.session) -ne $Record.logonFileTime) { return }
+        } catch { return }
+    }
+    $Record
+}
+
+function Get-RdpChildSnapshot {
+    Initialize-RdpHost
+    $enabled = [RdpTest.ChildSession]::Enabled()
+    $id = if ($enabled) { [RdpTest.ChildSession]::Id() } else { -1 }
+    $reserved = $id -gt 0 -and !(Get-IsolatedTestSessions | Where-Object Id -eq $id) -and [RdpTest.ChildSession]::Reserved($id)
+    [pscustomobject]@{enabled=$enabled;id=$id;reserved=$reserved}
+}
+
+function Get-RdpReleaseStatus($Record,$Child) {
+    if (!$Record) { return }
+    $rechecked = $false
+    if ($Record.state -ceq 'releasePending') {
+        $rechecked = $true
+        try {
+            $listed = [bool]@(Get-IsolatedTestSessions | Where-Object Id -eq $Record.session).Count
+            $current = if ($listed) { Get-RdpChildLogonStamp $Record.session } else { 0 }
+            $id = if ($Child.reserved) { -1 } else { $Child.id }
+            $state = [RdpTest.ChildSession]::ReleaseState($Record.session,$Record.logonFileTime,$id,$listed,$current)
+        } catch { $state = 'unknown' }
+    } elseif ($Record.state -ceq 'released') { $state = 'released' }
+    elseif ($Record.state -ceq 'error' -and $Record.releaseFailed) { $state = 'error' }
+    else { return }
+    # Never rewrite the viewer receipt. It may already describe a new desktop.
+    [pscustomobject]@{state=$state;session=$Record.session;requestedUtc=$Record.releaseRequestedUtc;rechecked=$rechecked}
 }
 
 function Test-RdpAutoOrigin($Config, $Identity) {
@@ -348,13 +391,17 @@ function Get-RdpLogonConflicts($Identity) {
 }
 
 function Get-RdpDesktopInfo($Config, $Identity) {
-    Initialize-RdpHost
-    $enabled = [RdpTest.ChildSession]::Enabled()
-    $id = if ($enabled) { [RdpTest.ChildSession]::Id() } else { -1 }
-    $live = Get-RdpLiveHost (Get-RdpHostPath $Config $Identity)
-    $reserved = $id -gt 0 -and !(Get-IsolatedTestSessions | Where-Object Id -eq $id) -and [RdpTest.ChildSession]::Reserved($id)
+    $child = Get-RdpChildSnapshot
+    $enabled = $child.enabled
+    $id = $child.id
+    $path = Get-RdpHostPath $Config $Identity
+    $record = if ([IO.File]::Exists($path)) { Read-RdpHostReceipt $path }
+    $live = if ($record) { Get-RdpLiveHost $path $record }
+    $release = Get-RdpReleaseStatus $record $child
+    $reserved = $child.reserved
     $owned = $null -ne $live -and $id -gt 0 -and $live.session -eq $id -and $Config.targetSid -eq $Identity.UserSid
-    $vacant = $enabled -and ($id -eq -1 -or $reserved) -and !$live -and (Test-RdpAutoOrigin $Config $Identity)
+    $vacant = $enabled -and ($id -eq -1 -or $reserved) -and !$live -and
+        $release.state -notin 'pending','unknown' -and (Test-RdpAutoOrigin $Config $Identity)
     $conflicts = @(if ($vacant) { Get-RdpLogonConflicts $Identity | Sort-Object -Unique })
     # A broken next-login policy must not block status or release of a live desktop.
     $configured = $null
@@ -364,7 +411,7 @@ function Get-RdpDesktopInfo($Config, $Identity) {
     [pscustomobject]@{enabled=$enabled; originSessionId=$Identity.Session; childSessionId=$id; reserved=$reserved; managed=$owned
         viewerPid=$(if ($owned) { $live.viewerPid } else { $null }); shell=$(if ($owned) { $live.shell } else { $null })
         idleSeconds=$(if ($owned) { $live.idleSeconds } else { $null }); logonConflicts=$conflicts
-        configuredIdleSeconds=$configured; idleConfigError=$idleError
+        configuredIdleSeconds=$configured; idleConfigError=$idleError; release=$release
         diagnostics=$(if ($owned) { $live | Select-Object shellEvidence,shellRequested,initialProgram,loginMs,shellWaitMs,persistentCacheBefore,persistentCache,frameBufferRequested } else { $null })
         canCreate=($vacant -and !$conflicts.Count -and !$idleError)}
 }
@@ -422,6 +469,7 @@ function Get-RdpSubmissionTarget($Config,$Identity,$Selection,[bool]$ExistingOnl
         }
         if ($info.idleConfigError) { throw $info.idleConfigError }
         if (!$info.canCreate) {
+            if ($info.release.state -in 'pending','unknown') { throw 'Windows logoff is not confirmed. Check desktop before submitting again.' }
             throw "No safe automatic desktop (enabled=$($info.enabled), child=$($info.childSessionId)). Use an active independent RDP or check child-session support and the console identity."
         }
         if ($Config.stateRoot -and [IO.File]::Exists((Join-Path $Config.stateRoot "inbox\$($Identity.UserSid)\queue.pause.json"))) {
@@ -444,18 +492,39 @@ function Get-RdpSubmissionTarget($Config,$Identity,$Selection,[bool]$ExistingOnl
         $info = Get-RdpDesktopInfo $Config $Identity
         if (!$info.managed -or $info.childSessionId -ne $Selection.SessionId) { throw 'Managed desktop ownership changed.' }
     }
-    Select-IsolatedTestSession -Sessions $rows -User $Config.targetSid @Selection
+    $target = Select-IsolatedTestSession -Sessions $rows -User $Config.targetSid @Selection
+    # A still-active row during a slow logoff must not be used as an external desktop.
+    if ($Config.stateRoot) {
+        $path = Get-RdpHostPath $Config $Identity
+        if ([IO.File]::Exists($path)) {
+            $record = Read-RdpHostReceipt $path
+            if ($record.state -ceq 'releasePending' -and $record.session -eq $target.Id -and
+                (Get-RdpReleaseStatus $record @{id=$target.Id}).state -cne 'replaced') {
+                throw 'The selected desktop is logging off. Check desktop before submitting again.'
+            }
+        }
+    }
+    $target
 }
 
 function Test-RdpTaskBusy($Task) {
     $Task.State -in 2,4 -or $Task.GetInstances(0).Count -ne 0
 }
 
+function Get-RdpReleaseReply($Record) {
+    $release = Get-RdpReleaseStatus $Record (Get-RdpChildSnapshot)
+    if ($release.state -ceq 'released') { return [pscustomobject]@{released=$true;session=$Record.session} }
+    $reason = if ($release.state -ceq 'replaced') { 'sessionChanged' } else { 'releasePending' }
+    [pscustomobject]@{released=$false;reason=$reason;session=$Record.session;release=$release}
+}
+
 function Stop-RdpManagedDesktop($Config,$Identity,$Task) {
     $path = Get-RdpHostPath $Config $Identity
     $gate = Enter-RdpLifecycle
     try {
-        $live = Get-RdpLiveHost $path
+        $record = if ([IO.File]::Exists($path)) { Read-RdpHostReceipt $path }
+        if ($record.state -ceq 'releasePending') { return Get-RdpReleaseReply $record }
+        $live = if ($record) { Get-RdpLiveHost $path $record }
         if (!$live) { return [pscustomobject]@{released=$false;reason='unmanaged'} }
         if (!(Get-RdpDesktopInfo $Config $Identity).managed) { throw 'Child ownership changed. Refusing release.' }
         $inbox=Join-Path $Config.stateRoot "inbox\$($Identity.UserSid)"
@@ -471,7 +540,9 @@ function Stop-RdpManagedDesktop($Config,$Identity,$Task) {
         $last = Read-RdpHostReceipt $path
         if ($last.token -cne $live.token) { throw 'Desktop owner changed during release.' }
         if ($last.state -eq 'released') { return [pscustomobject]@{released=$true;session=$live.session} }
+        if ($last.state -ceq 'releasePending' -and !(Test-RdpHostSignal $last)) { return Get-RdpReleaseReply $last }
         if ($last.state -eq 'error') { throw $last.error }
     } while ($timer.Elapsed.TotalSeconds -lt 25)
+    if ($last.state -ceq 'releasePending') { return Get-RdpReleaseReply $last }
     throw 'Release not confirmed. Check desktop and sessions before retrying.'
 }

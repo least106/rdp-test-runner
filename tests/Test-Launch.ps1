@@ -46,7 +46,7 @@ try {
     Add-Type -AssemblyName System.Runtime.Serialization
     $script:calls=0
     function Invoke-RdpLaunchUac([string]$Helper) {
-        Require ([Reflection.AssemblyName]::GetAssemblyName($Helper).Version -eq [version]'0.3.1.0') 'Missing launch helper.'
+        Require ([Reflection.AssemblyName]::GetAssemblyName($Helper).Version -eq [version]'0.3.2.0') 'Missing launch helper.'
         # Inspect its embedded immutable payload and validate both routes in memory.
         $asm=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($Helper))
         $data=$asm.GetType('RdpTest.Launch').GetField('Payload','NonPublic,Static').GetRawConstantValue()
