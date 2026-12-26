@@ -325,12 +325,56 @@ exit 0
             New-Submission; $r = Run-Submitted 'environmentFailed'
             Require ($r.reason -ceq 'busy' -and $null -eq $r.processExitCode -and
                 ![IO.File]::Exists("$root\jobs\$script:job\started.json")) 'External dispatcher did not block startup.'
+            Require ($r.sharedLockWaitMs -ge 2000 -and $r.sharedLockWaitMs -lt 5000) 'Shared lock wait was not bounded.'
         } finally { $other.Dispose() }
         $fixtureState = 'shared'
         New-Submission; $r = Run-Submitted 'passed'
         $fixtureState = 'fail'
         New-Submission; $r = Run-Submitted 'testFailed'
         Require ([IO.File]::ReadAllText($path) -ceq 'preserve') 'External lock was retained or modified.'
+    }
+    Check 'legacy handoff drains a short read lease and honors cancellation and closed dispatches' {
+        $path = Join-Path $root 'dispatch.lock'
+        $config = $config.PSObject.Copy()
+        $config | Add-Member NoteProperty sharedLockFile $path
+        $fixtureState = 'shared'
+        foreach ($event in 'release','cancel','not-started.json') {
+            New-Submission
+            $jobDir = "$root\jobs\$script:job"
+            $marker = "$root\inbox\$sid\$script:job.$event"
+            # Mirror a legacy worker retaining its read lease after its CLI exits.
+            $lease = [IO.File]::Open($path,'Open','Read','ReadWrite')
+            $legacy = [PowerShell]::Create()
+            try {
+                $null = $legacy.AddScript({
+                    param($Lease,$Dir,$EventName,$Marker)
+                    $deadline = [Diagnostics.Stopwatch]::StartNew()
+                    while (![IO.File]::Exists("$Dir\claimed") -and $deadline.ElapsedMilliseconds -lt 5000) {
+                        Start-Sleep -Milliseconds 10
+                    }
+                    Start-Sleep -Milliseconds 200
+                    if ($EventName -ne 'release') { [IO.File]::WriteAllText($Marker,'') }
+                    $Lease.Dispose()
+                }).AddArgument($lease).AddArgument($jobDir).AddArgument($event).AddArgument($marker)
+                $ticket = $legacy.BeginInvoke()
+                $expected = switch ($event) {
+                    'release' { 'passed' }
+                    'cancel' { 'cancelled' }
+                    default { 'environmentFailed' }
+                }
+                $r = Run-Submitted $expected
+                $null = $legacy.EndInvoke($ticket)
+                Require (!$legacy.HadErrors -and $r.sharedLockWaitMs -gt 0) "Missing contention evidence for $event."
+                if ($event -eq 'release') {
+                    Require ($r.processExitCode -eq 0 -and $r.artifacts[0].present) 'Suite did not inherit the exclusive lease.'
+                } else {
+                    Require ($null -eq $r.processExitCode -and ![IO.File]::Exists("$jobDir\started.json")) 'Closed request launched.'
+                    if ($event -eq 'cancel') { Require ($r.exitCode -eq 125 -and $r.reason -ceq 'userCancelled') 'Lost cancellation.' }
+                    else { Require ($r.error -like '*Dispatch ended*') 'Lost dispatch expiry.' }
+                }
+            } finally { $legacy.Dispose(); $lease.Dispose() }
+        }
+        Require ([IO.File]::ReadAllText($path) -ceq 'preserve') 'Shared lock contents changed.'
     }
     Check 'different installations serialize the same desktop and let other sessions proceed' {
         $other = Join-Path $root 'other-install'
@@ -436,9 +480,31 @@ exit 0
             activity=@{id='test';session=$workerSession;interactive=$true;externalProcesses=@()}}
         Set-RdpHandoffGuard $fixture
         Require (!$fixture.handoffGuard) 'Unrequested launch scan.'
+        $fixture.confirmCleanup=@{targets=@([pscustomobject]@{image='Large.exe';path='C:\Example\Large.exe'})}
         Set-RdpHandoffGuard $fixture -LaunchAttempted
         Require ($fixture.handoffGuard.instances.Count -eq 1 -and !$fixture.activity.externalProcesses.Count -and
             !$fixture.exitReview) 'Handoff and cleanup authority were conflated.'
+    }
+    Check 'a declared high-load child still loading at suite exit holds only the handoff' {
+        function Get-RdpFullscreenPids {}
+        $end=[DateTimeOffset]::UtcNow
+        function Get-RdpLaunchingApps($Result,$Targets,[long]$Until) {
+            Require ($Targets.Count -eq 1 -and $Targets[0].path -ceq 'C:\Example\Render.exe' -and
+                $Until -eq $end.ToFileTime()) 'Scan must be scoped to heavy targets and the original suite lifetime.'
+            [pscustomobject]@{pid=900157;created=($Until-350000).ToString();image='Render.exe';state='present'}
+        }
+        $fixture=@{id='late';session=$workerSession;highLoadApps=@('Render.exe')
+            confirmCleanup=@{targets=@([pscustomobject]@{image='Viewer.exe';path='C:\Example\Viewer.exe'})}
+            activity=@{id='late';session=$workerSession;interactive=$true;rootExitedAt=$end.ToString('o');externalProcesses=@()}}
+        Set-RdpHandoffGuard $fixture
+        Require (!$fixture.handoffGuard) 'Unrelated targets were scanned.'
+        $fixture.confirmCleanup.targets += [pscustomobject]@{image='Render.exe';path='C:\Example\Render.exe'}
+        Set-RdpHandoffGuard $fixture
+        Require ($fixture.handoffGuard.instances.Count -eq 1 -and $fixture.handoffGuard.instances[0].pid -eq 900157 -and
+            !$fixture.activity.externalProcesses.Count -and !$fixture.exitReview) 'A loading app was missed or made eligible for cleanup.'
+        $fixture.activity.externalProcesses=@($fixture.handoffGuard.instances[0])
+        Set-RdpHandoffGuard $fixture
+        Require ($fixture.handoffGuard.instances.Count -eq 1) 'Double-counted a visible process.'
     }
     Check 'interactive manual app observations do not hold the next job or leak into its results' {
         $script:notices=0

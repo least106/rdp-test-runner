@@ -1,7 +1,9 @@
-#requires -Version 5.1
-# Upgrade stock v0.1.0 through v0.3.4 files. Registration changes require an explicit selection.
+﻿#requires -Version 5.1
+# Upgrade stock v0.1.0 through v0.3.5 files. Registration changes require an explicit selection.
 param([Parameter(Mandatory)][string]$InstallRoot,
-    [ValidateSet('Keep','Windowless','Legacy')][string]$WorkerHost='Keep')
+    [ValidateSet('Keep','Windowless','Legacy')][string]$WorkerHost='Keep',
+    [switch]$NoWait,
+    [ValidateRange(1,7200)][int]$QueueTimeoutSeconds=7200)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Common.ps1"
 . "$PSScriptRoot\AutoDesktop.ps1"
@@ -12,17 +14,17 @@ if ($root -notmatch '^[a-zA-Z]:\\' -or (Get-Item -LiteralPath $root).Attributes 
 $config = Read-RdpJson "$root\runner.json"
 if ($config.version -ne 1 -or $config.stateRoot -ine "$root\state") { throw 'Unexpected installation.' }
 # Normalized hashes of unmodified earlier releases. New files may be absent.
-$currentVersion=[version]'0.3.5.0'
-$coreVersions=@($currentVersion,[version]'0.3.4.0',[version]'0.3.3.0',[version]'0.3.2.0',[version]'0.3.1.0',[version]'0.3.0.0')
+$currentVersion=[version]'0.3.6.0'
+$coreVersions=@($currentVersion,[version]'0.3.5.0',[version]'0.3.4.0',[version]'0.3.3.0',[version]'0.3.2.0',[version]'0.3.1.0',[version]'0.3.0.0')
 $old = [ordered]@{
     'StartupObservation.cs' = @($null)
     'StartupManager.cs' = @('5E21EE650F7245481F5DE0CD90E9EC779F8624C5AEFCCBA2741AB15BCA468414',$null)
-    'StartupFilter.cs' = @('3AEDED67A37AADF8082C38884B1794D745042140D4259BD88FDF5F8A43C7A316','D0DF7BCE616C4B8BCCD884F8447037A0FB6C3996153F86DF99DA8B0A0E2749C4',$null)
+    'StartupFilter.cs' = @('0BF51ED1D0B1A4DD32C683D73B11DA70C6A413EC3232D02588D10747075AB09F','3AEDED67A37AADF8082C38884B1794D745042140D4259BD88FDF5F8A43C7A316','D0DF7BCE616C4B8BCCD884F8447037A0FB6C3996153F86DF99DA8B0A0E2749C4',$null)
     'StartupStore.cs' = @('6C4A65E61A555C6DA8DF4B1D152F50F7D26828299F67AF1A1987EEA53BE4C638',$null)
     'StartupPolicy.cs' = @('138AFCF41228479B5A6E618451D0478E7E97CED06B8D0D2E03148B115B2AEEBE',$null)
     'Restore-Startup.cmd' = @($null)
     'Set-PicPickStartup.ps1' = @('317C0958C02987F1CF8B514FA9DB0DFE08A0A149C7405740DCE3BEF5BD2109BA',$null)
-    'PicPickStartup.cs' = @('2B9B55038C6A46C6614EA46FE4F6A6E88BCB3FF8A46F21A6FB3A3ABBC04AF013','8A75203DBA6D4B9FD2D051AA2C6AED26905298A984748FB9083EB6E9FA9B7D3A','CA7735C7CD8CF9037E27682688D5C4C299B90AD59CE87B927BF5479BC9E8A167',$null)
+    'PicPickStartup.cs' = @('78BE4F35DBD240EFE072236031CF36AA0585B1ED33C2FF64D560C6322861B7F3','2B9B55038C6A46C6614EA46FE4F6A6E88BCB3FF8A46F21A6FB3A3ABBC04AF013','8A75203DBA6D4B9FD2D051AA2C6AED26905298A984748FB9083EB6E9FA9B7D3A','CA7735C7CD8CF9037E27682688D5C4C299B90AD59CE87B927BF5479BC9E8A167',$null)
     'Restore-PicPickStartup.cmd' = @($null)
     'Get-StartupDiagnostics.ps1' = @('31DE83EE9446A4D0BC09041A4A6B167B154D362D65A54844AF29AA4C11524B5E',$null)
     'Set-DesktopIdle.ps1' = @($null)
@@ -41,7 +43,7 @@ $old = [ordered]@{
         '44CDF7CF04922AC24F1167FD2E6E8A9740AFF4B132AF691CB0AD8E315ABB718E',
         '5701B9ED93FE7E071D01A29633FAC96BEB43289D56A64D60C8DE261D38E5B014'
     )
-    'Launch.cs' = @('A647C4FC572CF841400DE8D10ED7F80ED9FC2AA012C0D9A5C69BE21D604A7D83','EE9C8776D7CE78716AFC8D4CA89ED797C95AAEBAFD83EB86B9B3C6AE971EA90F','30FCC43E70805CD183963C41857A4E136F6C99ED0BB4B73B9B2D697BAE17CD87','ED7CC6B7204D603A55977E204262778A83A893388C3B688299EECA679E9D5BE3',
+    'Launch.cs' = @('DC990A2D76A99160B12CF8C6A027C66BB35AD862A145C91D3DA384635C589F70','A647C4FC572CF841400DE8D10ED7F80ED9FC2AA012C0D9A5C69BE21D604A7D83','EE9C8776D7CE78716AFC8D4CA89ED797C95AAEBAFD83EB86B9B3C6AE971EA90F','30FCC43E70805CD183963C41857A4E136F6C99ED0BB4B73B9B2D697BAE17CD87','ED7CC6B7204D603A55977E204262778A83A893388C3B688299EECA679E9D5BE3',
         '1F427A425171EFF479E05465054326E0581419C33FAA94A9B89949E1F18D0052',
         '179FFC7D63B2A785A5554854E951207A883CDB28465BAE1F126F0CDBEBF111FC',
         $null,
@@ -49,7 +51,7 @@ $old = [ordered]@{
         '4AD930C1C22215A11E1ED35761029CFC8705B1BAF081B1332C695C4FE1F3F087',
         '9479D8C80AF2A33E80F639B74DBA8B85C172099AE59DFC072F4BEA02B78A48A3'
     )
-    'ExitReview.cs' = @('00D5D011EF8D6D2618B783640C2716225DF5C30D1AD62A74071D577628437C9B','5A2A0BF25BE99312682BB08BFA8553C73D68879C52A45A33B3F62ABF7CBD85FD','95999F4D5AAB020B453961B16A12869EAD6DCBA66902B87E3C9F47E181183A5B','2EBCF19C81140829E61F6D343731D10AB31256C2755FD75ACD522A5EC1BBB004',
+    'ExitReview.cs' = @('B5578FFF2BA2CF03044075C110ABB01D242C49EE7F136333384601A360FE94D2','00D5D011EF8D6D2618B783640C2716225DF5C30D1AD62A74071D577628437C9B','5A2A0BF25BE99312682BB08BFA8553C73D68879C52A45A33B3F62ABF7CBD85FD','95999F4D5AAB020B453961B16A12869EAD6DCBA66902B87E3C9F47E181183A5B','2EBCF19C81140829E61F6D343731D10AB31256C2755FD75ACD522A5EC1BBB004',
         '46FFBB71231E4C0118E3A823B2B1BE992C73665DFC3B73FFC5AD9E09DACBD75C',
         '221FECE4DC42F1B2631854F513BC8BF765251A8793D4E596B977D3006F53AA08',
         $null,
@@ -68,7 +70,7 @@ $old = [ordered]@{
         'C68E85DC9D9DB532492377C3724EDCCC192BD2898401FA4465DB70C6B155013C',
         'FA8EF1C54356CDF8946BC5632449E99A2587D5FF5B6629BBBAD2F26DBA2363E0'
     )
-    'Queue.ps1' = @(
+    'Queue.ps1' = @('BB92C7357B450E9A419EF5350ACB6259B825E51B5403AD9B64C1911423104F19',
         $null,
         '0E19A505F1F1A78CA17F24584DB19C799655C2D471B12C602420123FB7781B13',
         '290A4801FD368831ED0507288E4464CCB6726794268C0D5B37EEF20E270036F7',
@@ -114,7 +116,7 @@ $old = [ordered]@{
     )
     'Set-ConsoleStartup.ps1' = @($null,'BF1105B725CAC9A4CC35B18BD0A0AA12957DEEDFE8DDF1C1623C86FF350A91E6')
     'Restore-ConsoleStartup.cmd' = @($null,'FDA8C3674ACB221CCC2F6C643F35AEE0C81A0D511D492318770081B0713C8B4A')
-    'HostMain.cs' = @('AA4B360A928609F6FE1766F9A770CDB21359EE9AC150A45CF21EC3844006216D','13FA595E6445CED26066F514E79417C854A23A05B33C231F7E157CA0E8F4A632','8FFC27FF5A1E959C8157573E1365F42D3D60AF2066F0FCF14094D93139391A5C','DD25344DDF2EFED6CE949A3D2C8D68F7D732FFB512C4BD111D3672B967F065CA',
+    'HostMain.cs' = @('C24F04F4EFE1F8AE10B944E2E0E846B3C0ABAB6C89FECF9503ACE56F7B432086','AA4B360A928609F6FE1766F9A770CDB21359EE9AC150A45CF21EC3844006216D','13FA595E6445CED26066F514E79417C854A23A05B33C231F7E157CA0E8F4A632','8FFC27FF5A1E959C8157573E1365F42D3D60AF2066F0FCF14094D93139391A5C','DD25344DDF2EFED6CE949A3D2C8D68F7D732FFB512C4BD111D3672B967F065CA',
         'E7C7E29DE5ABA3AFF93DFDDB9D0C0364B76BB197FD701D9276E74F532E1F66F4',
         '2728795E98B4F3403553EAD1BAA821170F0BE012F25069B89651DB228A6CB74C',
         '9E8738BD432E79108736EBA40E9C0E7B7837EE8AE47FF8FA3BBD030EAF131697',
@@ -146,7 +148,7 @@ $old = [ordered]@{
         '194F4807F3255907C5FC20DC034A58A2CD569043D617CCF4150F2FCADD52D67E',
         '552F4B951F2AF7887C77F094BD96689320A8BCFF0CA5AADD5ACE457913165C44'
     )
-    'AutoDesktop.ps1' = @('D5849A1D87DF8B543FBF358961986F3D85769193AB8FEB4F0765AE7731CCC3E6','19E017A0A33BB9091F245B35C7BBE62969752AB4ADCB83B89511C55A0A279032','E45522F76437485831D794EE279E5B160C864C5F272074C87877A65556FE5552','D46C683C8F9F199CB800663ED050455588AD6EA02A1EC4F420225FD93F4DF6DF',
+    'AutoDesktop.ps1' = @('CF99EB5B29EB2D119B8DE07EF506414B691B0263CD796D5BF157AC0B18756ABE','D5849A1D87DF8B543FBF358961986F3D85769193AB8FEB4F0765AE7731CCC3E6','19E017A0A33BB9091F245B35C7BBE62969752AB4ADCB83B89511C55A0A279032','E45522F76437485831D794EE279E5B160C864C5F272074C87877A65556FE5552','D46C683C8F9F199CB800663ED050455588AD6EA02A1EC4F420225FD93F4DF6DF',
         'A6D70B26A55FDFCDD8C72F89C84674214EA2D4C8628885DFDB81FD26F339E5E7',
         'E4E38B8C7D79C19AC7095228AA86C6C6D5B4F279EE2DF29E736D7E499A538584',
         '718B429D74E7E4E97B7FFE480D3A448D4950543F2C8A7431EDAF21F49B99115C',
@@ -159,7 +161,8 @@ $old = [ordered]@{
         'F9B57172A6AC58410D8C54CD44B90B51B11FAAE9EE545CFA2648CD84F4A3D51B',
         '7ABC3D609F8F9EF771F80EB2468750F3AB6F78C6CAD393D4908516E494DFBA16'
     )
-    'WorkerSupport.ps1' = @(
+    'WorkerSupport.ps1' = @('A9CFDD19F4D254685AB8A46DDC455033E574C51D83D0531D7B952E33C2ABC0DB',
+        '88FD1F14A1103516288D47466CD941115ED2F34FC840021FB743EE476A0869EA',
         'C43BFF29E8E6897EAD98D74B935E7202FF2E1A8D7164F270446CD9006546D93D',
         '71A84CA49176E0FA83965C9610ABE423CF6102638301E71EA4C1F228773EA8E5',
         '317A098C29118189D641BF8A2D408FE8B944552B01BD090130BB0A0ADEC44D25',
@@ -182,7 +185,7 @@ $old = [ordered]@{
         'B348CC49C5949604E692D027152CC78481BC74AD1097F9543FEE1C4DAC307899',
         'D29B2D8ECC5C17CB303C87CAA05F2EA3C436BDCC13B8DF0D5986818AEE97D0BF'
     )
-    'rdp-test.ps1' = @('D8F30084BA2B718E74BD6DE0471A3261ECB913BB916B4D82AA6820E496606416',
+    'rdp-test.ps1' = @('E3287323B4B667617916A364219D1CE164E753E86AAE067B0A48384AAECDF6E9','D8F30084BA2B718E74BD6DE0471A3261ECB913BB916B4D82AA6820E496606416',
         'C26FD7CBC8BC7921CBC1D2C755F1D61979718F0971D95DB3927FD439FD8502AA',
         '2FC04DADD666CA54C1C86446FF9C4FC669B48E81F19BBB8FDC0C37DF6995025D',
         '017F550A468FFB1C8835470C56276B14023A62A6BB3D6FC37D0ACFEB7AFF6826',
@@ -204,7 +207,7 @@ $old = [ordered]@{
         '30457894AF1680137060EEDB850A2020848083E7192B53DFC1F7EB09FB612BA4',
         '28400F5837D944CC6C28CF429F9EE8DCCB47FF7AEDD183E30760AA5A45EDDAB2'
     )
-    'Session.ps1' = @('C13B5DB6DD681160D99E58CBE8029C164F3F1EC4D63F6F5B58D991CF7B575FB1','60C493429E9ED2153E81F527B53EADBA75A0BDC8678FE468D2E5F9BD81CEBF4C','711172408887BFD8107B1E42382A069E2FFE5416B2CABC3513ABE52B143E7F99','CE8FDD54F38007F50B54929320C45E2AC65236756E4C9F545FEF6FECDA4DE6D6',
+    'Session.ps1' = @('002C5B7D408ADE866073B12B4E71A68C479635597593CBA8F9040D89679A1A76','C13B5DB6DD681160D99E58CBE8029C164F3F1EC4D63F6F5B58D991CF7B575FB1','60C493429E9ED2153E81F527B53EADBA75A0BDC8678FE468D2E5F9BD81CEBF4C','711172408887BFD8107B1E42382A069E2FFE5416B2CABC3513ABE52B143E7F99','CE8FDD54F38007F50B54929320C45E2AC65236756E4C9F545FEF6FECDA4DE6D6',
         '9BF3AA66C2218AF3FF56A427EE70036FC5092273AE233D5F2F505CE12248C71A',
         '2C83A391B1F96D76B1CCB8DB19AAD11002F1310EB5270A352C1FDB0C1A142A47',
         '9C84C3C7145FBDA1E5CE70C41AF373A3D19B579013FADB24E7CCF2C273006F04',
@@ -246,130 +249,296 @@ function Set-WorkerHost {
     if ($verified.Definition.Actions.Item(1).Path -ine $path -or $verified.GetSecurityDescriptor(4) -cne $rights) {
         throw 'Check the scheduled action and permissions after updating.'
     }
-    "Worker host: $WorkerHost"
+    [Console]::Error.WriteLine("Worker host: $WorkerHost")
 }
-$gate = Enter-RdpLifecycle
-try {
-    $service = New-Object -ComObject Schedule.Service
-    $service.Connect()
-    $task = $service.GetFolder('\').GetTask($config.taskName)
-    if ($task.Definition.Actions.Item(1).WorkingDirectory -ine $root -or (Test-RdpTaskBusy $task)) {
-        throw 'Check the task path and wait for active jobs before updating.'
-    }
-    $identity = [pscustomobject]@{Session=[Diagnostics.Process]::GetCurrentProcess().SessionId}
-    $receipt = Get-RdpHostPath $config $identity
-    if (Get-RdpLiveHost $receipt) { throw 'Wait for the managed desktop to release before updating.' }
-    $inbox="$root\state\inbox\$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
-    if ([IO.Directory]::Exists($inbox) -and [IO.Directory]::GetFiles($inbox,'*.turn.json').Count) {
-        . "$PSScriptRoot\Session.ps1"
-        . "$PSScriptRoot\Queue.ps1"
-        if (@(Get-RdpTurns $config (Get-RdpExecutionIdentity) $inbox).Count) { throw 'Wait for the queue to drain before upgrading.' }
-    }
-    $probeDir=Join-Path $root 'probe'
-    if ((Test-Path -LiteralPath $probeDir) -and (![IO.Directory]::Exists($probeDir) -or
-        ((Get-Item -LiteralPath $probeDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint))) {
-        throw 'Expected an unlinked probe directory.'
-    }
-    $changes = @(foreach ($name in $old.Keys) {
-        $path = Join-Path $root $name
-        $expected = Get-NormalizedHash "$PSScriptRoot\$name"
-        $current = $null
-        if (Test-Path -LiteralPath $path) {
-            if ((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Link rejected: $name" }
-            $current = Get-NormalizedHash $path
-            if ($current -eq $expected) { continue }
-        }
-        if ($old[$name] -notcontains $current) { throw "Missing or modified file: $name. No files updated." }
-        $name
-    })
-    if ($WorkerHost -ne 'Keep') { $null = Get-RdpTask $config $root }
-    $binary = Join-Path $root 'RdpDesktop.exe'
-    $review = Join-Path $root 'RdpCleanup.exe'
-    if (Test-Path -LiteralPath $review) {
-        if (((Get-Item -LiteralPath $review).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+# The update process runs from the new package, never from a queued command
+# line or the files it replaces. No background service or extra worker task.
+function Get-UpdateHash([string]$Path) {
+    (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+}
 
-            !(Test-StockBinaryVersion ([Reflection.AssemblyName]::GetAssemblyName($review).Version) 8) -or
-            ![IO.File]::Exists("$root\ExitReview.cs")) { throw 'Unexpected exit review helper. No files updated.' }
+function Assert-UpdateDirectory([string]$Path) {
+    [void][IO.Directory]::CreateDirectory($Path)
+    if ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Linked update directory: $Path"
     }
-    $core = Join-Path $root 'RdpCore.dll'
-    $hasCore = Test-Path -LiteralPath $core
-    if ($hasCore -and (((Get-Item -LiteralPath $core -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-        [Reflection.AssemblyName]::GetAssemblyName($core).Version -notin $coreVersions -or
-        [Reflection.AssemblyName]::GetAssemblyName($core).Name -cne 'RdpCore')) {
-        throw 'Unexpected existing RdpCore.dll. No files updated.'
-    }
-    $upgrade = Test-Path -LiteralPath $binary
-    $startupCurrent=$true
-    foreach ($tool in 'StartupManager','StartupFilter') {
-        $file=Join-Path $root "$tool.exe"
-        if (![IO.File]::Exists($file)) { $startupCurrent=$false; continue }
-        if ((Get-Item -LiteralPath $file -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "Unexpected link for $tool."
-        }
-        $assembly=[Reflection.AssemblyName]::GetAssemblyName($file)
-        if ($assembly.Version -ne $currentVersion) { $startupCurrent=$false }
-        if ($assembly.Name -cne $tool -or $assembly.Version -notin $currentVersion,[version]'0.3.4.0',[version]'0.3.3.0' -or
-            ![IO.File]::Exists("$root\$tool.cs")) { throw "Unexpected existing $tool.exe." }
-    }
-    if ($upgrade) {
-        if ((Get-Item -LiteralPath $binary).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw 'Linked desktop host. No files updated.'
-        }
-        $version = [Reflection.AssemblyName]::GetAssemblyName($binary).Version
-        if ($startupCurrent -and $hasCore -and [Reflection.AssemblyName]::GetAssemblyName($core).Version -eq $currentVersion -and !$changes.Count -and $version -eq $currentVersion -and [IO.File]::Exists($review) -and
-            [Reflection.AssemblyName]::GetAssemblyName($review).Version -eq $currentVersion) {
-            Set-WorkerHost
-            'v0.3.5 already installed.'
-            return
-        }
-        if (!(Test-StockBinaryVersion $version 1) -or !(Test-Path -LiteralPath (Join-Path $root 'HostMain.cs'))) {
-            throw 'Unexpected existing RdpDesktop.exe. Check the installation. No files updated.'
+}
+
+function Test-UpdatedRunner {
+    foreach ($name in $old.Keys) {
+        if ((Get-NormalizedHash "$root\$name") -cne (Get-NormalizedHash "$PSScriptRoot\$name")) {
+            throw "Self-check source mismatch: $name"
         }
     }
-    # Stage every file in the protected installation directory. A locked image
-    # or failed copy must not leave a mixed set of scripts and assemblies.
-    $stage=Join-Path $root ('upgrade-'+[guid]::NewGuid().ToString('N'))
-    $saved=Join-Path $stage 'original'
-    $installed=[Collections.Generic.List[string]]::new()
-    $files=@($changes)+@('RdpCore.dll','RdpCleanup.exe','RdpDesktop.exe','StartupFilter.exe','StartupManager.exe')
-    $preserve=$false
+    foreach ($name in $images) {
+        $assembly=[Reflection.AssemblyName]::GetAssemblyName("$root\$name")
+        if ($assembly.Version -ne $currentVersion -or
+            $assembly.Name -cne [IO.Path]::GetFileNameWithoutExtension($name)) {
+            throw "Self-check assembly mismatch: $name"
+        }
+    }
+    if ((Get-UpdateHash "$root\runner.json") -cne $configHash) { throw 'Installation settings changed.' }
+    # Load the installed scripts and DLL in a fresh process. The updater has
+    # its own in-memory copy of the queue types and cannot validate a reload.
+    $json=& (Get-RdpPowerShell) -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$root\rdp-test.ps1" selfcheck
+    if ($LASTEXITCODE -ne 0) { throw 'Installed CLI failed its offline self-check.' }
+    $check=ConvertFrom-RdpJson ($json -join ' ')
+    if ($check.state -cne 'verified' -or $check.version -cne $currentVersion.ToString()) {
+        throw 'Installed CLI reported a different core version.'
+    }
+    $result.selfCheck=$true
+}
+
+function Save-UpdateBackup {
+    $hashes=[ordered]@{}
+    Assert-UpdateDirectory $saved
+    Assert-UpdateDirectory "$saved\probe"
+    foreach ($name in @($old.Keys)+$images) {
+        $path=Join-Path $root $name
+        $hashes[$name]=$null
+        if (![IO.File]::Exists($path)) { continue }
+        if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw "Linked file: $name" }
+        $hashes[$name]=Get-UpdateHash $path
+        [IO.File]::Copy($path,"$saved\$name")
+        if ((Get-UpdateHash "$saved\$name") -cne $hashes[$name]) { throw "Backup mismatch: $name" }
+    }
+    Write-RdpJson "$directory\backup.json" @{id=$result.id;files=$hashes;configuration=$configHash}
+    $result.backup=$saved
+    return $hashes
+}
+
+function Restore-UpdateBackup($Installed,$Hashes) {
+    $failed=@()
+    for ($i=$Installed.Count-1; $i -ge 0; $i--) {
+        $name=$Installed[$i]
+        try {
+            if ($Hashes[$name]) {
+                $copy="$stage\$name"
+                [IO.File]::Copy("$saved\$name",$copy)
+                if ((Get-UpdateHash $copy) -cne $Hashes[$name]) { throw 'Invalid backup.' }
+                [IO.File]::Replace($copy,"$root\$name",[System.Management.Automation.Language.NullString]::Value)
+                if ((Get-UpdateHash "$root\$name") -cne $Hashes[$name]) { throw 'Verification failed.' }
+            } else { [IO.File]::Delete("$root\$name") }
+        } catch { $failed+=$name }
+    }
+    if ($failed.Count) {
+        $result.state='rollbackFailed'
+        $result.failedFiles=$failed
+        if ([IO.Directory]::Exists($inbox) -and !(Test-RdpQueuePaused $inbox)) {
+            Write-RdpJson "$inbox\queue.pause.json" @{id=$result.id;reason='rollbackFailed'}
+        }
+        throw "Incomplete rollback: $failed. Check $saved before resuming."
+    }
+    $result.state='rolledBack'
+    $result.rolledBack=$true
+}
+
+function Enter-UpdateLease([string]$Path) {
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        try { return [IO.File]::Open($Path,'Open','Read','None') }
+        catch [IO.IOException] {
+            if (($_.Exception.HResult -band 65535) -notin 32,33 -or $NoWait) { throw }
+            Start-Sleep -Milliseconds 50
+        }
+    } while ($watch.ElapsedMilliseconds -lt 2000)
+    throw 'Another dispatcher still holds the shared desktop lock.'
+}
+
+function Invoke-RunnerUpdate {
+    $gate=Enter-RdpLifecycle
+    $lease=$null
     try {
-        [void][IO.Directory]::CreateDirectory("$saved\probe")
-        [void][IO.Directory]::CreateDirectory("$stage\probe")
-        New-RdpCoreBinary "$stage\RdpCore.dll"
-        New-RdpDesktopBinary "$stage\RdpDesktop.exe"
-        New-RdpDesktopBinary "$stage\RdpCleanup.exe" -ExitReview
-        New-RdpStartupTools $stage
-        foreach ($name in $changes) { [IO.File]::Copy("$PSScriptRoot\$name","$stage\$name") }
-        if (![IO.Directory]::Exists($probeDir)) { $null=[IO.Directory]::CreateDirectory($probeDir) }
-        if (Test-RdpTaskBusy $task) { throw 'Worker became busy before upgrade.' }
-        foreach ($name in $files) {
-            $path=Join-Path $root $name
-            if ([IO.File]::Exists($path)) { [IO.File]::Replace("$stage\$name",$path,"$saved\$name") }
-            else { [IO.File]::Move("$stage\$name",$path) }
-            $installed.Add($name)
+        if ((Get-UpdateHash "$root\runner.json") -cne $configHash) { throw 'Configuration changed while waiting.' }
+
+        $service = New-Object -ComObject Schedule.Service
+        $service.Connect()
+        $task = $service.GetFolder('\').GetTask($config.taskName)
+        if ($task.Definition.Actions.Item(1).WorkingDirectory -ine $root -or (Test-RdpTaskBusy $task)) {
+            throw 'Check the task path and wait for active jobs before updating.'
         }
-    } catch {
-        $cause=$_.Exception.Message
-        for ($i=$installed.Count-1; $i -ge 0; $i--) {
-            $name=$installed[$i]
-            try {
-                if ([IO.File]::Exists("$saved\$name")) {
-                    [IO.File]::Replace("$saved\$name","$root\$name",[System.Management.Automation.Language.NullString]::Value)
-                } else { [IO.File]::Delete("$root\$name") }
-            } catch { $preserve=$true }
+        if (Test-RdpUpdateViewer $config $identity) { throw 'Wait for the managed desktop to release before updating.' }
+        if ($slot) {
+            $task=Get-RdpTask $config $root
+            $turns=@(Get-RdpTurns $config $identity $inbox)
+            if (!$turns.Count -or $turns[0].id -cne $slot.id -or !$turns[0].queueTicket.Local -or
+                !(Test-RdpUpdateTurn $turns[0]) -or (Test-RdpQueuePaused $inbox)) {
+                throw 'Update no longer owns the queue head.'
+            }
+        } elseif ([IO.Directory]::Exists($inbox) -and
+            ((Test-RdpQueuePaused $inbox) -or @(Get-RdpTurns $config $identity $inbox).Count)) {
+            throw 'Wait for the queue to drain before upgrading.'
         }
-        if ($preserve) { throw "Upgrade failed ($cause). Incomplete rollback. Check $saved before retrying." }
-        throw
-    } finally {
-        if (!$preserve) {
-            foreach ($dir in $saved,$stage) {
-                foreach ($name in $files) { if ([IO.File]::Exists("$dir\$name")) { [IO.File]::Delete("$dir\$name") } }
-                if ([IO.Directory]::Exists("$dir\probe")) { [IO.Directory]::Delete("$dir\probe") }
-                if ([IO.Directory]::Exists($dir)) { [IO.Directory]::Delete($dir) }
+        # The queue probe is advisory. Hold the real shared file exclusively
+        # across backup, activation, self-check and any rollback.
+        if ($config.sharedLockFile) {
+            $lease=Enter-UpdateLease $config.sharedLockFile
+        }
+        $probeDir=Join-Path $root 'probe'
+        if ((Test-Path -LiteralPath $probeDir) -and (![IO.Directory]::Exists($probeDir) -or
+            ((Get-Item -LiteralPath $probeDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+            throw 'Expected an unlinked probe directory.'
+        }
+        $changes = @(foreach ($name in $old.Keys) {
+            $path = Join-Path $root $name
+            $expected = Get-NormalizedHash "$PSScriptRoot\$name"
+            $current = $null
+            if (Test-Path -LiteralPath $path) {
+                if ((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Link rejected: $name" }
+                $current = Get-NormalizedHash $path
+                if ($current -eq $expected) { continue }
+            }
+            if ($old[$name] -notcontains $current) { throw "Missing or modified file: $name. No files updated." }
+            $name
+        })
+        if ($WorkerHost -ne 'Keep') { $null = Get-RdpTask $config $root }
+        $binary = Join-Path $root 'RdpDesktop.exe'
+        $review = Join-Path $root 'RdpCleanup.exe'
+        if (Test-Path -LiteralPath $review) {
+            if (((Get-Item -LiteralPath $review).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+
+                !(Test-StockBinaryVersion ([Reflection.AssemblyName]::GetAssemblyName($review).Version) 8) -or
+                ![IO.File]::Exists("$root\ExitReview.cs")) { throw 'Unexpected exit review helper. No files updated.' }
+        }
+        $core = Join-Path $root 'RdpCore.dll'
+        $hasCore = Test-Path -LiteralPath $core
+        if ($hasCore -and (((Get-Item -LiteralPath $core -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            [Reflection.AssemblyName]::GetAssemblyName($core).Version -notin $coreVersions -or
+            [Reflection.AssemblyName]::GetAssemblyName($core).Name -cne 'RdpCore')) {
+            throw 'Unexpected existing RdpCore.dll. No files updated.'
+        }
+        $upgrade = Test-Path -LiteralPath $binary
+        $startupCurrent=$true
+        foreach ($tool in 'StartupManager','StartupFilter') {
+            $file=Join-Path $root "$tool.exe"
+            if (![IO.File]::Exists($file)) { $startupCurrent=$false; continue }
+            if ((Get-Item -LiteralPath $file -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Unexpected link for $tool."
+            }
+            $assembly=[Reflection.AssemblyName]::GetAssemblyName($file)
+            if ($assembly.Version -ne $currentVersion) { $startupCurrent=$false }
+            if ($assembly.Name -cne $tool -or $assembly.Version -notin $currentVersion,[version]'0.3.5.0',[version]'0.3.4.0',[version]'0.3.3.0' -or
+                ![IO.File]::Exists("$root\$tool.cs")) { throw "Unexpected existing $tool.exe." }
+        }
+        if ($upgrade) {
+            if ((Get-Item -LiteralPath $binary).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'Linked desktop host. No files updated.'
+            }
+            $version = [Reflection.AssemblyName]::GetAssemblyName($binary).Version
+            if ($startupCurrent -and $hasCore -and [Reflection.AssemblyName]::GetAssemblyName($core).Version -eq $currentVersion -and !$changes.Count -and $version -eq $currentVersion -and [IO.File]::Exists($review) -and
+                [Reflection.AssemblyName]::GetAssemblyName($review).Version -eq $currentVersion) {
+                Test-UpdatedRunner
+                $result.state='unchanged'
+                return
+            }
+            if (!(Test-StockBinaryVersion $version 1) -or !(Test-Path -LiteralPath (Join-Path $root 'HostMain.cs'))) {
+                throw 'Unexpected existing RdpDesktop.exe. Check the installation. No files updated.'
             }
         }
+        # Stage every file in the protected installation directory. A locked image
+        # or failed copy must not leave a mixed set of scripts and assemblies.
+        $stage=Join-Path $root ('upgrade-'+[guid]::NewGuid().ToString('N'))
+        $saved=Join-Path $directory 'backup'
+        $installed=[Collections.Generic.List[string]]::new()
+        # Switch the version-checking loader directly before its matching DLL.
+        $files=@($changes | Where-Object { $_ -ne 'Session.ps1' })
+        if ($changes -contains 'Session.ps1') { $files+='Session.ps1' }
+        $files+=$images
+        try {
+            Assert-UpdateDirectory "$stage\probe"
+            New-RdpCoreBinary "$stage\RdpCore.dll"
+            New-RdpDesktopBinary "$stage\RdpDesktop.exe"
+            New-RdpDesktopBinary "$stage\RdpCleanup.exe" -ExitReview
+            New-RdpStartupTools $stage
+            foreach ($name in $changes) { [IO.File]::Copy("$PSScriptRoot\$name","$stage\$name") }
+            foreach ($name in $package.Keys) {
+                if ($package[$name] -cne (Get-UpdateHash "$PSScriptRoot\$name")) { throw "Package changed while staging: $name" }
+            }
+            $hashes=Save-UpdateBackup
+            if (![IO.Directory]::Exists($probeDir)) { $null=[IO.Directory]::CreateDirectory($probeDir) }
+            if (Test-RdpTaskBusy $task) { throw 'Worker became busy before upgrade.' }
+            foreach ($name in $files) {
+                $path=Join-Path $root $name
+                if ($hashes[$name]) {
+                    if ((Get-UpdateHash $path) -cne $hashes[$name]) { throw "Changed during upgrade: $name" }
+                    [IO.File]::Replace("$stage\$name",$path,[System.Management.Automation.Language.NullString]::Value)
+                } else { [IO.File]::Move("$stage\$name",$path) }
+                $installed.Add($name)
+            }
+            Test-UpdatedRunner
+            $result.state='updated'
+            $result.changed=$changes.Count
+        } catch {
+            $cause=$_.Exception.Message
+            if ($installed.Count) {
+                try { Restore-UpdateBackup $installed $hashes }
+                catch { throw "Upgrade failed ($cause). $($_.Exception.Message)" }
+            }
+            throw
+        } finally {
+            foreach ($name in $files) {
+                if ([IO.File]::Exists("$stage\$name")) { [IO.File]::Delete("$stage\$name") }
+            }
+            if ([IO.Directory]::Exists("$stage\probe")) { [IO.Directory]::Delete("$stage\probe") }
+            if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage) }
+        }
+    } finally {
+        if ($lease) { $lease.Dispose() }
+        Exit-RdpLifecycle $gate
     }
-    Set-WorkerHost
-    "v0.3.5 runner ready. Updated $($changes.Count) source file(s) and built the desktop host and optional exit review."
-} finally { Exit-RdpLifecycle $gate }
+}
+
+. "$PSScriptRoot\Session.ps1"
+. "$PSScriptRoot\Queue.ps1"
+$images=@('RdpCore.dll','RdpCleanup.exe','RdpDesktop.exe','StartupFilter.exe','StartupManager.exe')
+$identity=Get-RdpExecutionIdentity
+$inbox="$root\state\inbox\$($identity.UserSid)"
+$configHash=Get-UpdateHash "$root\runner.json"
+$slot=$null
+$id=[guid]::NewGuid().ToString('N')
+$directory="$root\state\updates\$id"
+foreach ($folder in "$root\state","$root\state\updates",$directory) { Assert-UpdateDirectory $folder }
+$result=[ordered]@{id=$id;mode='update';version=$currentVersion.ToString(3);submitterSid=$identity.UserSid
+    state='failed';exitCode=1;queuedAt=[DateTimeOffset]::UtcNow.ToString('o');startedAt=$null;finishedAt=$null
+    selfCheck=$false;rolledBack=$false;backup=$null}
+[Console]::Error.WriteLine("Update $id -> $directory")
+try {
+    $package=@{}
+    foreach ($name in $old.Keys) { $package[$name]=Get-UpdateHash "$PSScriptRoot\$name" }
+    # Only installations with a shared FIFO and a registered, limited
+    # submitter can queue. Older installations retain the idle-only checks.
+    if (!$NoWait -and $config.submitterSids -contains $identity.UserSid -and
+        [IO.Directory]::Exists($inbox) -and [IO.File]::Exists("$root\RdpCore.dll")) {
+        $slot=Enter-RdpLocalTurn $config $identity $id refresh rdp-test-runner update -UpdateRoot $root -TimeoutSeconds $QueueTimeoutSeconds
+        $result.queuedAt=$slot.queuedAt
+        $result.sequence=$slot.sequence
+    }
+    $result.startedAt=[DateTimeOffset]::UtcNow.ToString('o')
+    foreach ($name in $package.Keys) {
+        if ($package[$name] -cne (Get-UpdateHash "$PSScriptRoot\$name")) {
+            throw "Package changed while queued: $name"
+        }
+    }
+    Invoke-RunnerUpdate
+    # Registration is a separate, explicit operation. Never undo a verified
+    # installation if an operator-requested action change cannot be verified.
+    if ($WorkerHost -ne 'Keep') {
+        $actionGate=Enter-RdpLifecycle
+        try {
+            $service = New-Object -ComObject Schedule.Service
+            $service.Connect()
+            Set-WorkerHost
+        } catch { $result.state='hostChangeFailed'; throw }
+        finally { Exit-RdpLifecycle $actionGate }
+    }
+    $result.exitCode=0
+} catch {
+    $result.error=$_.Exception.Message
+    if ($result.state -ceq 'failed' -and $_.Exception.GetBaseException() -is [TimeoutException]) { $result.exitCode=124; $result.state='timedOut' }
+    throw
+} finally {
+    $result.finishedAt=[DateTimeOffset]::UtcNow.ToString('o')
+    try { Write-RdpJson "$directory\result.json" $result }
+    finally { if ($slot) { Exit-RdpLocalTurn $slot } }
+}
+ConvertTo-Json -InputObject $result -Depth 4

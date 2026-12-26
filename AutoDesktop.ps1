@@ -69,7 +69,7 @@ function New-RdpStartupTools([string]$Destination) {
 
 function New-RdpCoreBinary([string]$Destination) {
     . "$PSScriptRoot\Session.ps1"
-    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.5.0")]'
+    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.6.0")]'
     New-RdpFrameworkImage -Destination $Destination -Sources (@($stamp) + @(Get-RdpCoreSources) + @([IO.File]::ReadAllText("$PSScriptRoot\DesktopHost.cs"))) -Target library
 }
 

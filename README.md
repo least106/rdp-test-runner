@@ -1,6 +1,6 @@
 # rdp-test-runner
 
-在本机独立的 Windows RDP 桌面运行界面测试。测试可以点击、拖动和切换窗口，你可以在工作桌面继续打字。多个项目同时提交时，任务按顺序执行。没有合适的桌面时，执行器会停止并说明原因。
+在本机独立的 Windows RDP 桌面运行界面测试。测试可以点击、拖动和切换窗口，你可以在工作桌面继续打字。多个项目共用队列，执行器更新也能排队。没有合适的桌面时，执行器会停止并说明原因。
 
 [下载安装包和校验文件](https://github.com/least106/rdp-test-runner/releases/latest) · [升级](docs/installation.md#升级) · [English](README.en.md) · [MIT](LICENSE)
 

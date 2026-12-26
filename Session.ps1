@@ -11,9 +11,14 @@ function Initialize-IsolatedTestSessionApi {
     if ('RdpTest.QueueStore' -as [type]) { return }
     $dll = "$PSScriptRoot\RdpCore.dll"
     if ([IO.File]::Exists($dll)) {
-        if (([IO.File]::GetAttributes($dll) -band [IO.FileAttributes]::ReparsePoint) -or
-            [Reflection.AssemblyName]::GetAssemblyName($dll).Version -ne [version]'0.3.5.0') {
-            throw 'Unexpected RdpCore.dll. Check the installed runner.'
+        # A new submitter can read this script between the two atomic file
+        # replacements, before it has loaded the lifecycle mutex implementation.
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            if ([IO.File]::GetAttributes($dll) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked RdpCore.dll.' }
+            if ([Reflection.AssemblyName]::GetAssemblyName($dll).Version -eq [version]'0.3.6.0') { break }
+            if ($clock.ElapsedMilliseconds -ge 1500) { throw 'Unexpected RdpCore.dll. Check the installed runner.' }
+            Start-Sleep -Milliseconds 50
         }
         # Avoid holding an installation file open in a long-lived legacy shell.
         $null = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($dll))

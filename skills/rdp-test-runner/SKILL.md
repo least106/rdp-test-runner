@@ -82,7 +82,9 @@ if (!(Test-Path -LiteralPath $shell)) { throw 'Install PowerShell 7.6 or later.'
 & $shell -NoProfile -NonInteractive -File $entry -Action desktop
 ~~~
 
-v0.3.5 沿用原任务 ID、回执和调用方式。升级时使用[配套更新流程](references/setup.md#升级执行器)，不要为了排查队列错误重新注册任务。先用 `projects` 定位已登记的套件，用 `inspect` 校验快照和权限。两步均不连接。`recommendedMode` 只说明所需的桌面类型。审批与桌面模式分开判断。
+v0.3.6 支持[更新排队](references/setup.md#升级执行器)。仅在用户要求升级时，从已校验的新包用独立 PowerShell 进程运行更新器，保留更新 ID，直接等待进程结束。不要先轮询空队列、暂停其他项目、注销桌面或绕过锁。更新排队时保留进程，等待中断先查原回执，不重新提交。仅在 `updated` 或 `unchanged` 且 `selfCheck=true` 后同步 Skill。失败说明回滚情况和备份路径，`rollbackFailed` 时保留暂停，禁止继续派发或自行恢复。
+
+先用 `projects` 定位已登记的套件，用 `inspect` 校验快照和权限。两步均不连接。`recommendedMode` 只说明所需的桌面类型。审批与桌面模式分开判断。
 
 - `unsupported` 或 `reason=elevationRequired` 时停止。报告程序要求管理员权限，建议将一次性准备和日常普通权限测试分开。切换可见会话无法为执行器提权。禁止代点 UAC、使用提权任务、要求降低系统防护或索取密码。
 - `auto` 是默认桌面模式。只在任务范围内操作。只读检查、查询本次结果与核对产物不需要新建授权。

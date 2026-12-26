@@ -418,15 +418,15 @@ function Close-RdpLaunchGate([string]$Path) {
 
 # A large app can still be loading without a visible window at test exit.
 # Track it only for handoff, never as an inferred cleanup grant.
-function Get-RdpLaunchingApps($Result) {
+function Get-RdpLaunchingApps($Result,$Targets,[long]$Until) {
     $since=([DateTimeOffset]::Parse($Result.activity.rootStartedAt)).ToFileTime()
-    foreach ($item in $Result.confirmCleanup.targets) {
+    foreach ($item in $Targets) {
         foreach ($p in [Diagnostics.Process]::GetProcessesByName([IO.Path]::GetFileNameWithoutExtension($item.image))) {
             try {
                 if ($p.SessionId -ne $Result.session) { continue }
                 $info=[RdpTest.Activity]::Inspect($p.Id,$Result.session)
                 if ($info[0] -eq 'unknown') { throw 'Unknown launch instance.' }
-                if ($info[0] -ne 'present' -or [long]$info[1] -lt $since -or
+                if ($info[0] -ne 'present' -or [long]$info[1] -lt $since -or [long]$info[1] -gt $Until -or
                     ![RdpTest.Activity]::MatchesImage($p.Id,$Result.session,$info[1],$item.path)) { continue }
                 [pscustomobject]@{pid=$p.Id;created=$info[1];image=$item.image;state='present'}
             } finally { $p.Dispose() }
@@ -442,8 +442,18 @@ function Set-RdpHandoffGuard($Result,[switch]$LaunchAttempted) {
     $a=$Result.activity
     if (!$a.interactive -or $a.id -cne $Result.id -or $a.session -ne $Result.session) { return }
     $live=@($a.externalProcesses | Where-Object state -notin 'replaced','exited')
-    if ($LaunchAttempted) {
-        foreach ($app in Get-RdpLaunchingApps $Result) {
+    # An external launcher can start a heavy child just before the suite
+    # exits. The window scan can miss it. Require an exact declared path,
+    # the test session and a creation time within this run. Do not add
+    # these guard-only matches to the activity or exit offer.
+    $targets=$Result.confirmCleanup.targets
+    $until=[long]::MaxValue
+    if (!$LaunchAttempted -and $targets) {
+        $targets=@($targets | Where-Object { $_.image -in $Result.highLoadApps })
+        if ($targets.Count -and $a.rootExitedAt) { $until=([DateTimeOffset]::Parse($a.rootExitedAt)).ToFileTime() }
+    }
+    if ($targets) {
+        foreach ($app in Get-RdpLaunchingApps $Result $targets $until) {
             if (!@($live | Where-Object { $_.pid -eq $app.pid -and $_.created -ceq $app.created }).Count) { $live+=$app }
         }
     }
@@ -722,6 +732,43 @@ function Wait-RdpReviewDesktop($Context) {
     $review.handoffWaitMs=$timer.ElapsedMilliseconds
 }
 
+function Assert-RdpDispatchOpen($Submission,[DateTimeOffset]$RequestedAt) {
+    # A delayed task must never start after status closed an abandoned request.
+    if ([IO.File]::Exists([IO.Path]::ChangeExtension($Submission.Path, 'not-started.json')) -or
+        (([DateTimeOffset]::UtcNow - $RequestedAt).TotalSeconds -ge 15 -and
+         ![IO.File]::Exists([IO.Path]::ChangeExtension($Submission.Path, 'dispatch.json')))) {
+        throw 'Dispatch ended before this worker claimed the request.'
+    }
+}
+
+function Enter-RdpSharedLock($Context,$Submission,[DateTimeOffset]$RequestedAt) {
+    # The scheduler's availability probe cannot reserve a handle for the worker.
+    # Keep this same claim and desktop lease while a legacy handle drains.
+    $limitMs = 2000
+    $wait = $null
+    try {
+        while ($true) {
+            Assert-RdpRunPending $Context
+            if ($wait) {
+                Assert-RdpDispatchOpen $Submission $RequestedAt
+                if ($wait.ElapsedMilliseconds -ge $limitMs) {
+                    $Context.Result.reason = 'busy'
+                    throw 'Another dispatcher holds the shared desktop lock.'
+                }
+            }
+            try { return [IO.File]::Open($Context.Config.sharedLockFile, 'Open', 'Read', 'None') }
+            catch [IO.IOException] {
+                if (($_.Exception.HResult -band 65535) -notin @(32,33)) { throw }
+                if (!$wait) { $wait = [Diagnostics.Stopwatch]::StartNew() }
+                $remaining = $limitMs - $wait.ElapsedMilliseconds
+                if ($remaining -gt 0) { Start-Sleep -Milliseconds ([Math]::Min(50L,$remaining)) }
+            }
+        }
+    } finally {
+        if ($wait) { $Context.Result.sharedLockWaitMs = $wait.ElapsedMilliseconds }
+    }
+}
+
 function Invoke-RdpWorker {
     param($Config, [string]$JobId)
     $submission = Find-RdpSubmission $Config $JobId
@@ -791,31 +838,21 @@ function Invoke-RdpWorker {
         foreach ($field in @('mode','originSessionId','project','suite','snapshot')) { $result[$field] = $request.$field }
         $requestedAt = ConvertTo-RdpTime $request.requestedAt
         $result.requestedAt = $requestedAt.ToString('o')
-        # A delayed task must not launch a suite after status closed an abandoned request.
-        if ([IO.File]::Exists([IO.Path]::ChangeExtension($submission.Path, 'not-started.json')) -or
-            (([DateTimeOffset]::UtcNow - $requestedAt).TotalSeconds -ge 15 -and
-             ![IO.File]::Exists([IO.Path]::ChangeExtension($submission.Path, 'dispatch.json')))) {
-            throw 'Dispatch ended before this worker claimed the request.'
-        }
+        Assert-RdpDispatchOpen $submission $requestedAt
         $desktopLock = Enter-RdpDesktop $Config.stateRoot $identity.Session
         if ($null -eq $desktopLock -or (Test-RdpDesktopOverlap $desktopLock.Stream $Config $identity $requestedAt)) {
             $result.reason = 'busy'
             throw "Desktop $($identity.Session) was occupied during this submission."
         }
-        # Coordinate with a file-based dispatcher even when the submitting CLI returns early.
-        # Only the installer picks this file. Never create, modify or delete it.
-        if ($Config.sharedLockFile) {
-            try { $sharedLock = [IO.File]::Open($Config.sharedLockFile, 'Open', 'Read', 'None') }
-            catch [IO.IOException] {
-                if (($_.Exception.HResult -band 65535) -notin @(32,33)) { throw }
-                $result.reason = 'busy'
-                throw 'Another dispatcher holds the shared desktop lock.'
-            }
-        }
-        Set-RdpDesktopOccupant $desktopLock.Stream $JobId
         $context = [pscustomobject]@{Config=$Config; Bound=$null; Requirements=$null; Request=$request; JobId=$JobId; Identity=$identity; SubmitterSid=$submission.Sid
             Cancel=$submission.Cancel; Clock=[Diagnostics.Stopwatch]::StartNew(); Seconds=60; Result=$result
             ActivityPath="$jobDirectory\activity.json"; Since=0L; ReviewHelper=$null}
+        if ($Config.sharedLockFile) {
+            $sharedLock = Enter-RdpSharedLock $context $submission $requestedAt
+            Assert-RdpRunPending $context
+            Assert-RdpDispatchOpen $submission $requestedAt
+        }
+        Set-RdpDesktopOccupant $desktopLock.Stream $JobId
         $result.stage = 'desktop'
         Wait-RdpInitialDesktop $context
         $live = Assert-RdpRunReady $context

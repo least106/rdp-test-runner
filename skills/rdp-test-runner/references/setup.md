@@ -80,9 +80,7 @@ Set-Location (Join-Path $env:LOCALAPPDATA 'RdpTestRunner')
 
 ### 升级执行器
 
-等所有任务结束、自动桌面释放，关闭退出授权窗口并备份本地定制。将新版压缩包解压到新的空目录，在新版 `rdp-test-runner` 目录运行以下命令。脚本只更新未定制的程序文件，默认保留原计划任务、项目和历史结果。支持从未定制的 v0.1.0、v0.2.0 至 v0.2.21 及 v0.3.0 升级。
-
-先更新执行器，再替换 Skill。v0.3.5 会在安装目录生成 `RdpCore.dll`。它负责会话筛选、队列和调度。安装后保留现有项目、历史结果、授权及计划任务。旧 PowerShell 窗口如已加载过调度代码，请关闭后用新进程调用。
+从新版安装包执行更新。使用同一安装和提交账号的 v0.3.x 会自动排队，其他项目可以继续提交。原有 v0.1.0 和 v0.2.0 至 v0.2.21 安装仍须在空闲时升级。仅支持未定制的运行文件。将校验过的压缩包解压到新目录，在其中的 `rdp-test-runner` 目录打开 PowerShell 7。自定义安装请修改 `$runner`。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -90,16 +88,22 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.5.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.6.0') { throw "Unexpected version of $name" }
 }
 & .\scripts\Invoke-RdpTest.ps1 -Action desktop -InstallRoot $runner
 ~~~
 
-核对成功后，将旧 Skill 移至技能目录之外，再将新目录装入同一位置。自定义执行器路径要相应替换。不要重复注册任务。
+保留更新进程直到结束。队列默认最多等 7200 秒，`-QueueTimeoutSeconds` 可缩短等待，`-NoWait` 仅在空闲时更新。更新不会注销手动连接。自动桌面若仍有任务等着复用，会让这些任务先执行，再等桌面按原策略释放。排队期间旧版可能显示 `refresh`，新版显示 `update`。不要为加速升级而恢复已暂停的队列。
+
+更新 ID 和本地路径会写到终端。`state\updates\<ID>\result.json` 记录结果，`backup` 目录保存替换前的程序文件，`backup.json` 记录原始哈希。更新不改写项目、授权、测试结果或登录配置。新进程会加载执行器完成离线自检，无需连接 RDP。相同版本只自检。
+
+确认 `updated` 或 `unchanged` 且 `selfCheck=true` 后，将旧 Skill 备份到技能目录之外，再把新版放到原位置，启动新对话。`rolledBack` 表示已恢复原文件。若显示 `rollbackFailed`，保留备份与暂停状态，核对 `failedFiles` 后再处理。进程被强制终止或断电时请先检查回执和备份。
 
 新安装默认用 `RdpDesktop.exe --worker` 无控制台启动。旧安装只更新文件会保留 PowerShell 入口，核对身份和独立桌面后，执行器只脱离自己的控制台，启动瞬间仍可能短暂显示终端。`workerConsole` 为 `none` 表示没有控制台，`detached` 表示已脱离，`attached` 或 `detachFailed` 表示仍需检查。经部署者授权，备份任务定义和权限，再对上面的更新命令加 `-WorkerHost Windowless`。回退入口用 `-WorkerHost Legacy`。两个入口都强制校验账号、最低权限、无触发器和原安装路径。此选项不影响测试应用主动创建的窗口，也不修改其他调度器的任务。
 
 ### 测试桌面交接保护
+
+高负载名单与本次退出清单中重合的程序，即使还没出现窗口，也会按测试会话、完整路径和本轮创建时间检查。此时可能同时出现 `blockedByApps` 与 `manualReview`。只用于交接保护的记录不授予退出权限，不能据此发起批量退出。若交互套件主动启动这些程序，应等目标窗口就绪且执行器已观察到实例后再返回。
 
 交互测试结束时，执行器检查本轮在专用 RDP 新观察到的外部窗口进程。覆盖显示器的非最小化窗口自动受保护。对退出全屏后仍可能占用资源的程序，可在 `requiresInteraction: true` 的套件里配置 `"highLoadApps": ["Render.exe"]`，或在本轮 `run -Mode interactive -SessionId $session`、`resume -SessionId $session` 加 `-HighLoadApps 'Render.exe|Viewer.exe'`。两份名单合并，每份最多 16 个不同的 EXE 文件名，不接受路径和通配符。名称仅用于暂停交接，不能用于授权退出。
 

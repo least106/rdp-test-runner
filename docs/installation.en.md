@@ -79,9 +79,7 @@ Use `& "$runner\Get-StartupDiagnostics.ps1" -Name picpick,explorer -Json` for re
 
 ## Upgrade
 
-Update both the runner and the Skill for v0.3.5. After an exit choice, check the Codex command approval separately from the original job's `exitDelivery` receipt. A missing receipt alone never permits another prompt. See [exit delivery](security.en.md#exit-delivery).
-
-For stock v0.1.0, v0.2.0 through v0.2.21, or v0.3.0, wait for all jobs to finish and the managed desktop to close. Close any cleanup window and back up local settings. Extract the verified ZIP to a fresh directory. Open PowerShell inside the extracted `rdp-test-runner` folder. Set `$runner` to your existing worker directory if you used a custom path.
+Run the updater from a verified release extracted into a new folder. On a stock v0.3.x installation the update joins the queue for the same Windows submitter. Other projects can keep submitting jobs. Stock v0.1.0 and v0.2.0 through v0.2.21 still require an idle runner. Open PowerShell 7 inside the new `rdp-test-runner` folder and adjust `$runner` for custom installations.
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -89,11 +87,15 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.5.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.6.0') { throw "Unexpected version of $name" }
 }
 ~~~
 
-After all three version checks pass, move the old Skill outside the skills directory. Put the extracted `rdp-test-runner` folder in its place and start a new PowerShell process and Codex chat. The default upgrade keeps your scheduled task, registrations, approvals and results. Skip provisioning on machines with a working installation. If rollback was incomplete, keep the backup folder named in the error and check the installation before retrying.
+Keep the updater open. It waits up to 7200 seconds. Use `-QueueTimeoutSeconds` for a shorter deadline or `-NoWait` for an idle-only upgrade. Manual RDP connections stay open. If other tests need the current managed desktop, they run first so the viewer can close under its normal idle policy. Older clients may show `refresh` in the queue. Updated clients show `update`.
+
+The terminal prints the update ID. See `state\updates\<ID>\result.json` for the result, `backup` for previous files and `backup.json` for hashes. A fresh process checks the installed CLI and core offline. Updating the same version runs only the checks. The default upgrade preserves your scheduled task, registrations, approvals and results.
+
+After `updated` or `unchanged` with `selfCheck=true`, back up your old Skill outside the skills directory, replace it with the extracted folder and open a new chat. `rolledBack` means the original files were restored. On `rollbackFailed`, preserve the backup and pause, then inspect `failedFiles`. After a forced interruption or power loss, check the receipt and backup before proceeding.
 
 ## Provision a worker once per machine
 

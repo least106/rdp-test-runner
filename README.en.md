@@ -1,6 +1,6 @@
 # rdp-test-runner
 
-Run Windows GUI tests in a separate RDP session on the same PC. Tests can click, drag and switch windows while you keep typing on your desktop. Projects share one queue. If no suitable session is available, the worker stops and reports why.
+Run Windows GUI tests in a separate RDP session on the same PC. Tests can click, drag and switch windows while you keep typing on your desktop. Projects and runner upgrades share one queue. If no suitable session is available, the worker stops and reports why.
 
 [Download and checksum](https://github.com/least106/rdp-test-runner/releases/latest) · [Upgrade](docs/installation.en.md#upgrade) · [中文](README.md) · [MIT](LICENSE)
 

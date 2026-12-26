@@ -52,13 +52,15 @@ Write the declared report under `RDP_TEST_OUTPUT`. Tests also receive `RDP_TEST_
 
 ## Share one desktop across projects
 
-Use the same installation and Windows submitting account for all projects. The queue admits probes, runs, resumed tests, refreshes and integrated legacy dispatchers in FIFO order. Check `& $entry -Action queue` for position, project, suite and age. The first item may be waiting for an external lock. Separate installations or accounts retain mutual exclusion without shared ordering.
+Use the same installation and Windows submitting account for all projects. The queue admits probes, runs, resumed tests, refreshes and integrated legacy dispatchers in FIFO order. Check `& $entry -Action queue` for position, project, suite and age. The first item may be waiting for an external lock. [Runner upgrades](installation.en.md#upgrade) wait in their own process. After legacy handoff the worker waits up to two seconds for transient file sharing conflicts on the same dispatch. The receipt records `sharedLockWaitMs` when contention occurs. A persistent conflict returns `busy`. Separate installations or accounts retain mutual exclusion without shared ordering.
 
 For a new probe or run, generate a fresh `$key = [guid]::NewGuid().ToString('N')`, save it and pass `-RequestId $key -WaitSeconds 0`. If the client loses the reply, use `-Action wait -JobId $key` to follow that same ID. Repeating the same request with this ID does not dispatch again. The native CLI accepts `queue` and `--request-id`. A queued request can still run after a client timeout. Use `-Action cancel -JobId $key` to cancel your own queued job.
 
 Only contention starts a temporary hidden PowerShell coordinator. It exits after handoff. Waiting is limited to two hours, independent of test runtime. The dispatcher rechecks session ownership, snapshot and grant at the head. Lost coordinators fail pending requests without replay. The legacy submitter and refresh run synchronously in their original processes. A shared lock alone protects mutual exclusion. To join FIFO, legacy callers must [reserve their own turn](../skills/rdp-test-runner/references/setup.md#接入已有调度器) before taking the shared lock.
 
 ### Protect the next test
+
+If an interactive test lists a high-load app as a cleanup target, the worker also checks for a process that started during the run but has no visible window yet. It checks the test session, full path and creation time. A match can hold the queue without granting permission to close the app.
 
 When an interactive run ends, the worker checks external processes first observed with a visible window during that run in the dedicated RDP. A non-minimized window that covers its monitor holds the handoff. For workloads that can stay busy in the background, set `"highLoadApps": ["Render.exe"]` on a suite with `"requiresInteraction": true`, or pass `-HighLoadApps 'Render.exe|Viewer.exe'` to an interactive run or resume with a dedicated session ID. The two lists are combined. Each accepts up to 16 distinct EXE names without paths or wildcards. A name can delay handoff but grants no exit rights.
 

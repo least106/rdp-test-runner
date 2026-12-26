@@ -214,6 +214,10 @@ function Stop-RdpTurn($Inbox,$Turn,$Reason,[string]$Detail) {
     [IO.File]::Delete("$Inbox\$id.turn.json")
 }
 
+function Test-RdpUpdateTurn($Turn) {
+    $Turn.kind -ceq 'refresh' -and $Turn.project -ceq 'rdp-test-runner' -and $Turn.suite -ceq 'update'
+}
+
 function Get-RdpQueueView($Inbox,$Turns) {
     $index=0
     foreach ($turn in $Turns) {
@@ -221,7 +225,9 @@ function Get-RdpQueueView($Inbox,$Turns) {
         $index++
         $state=$turn.queueTicket.State
         $wait = [Math]::Max(0,[int]([DateTimeOffset]::UtcNow - [DateTimeOffset]$turn.queuedAt).TotalSeconds)
-        [pscustomobject]@{id=$id;position=$index;sequence=$turn.sequence;state=$state;mode=$turn.kind
+        # Keep the on-disk refresh ticket readable by pre-upgrade dispatchers.
+        $mode=if (Test-RdpUpdateTurn $turn) { 'update' } else { $turn.kind }
+        [pscustomobject]@{id=$id;position=$index;sequence=$turn.sequence;state=$state;mode=$mode
             project=$turn.project;suite=$turn.suite;queuedAt=$turn.queuedAt;ageSeconds=$wait;handoffUntil=$turn.handoffUntil}
     }
 }
@@ -239,6 +245,15 @@ function Test-RdpDispatchAvailable($Config,$Task) {
     [RdpTest.Scheduler]::Available((Test-RdpTaskBusy $Task), $Config.sharedLockFile)
 }
 
+# The viewer used by a managed test must close on its own idle policy.
+# Later callers keep that viewer alive and are already bound to its logon.
+# Let those callers finish rather than closing their desktop or deadlocking.
+function Test-RdpUpdateViewer($Config,$Identity) {
+    $path=Get-RdpHostPath $Config $Identity
+    if (![IO.File]::Exists($path)) { return $false }
+    Test-RdpHostSignal (Read-RdpHostReceipt $path)
+}
+
 function Invoke-RdpQueuePump($Config,$Identity,$Inbox,$Task,$Join) {
     $context=@{}
     $localId=if ($Join) { $Join.id } else { '' }
@@ -247,6 +262,9 @@ function Invoke-RdpQueuePump($Config,$Identity,$Inbox,$Task,$Join) {
         { Exit-RdpLifecycle $context.gate },
         {
             $queue=@(Get-RdpTurns $Config $Identity $Inbox)
+            if ($Join.timer -and $Join.timer.Elapsed.TotalSeconds -ge $Join.timeout) {
+                throw [TimeoutException]::new("Update queue timeout: $localId")
+            }
             if ($Join -and !$Join.joined) {
                 $row=New-RdpTurn $Identity $Join.id $Join.kind $Join.project $Join.suite $queue
                 $row.taskName=$Join.taskName
@@ -257,10 +275,21 @@ function Invoke-RdpQueuePump($Config,$Identity,$Inbox,$Task,$Join) {
                 $queue=@(Get-RdpTurns $Config $Identity $Inbox)
                 if ($queue.Count -gt 1) { [Console]::Error.WriteLine("Queued $($row.id) at position $($queue.Count)") }
             }
+            $context.viewer=$Join.timer -and $queue.Count -and $queue[0].id -ceq $localId -and
+                (Test-RdpUpdateViewer $Config $Identity)
+            if ($context.viewer -and $queue.Count -gt 1 -and
+                @($queue | Where-Object { !(Test-RdpUpdateTurn $_) }).Count) {
+                $path="$Inbox\$localId.turn.json"
+                $row=Read-RdpJson $path
+                $row.sequence=[RdpTest.QueueStore]::NextSequence([DateTimeOffset]::UtcNow,$queue[-1].sequence)
+                Write-RdpJson $path $row -Replace
+                $Join.sequence=$row.sequence
+                $queue=@(Get-RdpTurns $Config $Identity $Inbox)
+            }
             $context.rows=$queue
             return ,([RdpTest.Ticket[]]@($queue | ForEach-Object { $_.queueTicket }))
         },
-        { Test-RdpDispatchAvailable $Config $Task },
+        { !$context.viewer -and (Test-RdpDispatchAvailable $Config $Task) },
         {
             param($key)
             $head=$context.rows[0]
@@ -269,18 +298,30 @@ function Invoke-RdpQueuePump($Config,$Identity,$Inbox,$Task,$Join) {
         })
 }
 
-function Enter-RdpLocalTurn($Config,$Identity,[string]$Id,[string]$Kind,[string]$Project,[string]$Suite,[string]$TaskName) {
+function Enter-RdpLocalTurn($Config,$Identity,[string]$Id,[string]$Kind,[string]$Project,[string]$Suite,[string]$TaskName,
+        [string]$UpdateRoot,[ValidateRange(1,7200)][int]$TimeoutSeconds=7200) {
     if (![RdpTest.QueueStore]::ValidId($Id) -or $Kind -cnotin 'legacy','refresh' -or
         $Config.submitterSids -notcontains $Identity.UserSid -or $Identity.Elevated) { throw 'Invalid local queue participant.' }
     $inbox=Join-Path $Config.stateRoot "inbox\$($Identity.UserSid)"
-    $task=Get-RdpTask $Config
     $join=@{id=$Id;kind=$Kind;project=$Project;suite=$Suite;taskName=$TaskName;joined=$false}
-    $signal=[Threading.EventWaitHandle]::new($true,'ManualReset','Local\RdpTestRunner.QueueActive')
+    if ($UpdateRoot) {
+        if (!(Test-RdpUpdateTurn $join) -or $TaskName -or $Config.stateRoot -ine (Join-Path $UpdateRoot 'state')) {
+            throw 'Invalid update reservation.'
+        }
+        $task=Get-RdpTask $Config $UpdateRoot
+        $join.timer=[Diagnostics.Stopwatch]::StartNew()
+        $join.timeout=$TimeoutSeconds
+        # Maintenance must not keep an otherwise idle managed viewer alive.
+        $signal=$null
+    } else {
+        $task=Get-RdpTask $Config
+        $signal=[Threading.EventWaitHandle]::new($true,'ManualReset','Local\RdpTestRunner.QueueActive')
+    }
     try {
         Invoke-RdpQueuePump $Config $Identity $inbox $task $join
         return [pscustomobject]@{id=$Id;inbox=$inbox;sequence=$join.sequence;queuedAt=$join.queuedAt;taskName=$TaskName;signal=$signal}
     } catch {
-        $signal.Dispose()
+        if ($signal) { $signal.Dispose() }
         if ($join.joined) {
             $gate=Enter-RdpLifecycle
             try { [RdpTest.QueueStore]::Retire($inbox,$Id,$true) } finally { Exit-RdpLifecycle $gate }
@@ -307,7 +348,7 @@ function Exit-RdpLocalTurn($Turn) {
         }
         [IO.File]::Delete("$base.turn.json")
         [IO.File]::Delete("$base.local")
-    } finally { $Turn.signal.Dispose(); Exit-RdpLifecycle $gate }
+    } finally { if ($Turn.signal) { $Turn.signal.Dispose() }; Exit-RdpLifecycle $gate }
 }
 
 function Get-RdpQueueStatus($Config,$Identity,$Inbox,$Id,[switch]$Cancel) {
@@ -315,12 +356,21 @@ function Get-RdpQueueStatus($Config,$Identity,$Inbox,$Id,[switch]$Cancel) {
     $gate=Enter-RdpLifecycle -QueueOnly
     try {
         if ([IO.File]::Exists("$Inbox\$Id.json")) { return }
+        $update="$($Config.stateRoot)\updates\$Id\result.json"
+        if ([IO.File]::Exists($update)) {
+            $result=Read-RdpJson $update
+            if ($Cancel -or $result.id -cne $Id -or $result.mode -cne 'update' -or
+                $result.submitterSid -cne $Identity.UserSid -or $result.exitCode -notin 0,1,124) {
+                throw 'Invalid or completed update.'
+            }
+            return $result
+        }
         if ([IO.File]::Exists("$Inbox\$Id.turn.json")) {
             $turns=@(Get-RdpTurns $Config $Identity $Inbox)
             $current=@($turns | Where-Object id -CEQ $Id)
             if ($current.Count) {
                 $turn=$current[0]
-                if ($turn.kind -in 'legacy','refresh') { throw 'Use the original local command for this synchronous operation.' }
+                if ($turn.kind -in 'legacy','refresh' -and ($Cancel -or !(Test-RdpUpdateTurn $turn))) { throw 'Use the original local command for this synchronous operation.' }
                 if ($Cancel) { Stop-RdpTurn $Inbox $turn 'userCancelled' }
                 else {
                     $view=Get-RdpQueueView $Inbox $turns | Where-Object id -CEQ $Id

@@ -110,9 +110,7 @@ if ($p.ExitCode) { throw 'Check the original PicPick rule and backup.' }
 
 ## 升级
 
-v0.3.5 请同时更新执行器和 Skill。用户选择退出后，先核对 Codex 命令审核，再从原任务 `status` 的 `exitDelivery` 区分接收、准备和 Windows 请求。没有回执时不要自行重发，见[未看到退出 UAC](../skills/rdp-test-runner/references/setup.md#未看到退出-uac)。
-
-支持未定制的 v0.1.0 和 v0.2.0 至 v0.2.21 及 v0.3.0。等任务结束、自动桌面释放，关闭退出授权窗口并备份本地配置。把校验过的 ZIP 解压到新的空目录，在新解压的 `rdp-test-runner` 目录打开 PowerShell，先用 `$PSVersionTable.PSVersion` 确认调用端版本。自定义安装请将 `$runner` 改为原执行器目录。
+从新版安装包执行更新。使用同一安装和提交账号的 v0.3.x 会自动排队，其他项目可以继续提交。原有 v0.1.0 和 v0.2.0 至 v0.2.21 安装仍须在空闲时升级。仅支持未定制的运行文件。将校验过的压缩包解压到新目录，在其中的 `rdp-test-runner` 目录打开 PowerShell 7。自定义安装请修改 `$runner`。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
@@ -120,11 +118,15 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.5.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.6.0') { throw "Unexpected version of $name" }
 }
 ~~~
 
-五项版本均应为 `0.3.5.0`。将旧 Skill 备份到技能目录以外，把新解压的 `rdp-test-runner` 放到原位置。使用新 PowerShell 进程和新的 Codex 对话。无需重新登记项目或重建计划任务。升级脚本先检查原文件，遇到自定义修改会停止。若报告回滚未完成，保留提示中的备份目录，核对后再继续。
+保留更新进程直到结束。队列默认最多等 7200 秒，`-QueueTimeoutSeconds` 可缩短等待，`-NoWait` 仅在空闲时更新。更新不会注销手动连接。自动桌面若仍有任务等着复用，会让这些任务先执行，再等桌面按原策略释放。排队期间旧版可能显示 `refresh`，新版显示 `update`。不要为加速升级而恢复已暂停的队列。
+
+更新 ID 和本地路径会写到终端。`state\updates\<ID>\result.json` 记录结果，`backup` 目录保存替换前的程序文件，`backup.json` 记录原始哈希。更新不改写项目、授权、测试结果或登录配置。新进程会加载执行器完成离线自检，无需连接 RDP。相同版本只自检。
+
+确认 `updated` 或 `unchanged` 且 `selfCheck=true` 后，将旧 Skill 备份到技能目录之外，再把新版放到原位置，启动新对话。`rolledBack` 表示已恢复原文件。若显示 `rollbackFailed`，保留备份与暂停状态，核对 `failedFiles` 后再处理。进程被强制终止或断电时请先检查回执和备份。
 
 ### 无控制台执行器
 

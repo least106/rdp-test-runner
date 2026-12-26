@@ -7,6 +7,7 @@
 | 文件 | 职责 |
 | --- | --- |
 | `Session.cs` | WTS 枚举、会话身份和唯一候选筛选 |
+| `Update-Runner.ps1` | 通过原有 refresh 票据进入本机队列，备份、替换、自检和回滚。更新路径和命令只在更新进程内使用 |
 | `Queue.cs` | 排序、存活检查、超时、暂停、保留队列位置和退出优先级 |
 | `Dispatch.cs` | 跨进程互斥、唤醒、队首派发、调度回执 |
 | `Queue.ps1`、`Session.ps1` | 原调用接口、磁盘格式、项目权限复核和系统调用 |
@@ -34,7 +35,7 @@ StartupObservation.cs 由连接器采样，管理器只读展示。仅处理通�
 ~~~powershell
 $shell = Join-Path $PSHOME 'pwsh.exe'
 if (!(Test-Path -LiteralPath $shell)) { $shell = Join-Path $PSHOME 'powershell.exe' }
-foreach ($name in 'Core','Queue','Worker','Launch','ExitReview','ReviewDelivery','JobProcess','Upgrade','Skill',
+foreach ($name in 'Core','Queue','Worker','Launch','ExitReview','ReviewDelivery','JobProcess','Upgrade','QueuedUpgrade','Skill',
     'Registration','Assistance','AutoApproval','AutoDesktop','DesktopHost','DesktopResult','StatusRecovery','ConsoleStartup',
     'PicPickStartup','StartupDiagnostics','StartupPolicy','StartupStore','StartupManagerUI','StartupObservation') {
     & $shell -NoProfile -NonInteractive -File ".\tests\Test-$name.ps1"
