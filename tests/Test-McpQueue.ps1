@@ -28,7 +28,7 @@ try {
     foreach ($dir in $inbox,"$lab\state\jobs","$lab\registry","$lab\snapshots","$lab\fixture") {
         [void][IO.Directory]::CreateDirectory($dir)
     }
-    foreach ($file in 'Common.ps1','Session.ps1','JobProcess.cs','rdp-test.ps1','Group.ps1','ExitChoices.ps1','Register-Project.ps1','Set-AutoApproval.ps1') {
+    foreach ($file in 'Common.ps1','Session.ps1','JobProcess.cs','rdp-test.ps1','Group.ps1','External.ps1','ExitChoices.ps1','Register-Project.ps1','Set-AutoApproval.ps1') {
         [IO.File]::Copy("$root\$file","$lab\$file")
     }
     # Private event and mutex names keep the real queue and viewer idle policy untouched.
@@ -58,7 +58,13 @@ function Get-RdpSubmissionTarget($Config,$Identity) {
     Get-IsolatedTestSessions
 }
 function Get-RdpHostPath { $PSScriptRoot }
-function Get-RdpLiveHost { [pscustomobject]@{session=3;token=[IO.Path]::GetFileName($PSScriptRoot).Split('-')[-1]} }
+function Get-RdpLiveHost {
+    if (![IO.File]::Exists("$PSScriptRoot\manual")) { [pscustomobject]@{session=3;token=[IO.Path]::GetFileName($PSScriptRoot).Split('-')[-1]} }
+}
+function Get-RdpLogonTime($Session) {
+    if ($Session -eq 1) { return 100 }
+    [long][IO.File]::ReadAllText("$PSScriptRoot\manual")
+}
 function Test-RdpTaskBusy { $false }
 function Get-RdpTask {
     $stub=[pscustomobject]@{Root=$PSScriptRoot}
@@ -67,7 +73,10 @@ function Get-RdpTask {
         $r=Read-RdpJson "$($this.Root)\state\inbox\$User\$Job.json"
         [IO.File]::AppendAllText("$($this.Root)\dispatch.log",$Job+[Environment]::NewLine)
         $probe=$r.groupId -and $r.mode -ceq 'probe'
-        if ($Flags -ne 12 -or $Target -ne 3 -or !$r.managed -or $r.interactive -or
+        if ($r.externalLogon) {
+            if ($r.managed -or !$r.interactive -or $r.externalLogon -ne '101' -or $r.approvalId -or
+                $r.requireAutoApproval -or $Target -ne 3 -or $Flags -ne 12) { throw 'Wrong external dispatch.' }
+        } elseif ($Flags -ne 12 -or $Target -ne 3 -or !$r.managed -or $r.interactive -or
             ($probe -and ($r.requireAutoApproval -or $r.approvalId -or $r.suite)) -or
             (!$probe -and ($r.mode -cne 'run' -or !$r.requireAutoApproval -or !$r.approvalId))) {
             throw 'Expected a guarded managed test.'
@@ -76,12 +85,20 @@ function Get-RdpTask {
         [void][IO.Directory]::CreateDirectory($dir)
         $now=[DateTimeOffset]::UtcNow.ToString('o')
         $failed=$r.groupId -and $r.suite -ceq 'second'
-        Write-RdpJson "$dir\result.json" @{id=$Job;session=3;userSid=$User;account=$r.targetAccount;submitterSid=$User
+        $receipt=@{id=$Job;session=3;userSid=$User;account=$r.targetAccount;submitterSid=$User
             state=$(if ($failed) { 'testFailed' } else { 'passed' });exitCode=$(if ($failed) {19} else {0})
             processExitCode=$(if (!$probe) { if ($failed) {19} else {0} });workerPowerShell=$PSVersionTable.PSVersion.ToString()
             groupId=$r.groupId;groupDeadlineUtc=$r.groupDeadlineUtc;started=$now;finished=$now
             mode=$r.mode;project=$r.project;suite=$r.suite;snapshot=$r.snapshot;originSessionId=1
             approvalId=$r.approvalId;managed=$r.managed;autoApproved=$r.requireAutoApproval;approvalScope='managed-default-args'}
+        if ($r.externalLogon) {
+            $receipt.interactive=$true
+            $receipt.externalLogon=$r.externalLogon
+            $receipt.approvalScope=$null
+            $receipt.inputDesktop='Default'
+            $receipt.protocol=2
+        }
+        Write-RdpJson "$dir\result.json" $receipt
         [pscustomobject]@{InstanceGuid=[guid]::NewGuid()}
     }
     $stub
@@ -223,11 +240,12 @@ function Get-RdpTask {
     $otherDone=(Invoke-McpTestTool $two rdp_wait @{jobId=$next.requestId;waitSeconds=15}).structuredContent
     $replay=(Invoke-McpTestTool $two rdp_group $group).structuredContent
     foreach ($g in $done,$replay) {
+        $sequence=@($g.items | ForEach-Object { "$($_.mode)/$($_.suite)=$($_.state):$($_.exitCode)" }) -join ','
         Assert-McpQueue ($g.id -ceq $groupId -and $g.state -ceq 'testFailed' -and $g.exitCode -eq 19 -and
             $g.managed -and $g.autoApproved -and $g.snapshot -ceq $reg.snapshot -and $g.items[0].mode -ceq 'probe' -and
             ($g.items.state -join ',') -ceq 'passed,passed,testFailed,passed' -and $g.items[2].processExitCode -eq 19 -and
             ($g.items[1..3].suite -join ',') -ceq 'first,second,first' -and
-            !($g.items[1..3] | Where-Object { $_.snapshot -cne $reg.snapshot -or !$_.autoApproved -or $_.session -ne 3 })) 'Incomplete group receipts or lost ordinary test failure.'
+            !($g.items[1..3] | Where-Object { $_.snapshot -cne $reg.snapshot -or !$_.autoApproved -or $_.session -ne 3 })) "Incomplete group receipts or lost ordinary test failure. Group $($g.state):$($g.exitCode) reason=$($g.reason) items=$sequence"
     }
     foreach ($child in $done.items) {
         $receipt=(Invoke-McpTestTool $two rdp_status @{jobId=$child.id}).structuredContent
@@ -238,6 +256,77 @@ function Get-RdpTask {
     Assert-McpQueue ($otherDone.state -ceq 'passed' -and
         ([IO.File]::ReadAllLines("$lab\dispatch.log") -join ',') -ceq ($expected -join ',')) 'Group was interrupted, replayed or failed to hand off.'
     'PASS concurrent same-snapshot group, rejected reorder, disconnect, probe, failed middle item, repeated suite and FIFO handoff'
+
+    # Two independent registrations stand in for two deployed versions. No
+    # project adapter, application code, real WTS query or scheduler is used.
+    Write-RdpJson "$lab\fixture\desktop-tests.json" @{version=1;project='candidate';suites=@{measure=$suite}} -Replace
+    $candidate=& "$lab\Register-Project.ps1" -Manifest "$lab\fixture\desktop-tests.json" -Submitter $sid | ConvertFrom-Json
+    $a=@{project='example';suite='first';snapshot=$reg.snapshot}
+    $b=@{project='candidate';suite='measure';snapshot=$candidate.snapshot}
+    $pair=@{requestId=[guid]::NewGuid().ToString('N');runs=@($a,$b,$a);budgetSeconds=60}
+    $bad=Invoke-McpTestTool $two rdp_compare $pair
+    Assert-McpQueue ($bad.isError -and $bad.structuredContent.reason -ceq 'approvalRequired' -and
+        !(Test-Path "$inbox\$($pair.requestId).*")) 'Missing second approval took a ticket.'
+    $null=& "$lab\Set-AutoApproval.ps1" -Action Grant -Project candidate -Suite measure -Snapshot $candidate.snapshot
+    $submitted=Invoke-McpTestTool $two rdp_compare $pair
+    Assert-McpQueue (!$submitted.isError -and $submitted.structuredContent.comparison) "Generic comparison submission failed: $($submitted.structuredContent.reason)"
+    $paired=(Invoke-McpTestTool $two rdp_wait @{jobId=$pair.requestId;waitSeconds=20}).structuredContent
+    Assert-McpQueue ($paired.state -ceq 'passed' -and $paired.items.Count -eq 4 -and $paired.items[0].mode -eq 'probe' -and
+        ($paired.items[1..3].project -join ',') -ceq 'example,candidate,example' -and
+        ($paired.items[1..3].snapshot -join ',') -ceq ($pair.runs.snapshot -join ',')) 'Generic comparison did not preserve separate snapshots.'
+    'PASS generic MCP comparison binds each deployment and runs a probe and A/B/A with separate receipts'
+
+    $check=@{project='example';suite='first';sessionId=3}
+    $bad=Invoke-McpTestTool $two rdp_preflight $check
+    Assert-McpQueue ($bad.isError -and $bad.structuredContent.reason -ceq 'externalSessionUnavailable') 'Accepted a managed desktop as external.'
+    [IO.File]::WriteAllText("$lab\manual",'101')
+    $info=(Invoke-McpTestTool $two rdp_preflight $check).structuredContent
+    Assert-McpQueue ($info.authorizationRequired -and $info.snapshot -ceq $reg.snapshot -and $info.session -eq 3) 'External preflight lost target.'
+    $manual=$check.Clone()
+    $manual.requestId=[guid]::NewGuid().ToString('N')
+    $manual.snapshot=$reg.snapshot
+    $reqId=$manual.requestId
+    $view=@{jobId=$reqId}
+    foreach ($action in 'rdp_preview','rdp_submit_external') {
+        $data=if ($action -eq 'rdp_preview') {$view} else {$manual}
+        $bad=Invoke-McpTestTool $two $action $data
+        Assert-McpQueue ($bad.isError -and $bad.structuredContent.reason -ceq 'approvalRequired' -and
+            !(Test-Path "$inbox\$reqId.*") -and !(Test-Path "$lab\registry\external.$reqId.*")) 'Managed approval or preview authorized external execution.'
+    }
+    $entry="$root\skills\rdp-test-runner\scripts\Invoke-RdpTest.ps1"
+    $permit=& "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -File $entry -InstallRoot $lab -Action authorizeExternal -Project example -Suite first -SessionId 3 -Snapshot $reg.snapshot -RequestId $reqId | ConvertFrom-Json
+    Assert-McpQueue ($LASTEXITCODE -eq 0 -and $permit.canSubmit) 'Could not authorize exact local request.'
+    $digest=(Get-FileHash "$lab\registry\external.$reqId.permit").Hash
+    $selected=(Invoke-McpTestTool $two rdp_preview $view).structuredContent
+    Assert-McpQueue ($selected.phase -ceq 'authorized' -and $selected.canSubmit -and !$selected.uacRequested -and
+        !(Test-Path "$inbox\$reqId.*") -and $digest -ceq (Get-FileHash "$lab\registry\external.$reqId.permit").Hash) 'Preview changed the scope or joined the FIFO.'
+    $swap=$manual.Clone();$swap.suite='second'
+    $bad=Invoke-McpTestTool $two rdp_submit_external $swap
+    Assert-McpQueue ($bad.isError -and $bad.structuredContent.reason -eq 'requestConflict') 'Reused a decision for another suite.'
+    [IO.File]::WriteAllText("$lab\manual",'102')
+    $bad=Invoke-McpTestTool $two rdp_submit_external $manual
+    Assert-McpQueue ($bad.isError -and $bad.structuredContent.reason -eq 'bindingChanged' -and !(Test-Path "$inbox\$reqId.*")) 'Reused a decision after a new login.'
+    [IO.File]::WriteAllText("$lab\manual",'101')
+    $sent=Invoke-McpTestTool $two rdp_submit_external $manual
+    $same=Invoke-McpTestTool $two rdp_submit_external $manual
+    $preview=(Invoke-McpTestTool $two rdp_preview $view).structuredContent
+    Assert-McpQueue (!$sent.isError -and !$same.isError -and $same.structuredContent.id -ceq $reqId -and
+        $preview.phase -ceq 'submitted' -and !$preview.canSubmit -and
+        @([IO.File]::ReadAllLines("$lab\dispatch.log")|Where-Object {$_ -eq $reqId}).Count -eq 1) "Lost the one-use decision: $($sent.structuredContent.reason)"
+    'PASS external preflight, read-only preview, exact single-use dispatch, logon drift and replay'
+    $expiredId=[guid]::NewGuid().ToString('N')
+    $expired=Read-RdpJson "$lab\registry\external.$reqId.permit.used"
+    $expired.id=$expiredId
+    $past=[DateTimeOffset]::UtcNow.AddMinutes(-6)
+    $expired.issuedAt=$past.ToString('o')
+    $expired.expiresAt=$past.AddMinutes(5).ToString('o')
+    Write-RdpJson "$lab\registry\external.$expiredId.permit" $expired
+    $manual.requestId=$expiredId
+    $declined=(Invoke-McpTestTool $two rdp_preview @{jobId=$expiredId}).structuredContent
+    $bad=Invoke-McpTestTool $two rdp_submit_external $manual
+    Assert-McpQueue (!$declined.canSubmit -and $declined.phase -ceq 'expired' -and $bad.isError -and
+        $bad.structuredContent.reason -ceq 'approvalExpired' -and !(Test-Path "$inbox\$expiredId.*")) 'Expired permission started an external job.'
+    'PASS expired permissions cannot enter the queue'
 } finally {
     if ($lock) { $lock.Dispose() }
     try { Stop-McpTestClient $one } finally { Stop-McpTestClient $two }

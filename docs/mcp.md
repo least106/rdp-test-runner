@@ -2,11 +2,11 @@
 
 [首页](../README.md) · [权限与安全](security.md) · [English](mcp.en.md)
 
-Codex 通过标准输入输出（stdio）调用本机执行器，与命令行共用队列和任务 ID。仅在受管桌面提交已获[自动审批](security.md#自动审批)的普通权限用例或[单独授权的 FrameRai 对照](#framerai-reimportmonitor)。手动 RDP、管理员程序和 UAC 仍走原有流程。
+Codex 通过标准输入输出（stdio）调用本机执行器，与命令行共用队列和任务 ID。受管桌面支持已获[自动审批](security.md#自动审批)的普通用例和[跨项目对照](#跨项目对照)。[指定外部 RDP](#指定外部-rdp) 需要逐次本地授权。MCP 不授予权限，也不请求 UAC。
 
 ## 接入
 
-先将 Skill 和执行器都[升级到 v0.3.16](installation.md)，再开启新对话。普通项目需先[登记用例](usage.md#登记项目)。配置 MCP 不会自动授权。
+先将 Skill 和执行器都[升级到 v0.3.17](installation.md)，再开启新对话。普通项目需先[登记用例](usage.md#登记项目)。配置 MCP 不会自动授权。
 
 用普通权限启动 Codex，在 `~/.codex/config.toml` 添加以下配置。先把示例中的 `C:\CodexHome` 换成实际的 Codex 主目录，默认是 `%USERPROFILE%\.codex`。填写完整的绝对路径，使用 64 位 PowerShell 7.6 或更高的 7.x 版本。配置选项见 [Codex MCP 文档](https://developers.openai.com/codex/mcp/)。
 
@@ -32,7 +32,7 @@ approval_mode = "prompt"
 
 > 用 MCP 列出项目并预检 `my-app` 的 `smoke`。仅在已获自动审批时运行，保留 ID 并等到完成。
 
-确认 `recommendedMode=auto` 且 `autoApproval.approved=true` 后再提交。未获批或授权已变化时停止，说明原因，不自动授权。
+在受管桌面运行普通用例前，确认 `recommendedMode=auto` 且 `autoApproval.approved=true`。未获批或授权已变化时停止，说明原因，不自动授权。
 
 | 工具 | 用法 |
 | --- | --- |
@@ -41,7 +41,11 @@ approval_mode = "prompt"
 | `rdp_queue()` | 查看当前队列。 |
 | `rdp_submit(project, suite, requestId)` | 等同于 `run -RequireAutoApproval -WaitSeconds 0`，入队后无需等待测试结束。 |
 | `rdp_group(project, suites, budgetSeconds, requestId)` | 在同一快照上连续执行已授权用例，返回一个组 ID。 |
-| `rdp_compare(prebuiltSnapshot, onDemandSnapshot, budgetSeconds, requestId)` | 提交已授权的 FrameRai 对照组，入队后用原 ID 查询或等待。 |
+| `rdp_compare(runs, budgetSeconds, requestId)` | 自动探测后按序执行已授权的对照项。兼容[旧版 FrameRai 参数](#framerai-reimportmonitor)。 |
+| `rdp_sessions()` | 只列候选会话号，由用户指定专用 RDP。 |
+| `rdp_preflight(project, suite, sessionId)` | 核对外部会话、用例要求和快照，不排队。 |
+| `rdp_preview(jobId)` | 只读查看本次外部任务的本地授权。 |
+| `rdp_submit_external(project, suite, sessionId, snapshot, requestId)` | 用本地授权在指定外部 RDP 提交一次交互任务。 |
 | `rdp_status(jobId)` | 查看当前状态和可用的时间估算。 |
 | `rdp_observe(jobId, screenshot?)` | 查询运行中任务的前台窗口和可见窗口。仅显式传 `true` 时请求一张图。 |
 | `rdp_view(jobId)` | 仅在用户明确要求打开查看器时调用。打开或复用本机只读窗口，回执不含画面。 |
@@ -49,6 +53,8 @@ approval_mode = "prompt"
 | `rdp_cancel(jobId)` | 可能中断运行中的测试。先核对本人有权取消的具体任务并请用户确认，发出请求后再查状态。 |
 
 每次新测试先生成并保存 `requestId`，例如用 `[guid]::NewGuid().ToString('N')` 生成 32 位小写十六进制字符串。它也是 `jobId`。提交回执丢失时先查原 ID，若需重发，保持同一 ID 和原请求，避免重复运行。
+
+调用 `rdp_wait` 并指定 `until="started"`。单项任务进入 `running` 后，核对执行端报告的 `session`、`project`、`suite`、`snapshot`、`interactive`、`managed` 和可用的 `workerPowerShell`。排队中不能根据申请的会话号认定任务已启动。若已结束，直接核对终态。
 
 **同一快照连续测试**　先用 `rdp_inspect` 核对各用例的快照与自动授权。向 `rdp_group` 提交 2 至 8 个已登记名称组成的 JSON 数组，可重复。首项可用 `@probe`，计入总数。示例中两个负载用例都需要事先授权。
 
@@ -69,9 +75,38 @@ approval_mode = "prompt"
 - `approvalRequired` 表示缺少授权。停止提交，核对权限。
 - `isError=false` 只说明工具成功返回结果。测试通过需 `state=passed` 且 `exitCode=0`。`rdp_submit` 提交的任务还要核对 `managed=true` 和 `autoApproved=true`，按原 ID [核对本机结果](usage.md#查询结果)及用例产物。
 
+## 跨项目对照
+
+用户明确要求对照时，优先向 `rdp_compare` 传入 `runs`。用 `rdp_inspect` 逐项核对自动审批，把示例摘要替换为当前登记的 64 位小写十六进制 `snapshot`。比较两个版本时，请先用不同项目名分别登记。
+
+~~~json
+{
+  "runs": [
+    {"project":"app-a","suite":"scan","snapshot":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    {"project":"app-b","suite":"scan","snapshot":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+  ],
+  "budgetSeconds":300,
+  "requestId":"07d8085bed854eba9a6b08ac114210fb"
+}
+~~~
+
+传入 2 至 7 项，可重复。执行器自动在首项前探测一次，整组共用一个排位、一个受管桌面和 5 至 1800 秒预算。不要另传 `@probe`、路径或覆盖参数。组回执中 `comparison=true`、`snapshot=null`，按 `items` 核对各项的项目、用例、快照与结果。每次派发前重新核对快照和授权。
+
+## 指定外部 RDP
+
+1. 用 `rdp_sessions` 列出候选，请用户确认哪一条连接专供本次测试。用 `rdp_preflight` 核对同账号、已连接且独立于工作桌面的外部会话，检查 `requirements`、`snapshot` 和可用的 `cleanupApp`。仅支持普通权限 `asInvoker` 程序或需交互并经人工核对的脚本。拒绝管理员及 `uiAccess` 用例。
+2. 告知用户项目、用例、快照、会话和用途。**仅在明确同意本次运行后**，从提交会话用普通权限在本机执行下例。将变量替换为核对过的值，`$requestId` 使用本次新 ID。自定义安装时指定与 MCP 相同的 `-InstallRoot`。
+
+~~~powershell
+& "$HOME\.codex\skills\rdp-test-runner\scripts\Invoke-RdpTest.ps1" -Action authorizeExternal -Project $project -Suite $suite -SessionId $sessionId -Snapshot $snapshot -RequestId $requestId
+~~~
+
+3. 用该 ID 作为 `jobId` 调用 `rdp_preview`，核对 `expiresAt`、`cleanupApps` 和全部绑定。仅在 `phase=authorized` 且 `canSubmit=true` 时，用原值调用 `rdp_submit_external`。授权仅供一次提交，5 分钟内入队即可。若为 `submitted`，直接查原 ID。过期、重新登录、重新登记或会话不可用时停止，重新核对并征得同意，不自动换桌面。
+4. 正常排队后用 `rdp_wait` 核对 `interactive=true`、`managed=false`、`autoApproved=false` 与实际会话。仅本地授权步骤可用 `-CleanupDescription` 和按需提供的 `-CleanupPaths` 登记交互任务的退出候选。登记不授予退出权限。管理员程序的启动、退出仍分别走[人工协作](security.md#人工协作)。
+
 ## FrameRai ReimportMonitor
 
-仅在用户明确要求对照且已[授权这一对快照和预算上限](installation.md#framerai-reimportmonitor)时使用 `rdp_compare`。项目固定为 `framerai`，四个参数均必填，不接受路径、脚本、会话号或额外选项。
+兼容旧入口 `rdp_compare(prebuiltSnapshot, onDemandSnapshot, budgetSeconds, requestId)`，不可与 `runs` 混用。仅在用户明确要求对照且已[授权这一对快照和预算上限](installation.md#framerai-reimportmonitor)时使用。项目固定为 `framerai`，四个参数均必填，不接受路径、脚本、会话号或额外选项。
 
 - `prebuiltSnapshot` 与 `onDemandSnapshot` 分别为预建和按需快照目录名，均为非零的 32 位小写十六进制 ID，必须不同。`budgetSeconds` 为 30 至 1800 的整数，不能超过授权上限。`requestId` 是新生成的组 ID。
 - 返回 `approvalRequired` 时停止提交。MCP 不授予权限，不切换入口重试。

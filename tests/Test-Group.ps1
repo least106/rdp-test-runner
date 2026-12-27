@@ -18,8 +18,11 @@ Set-Item Function:Enter-RdpLocalTurn ([scriptblock]::Create(
 . "$root\Group.ps1"
 
 function Assert-GroupTest($Value,$Message) { if (!$Value) { throw $Message } }
-function Assert-GroupRejected([scriptblock]$Call) {
-    try { $null=& $Call } catch { return }
+function Assert-GroupRejected([scriptblock]$Call,[string]$Message) {
+    try { $null=& $Call } catch {
+        if ($Message -and $_.Exception.Message -cne $Message) { throw }
+        return
+    }
     throw 'An invalid group was accepted.'
 }
 function Enter-RdpLifecycle {
@@ -52,6 +55,11 @@ function Get-RdpLiveHost {
 }
 function Resolve-RdpSuite {
     $snapshot=if ($fixture.which -eq 'changed' -and $fixture.count) { 'next' } else { 'stable' }
+    if ($fixture.compare) {
+        if ($args[1] -cnotin 'left','right' -or $args[2] -cne 'same') { throw 'Unknown registration.' }
+        $snapshot=if ($args[1] -ceq 'left') { 'a'*64 } else { 'b'*64 }
+        if ($fixture.which -eq 'changed' -and $fixture.count -ge 2) { $snapshot='c'*64 }
+    }
     if ($fixture.drift -or ($fixture.which -eq 'mixed' -and $args[2] -eq 'second')) { $snapshot='other' }
     [pscustomobject]@{Snapshot=$snapshot}
 }
@@ -60,7 +68,11 @@ function Get-RdpRequirements {
 }
 function Get-RdpAutoApproval {
     if ($fixture.which -eq 'slow' -and $fixture.count) { Start-Sleep -Milliseconds 5100 }
-    $granted=$fixture.which -ne 'denied' -and !($fixture.which -eq 'revoked' -and $fixture.count)
+    if ($fixture.compare -and $args[1] -ceq 'right') {
+        $granted=$fixture.which -ne 'denied' -and !($fixture.which -eq 'revoked' -and $fixture.count -ge 2)
+        return [pscustomobject]@{approved=$granted;grantId='c'*32}
+    }
+    $granted=$fixture.compare -or ($fixture.which -ne 'denied' -and !($fixture.which -eq 'revoked' -and $fixture.count))
     [pscustomobject]@{approved=$granted;grantId=if ($fixture.newGrant) { 'b'*32 } else { 'a'*32 }}
 }
 function Test-RdpTaskBusy {
@@ -91,6 +103,7 @@ function Get-RdpTask {
             project=$r.project;suite=$r.suite;snapshot=$r.snapshot;approvalId=$r.approvalId;autoApproved=$r.requireAutoApproval
             state='passed';exitCode=0;started=$now;finished=$now}
         if ($fixture.count -eq 1) {
+            if ($fixture.compare) { $fixture.initial=Read-RdpJson "$inbox\$($r.groupId).group.json" }
             switch ($fixture.which) {
                 'assert' { $result.state='testFailed'; $result.exitCode=19 }
                 'probe' { $result.state='testFailed'; $result.exitCode=17 }
@@ -104,6 +117,7 @@ function Get-RdpTask {
                 'late' { $result.finished=([DateTimeOffset]$r.groupDeadlineUtc).AddMilliseconds(1).ToString('o') }
             }
         }
+        if ($fixture.which -eq 'compareAssert' -and $fixture.count -eq 2) { $result.state='testFailed'; $result.exitCode=19 }
         if ($fixture.which -eq 'exact' -and $fixture.count -eq 2) { $result.finished=$r.groupDeadlineUtc }
         [void][IO.Directory]::CreateDirectory("$lab\jobs\$key")
         Write-RdpJson "$lab\jobs\$key\result.json" $result
@@ -133,7 +147,11 @@ function Start-RdpGroupCoordinator($Config,$Identity,$Inbox,$Id,$Intent,$Worker,
     $fixture.starts++
     $fixture.drift=$fixture.which -eq 'snapshotDrift'
     $fixture.newGrant=$fixture.which -eq 'grantDrift'
-    $null=Invoke-RdpGroup $Config $Identity $Inbox $Inputs[0] $Inputs[1] $Inputs[2] $Id -ExpectedBinding $Inputs[4]
+    if ($Inputs[0] -ceq '@compare') {
+        $null=Invoke-RdpGroup $Config $Identity $Inbox $null $Inputs[1] $Inputs[2] $Id -ExpectedBinding $Inputs[4] -Comparison
+    } else {
+        $null=Invoke-RdpGroup $Config $Identity $Inbox $Inputs[0] $Inputs[1] $Inputs[2] $Id -ExpectedBinding $Inputs[4]
+    }
     Get-RdpGroupStatus $Config $Identity $Inbox $Id $Intent
 }
 
@@ -233,6 +251,57 @@ try {
         } finally { $file.Dispose(); $reader.Dispose(); $gate.Dispose() }
     }
     'PASS transient exclusive open cannot hide the final receipt or trigger another dispatch'
+    $left="left:same:$('a'*64)"
+    $right="right:same:$('b'*64)"
+    $runs="$left,$right,$left"
+    $id=[guid]::NewGuid().ToString('N')
+    $fixture=@{compare=$true;which='compareAssert';count=0;starts=0}
+    $g=Invoke-RdpGroup $config $identity $inbox $null $runs 30 $id -Comparison -Background
+    $again=Invoke-RdpGroup $config $identity $inbox $null $runs 30 $id -Comparison -Background
+    Assert-GroupTest ($g.mode -ceq 'group' -and $g.comparison -and $g.project -ceq 'left' -and $null -eq $g.snapshot -and
+        $g.state -ceq 'testFailed' -and $g.exitCode -eq 19 -and ($g.items.state -join ',') -ceq 'passed,testFailed,passed,passed' -and
+        $g.items[0].mode -ceq 'probe' -and !$g.items[0].project -and !$g.items[0].snapshot -and
+        $fixture.starts -eq 1 -and $fixture.count -eq 4 -and $fixture.selections -eq 1 -and
+        ($g.items.id -join ',') -ceq ($again.items.id -join ',') -and @($g.items.id | Sort-Object -Unique).Count -eq 4) 'Comparison replay or continuation failed.'
+    foreach ($index in 1..3) {
+        $item=$g.items[$index]
+        $pending=$fixture.initial.items[$index]
+        $request=Read-RdpJson "$inbox\$($item.id).json"
+        $grant=if ($index -eq 2) { 'c'*32 } else { 'a'*32 }
+        Assert-GroupTest ($pending.state -ceq 'pending' -and $pending.project -ceq $item.project -and $pending.snapshot -ceq $item.snapshot -and
+            "$($item.project):$($item.suite):$($item.snapshot)" -ceq $runs.Split(',')[$index-1] -and $request.approvalId -ceq $grant -and
+            $request.project -ceq $item.project -and $request.snapshot -ceq $item.snapshot -and $request.suite -ceq $item.suite -and
+            $request.groupId -ceq $id -and $request.groupDeadlineUtc -ceq $g.deadlineUtc -and $request.sequence -eq $g.sequence) 'Cross-project binding lost.'
+    }
+    Assert-GroupRejected { Invoke-RdpGroup $config $identity $inbox $null "$right,$left,$left" 30 $id -Comparison -Background }
+    'PASS comparison binds each pending and dispatched snapshot and grant across projects, repeats and assertion failures'
+    $id=[guid]::NewGuid().ToString('N')
+    $fixture=@{compare=$true;count=0;starts=0}
+    Assert-GroupRejected { Invoke-RdpGroup $config $identity $inbox '@compare' $runs 30 $id -Background }
+    Assert-GroupRejected { Invoke-RdpGroup $config $identity $inbox left $runs 30 $id -Comparison }
+    foreach ($invalid in $left,("$left,"*7+$right),"@probe,$left","../$right,$left","$left,$right/abc",
+             "$left,$right=arg","$left,$($right):extra","$left,right:same:$('B'*64)","$left,right:same:$('b'*63)") {
+        Assert-GroupRejected { Invoke-RdpGroup $config $identity $inbox $null $invalid 30 $id -Comparison -Background }
+    }
+    foreach ($invalid in "$left,left:same:$('b'*64)","$left,other:same:$('b'*64)") {
+        Assert-GroupRejected { Invoke-RdpGroup $config $identity $inbox $null $invalid 30 $id -Comparison } 'Group approval required.'
+    }
+    Assert-GroupTest (!$fixture.count -and !$fixture.starts -and ![IO.File]::Exists("$inbox\$id.group.json")) 'Malformed comparison admitted.'
+    foreach ($which in 'denied','manual','admin','snapshotDrift','grantDrift') {
+        $fixture=@{which=$which;compare=$true;count=0;starts=0}
+        Assert-GroupRejected { Invoke-RdpGroup $config $identity $inbox $null $runs 30 $id -Comparison -Background } 'Group approval required.'
+        Assert-GroupTest (!$fixture.count -and !$fixture.selections -and ![IO.File]::Exists("$inbox\$id.group.json") -and
+            $fixture.starts -eq [int]($which.EndsWith('Drift'))) "Unexpected comparison admission for $which."
+    }
+    foreach ($which in 'changed','revoked') {
+        $id=[guid]::NewGuid().ToString('N')
+        $fixture=@{which=$which;compare=$true;count=0;starts=0}
+        $g=Invoke-RdpGroup $config $identity $inbox $null $runs 30 $id -Comparison
+        Assert-GroupTest ($fixture.count -eq 2 -and $g.reason -ceq 'dispatchRejected' -and
+            ($g.items.state -join ',') -ceq 'passed,passed,skipped,skipped' -and $g.items[2].project -ceq 'right' -and
+            $g.items[2].snapshot -ceq ('b'*64) -and !$g.items[2].dispatched) "Stale comparison dispatched for $which."
+    }
+    'PASS comparison rejects paths, overrides, stale snapshots and grant changes before each dispatch'
     $g=Invoke-GroupTest 'slow' 'first,second' 5
     Assert-GroupTest ($g.state -ceq 'timedOut' -and $g.exitCode -eq 124 -and $g.items[1].state -ceq 'skipped' -and
         ![IO.File]::Exists("$inbox\$($g.items[1].id).json")) 'Late grant check published after budget.'

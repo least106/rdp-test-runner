@@ -69,6 +69,19 @@ function New-StatusFixture([switch]$Dedicated,[switch]$Queued,[switch]$NoDispatc
 function Status($Fixture) {
     Get-RdpStatus -Config $Fixture.Config -Request $Fixture.Request -Inbox $Fixture.Inbox -SubmitterSid $sender
 }
+function New-RunningFixture([switch]$Managed) {
+    $f=New-StatusFixture
+    $script:instanceRunning=$true
+    $flags=@{managed=[bool]$Managed;interactive=!$Managed}
+    if ($Managed) { $flags.approvalId='b'*32 }
+    else { $flags.externalLogon='133000000000000001' }
+    $f.Request | Add-Member -NotePropertyMembers $flags
+    $f.Request | Add-Member NoteProperty requireAutoApproval ([bool]$Managed)
+    $f.Started | Add-Member -NotePropertyMembers $flags
+    $f.Started | Add-Member -NotePropertyMembers @{workerPid=4321;workerPowerShell='7.6.11';autoApproved=[bool]$Managed}
+    Write-RdpJson $f.StartPath $f.Started -Replace
+    $f
+}
 function Check-Recovered($Fixture,$Result,[string]$Reason) {
     Require ($Result.state -ceq 'environmentFailed' -and $Result.exitCode -eq 1 -and
         $Result.reason -ceq $Reason -and $Result.recoverySource -ceq 'scheduler-status') 'Missing recovery classification.'
@@ -91,6 +104,53 @@ function Write-WorkerResult($Fixture) {
 }
 
 try {
+    Check 'running jobs expose only the bound worker, session and suite metadata' {
+        foreach ($managed in $false,$true) {
+            $f=New-RunningFixture -Managed:$managed
+            $r=Status $f
+            Require ($r.state -ceq 'running' -and $null -eq $r.exitCode -and $r.mode -ceq 'run' -and
+                $r.session -eq $targetSession -and $r.project -ceq 'sample' -and $r.suite -ceq 'smoke' -and
+                $r.snapshot -ceq $snapshot -and $r.started -ceq $f.Started.started -and $r.workerPowerShell -ceq '7.6.11' -and
+                $r.interactive -is [bool] -and $r.interactive -ne $managed -and $r.managed -is [bool] -and
+                $r.managed -eq $managed -and $r.autoApproved -eq $managed) 'Incomplete startup metadata.'
+            Require (!($r.PSObject.Properties.Name -match '^(externalLogon|approvalId|userSid|account|submitterSid|station)$')) 'Private evidence leaked.'
+        }
+    }
+    Check 'running status rejects changed logon or desktop evidence before consulting the scheduler' {
+        foreach ($patch in @(@{externalLogon='133000000000000002'},@{externalLogon=$null},@{interactive=$false},
+            @{managed=$true},@{interactive='true'},@{autoApproved=$true},@{originSessionId='1'},
+            @{inputDesktop='Winlogon'},@{protocol=0},@{protocol='2'})) {
+            $f=New-RunningFixture
+            foreach ($name in $patch.Keys) { $f.Started.$name=$patch[$name] }
+            Write-RdpJson $f.StartPath $f.Started -Replace
+            Expect-Rejection { Status $f }
+            Require (!$queries -and ![IO.File]::Exists($f.ResultPath)) 'Untrusted start reached recovery.'
+        }
+        $f=New-RunningFixture
+        $script:instanceRunning=$false
+        $script:sessionRows=@()
+        Check-Recovered $f (Status $f) 'removed'
+    }
+    Check 'probe, legacy and queued summaries do not invent missing start data' {
+        $f=New-StatusFixture -Queued
+        $r=Status $f
+        Require ($r.state -ceq 'queued' -and !$r.session -and !$r.workerPowerShell) 'Queued target appeared started.'
+        $f=New-StatusFixture
+        $script:instanceRunning=$true
+        foreach ($data in $f.Request,$f.Started) {
+            $data.mode='probe'
+            $data.project=$data.suite=$data.snapshot=$null
+        }
+        Write-RdpJson $f.StartPath $f.Started -Replace
+        $r=Status $f
+        Require ($r.state -ceq 'running' -and $r.mode -ceq 'probe' -and $r.session -eq $targetSession -and
+            !$r.project -and !$r.snapshot -and !$r.suite -and !$r.workerPowerShell) 'Probe metadata changed.'
+        $f.Started.PSObject.Properties.Remove('protocol')
+        $f.Started.PSObject.Properties.Remove('inputDesktop')
+        Write-RdpJson $f.StartPath $f.Started -Replace
+        $r=Status $f
+        Require ($r.state -ceq 'running' -and !$r.session -and !$r.mode) 'Unverified legacy desktop was exposed.'
+    }
     Check 'running and recovered jobs retain only bound observations without inferring a suite result' {
         $f=New-StatusFixture
         $f.Started | Add-Member NoteProperty workerPid 4321

@@ -9,6 +9,8 @@ $source = Split-Path $PSScriptRoot -Parent
 function Assert-Mcp($Ok, $Detail) { if (!$Ok) { throw $Detail } }
 function Get-ComparisonId([string]$Case) { 'ce' + $Case + ('a' * 28) }
 function Get-GroupId([string]$Case) { 'cd' + $Case + ('a' * 28) }
+function Get-RunId([string]$Case) { 'cb' + $Case + ('a' * 28) }
+function Get-ExternalId([string]$Case) { 'cc' + $Case + ('b' * 28) }
 function Assert-ComparisonPrivacy($Reply) {
     Assert-Mcp (($Reply | ConvertTo-Json -Depth 12) -notmatch 'private-|manifestHash|originSessionId|"snapshot"|4{32}|5{32}') 'Leaked comparison inputs or private runner data.'
 }
@@ -58,6 +60,30 @@ function Write-Group($Key, $Budget) {
     $g=@{id=$Key;mode='group';project='demo';snapshot='a'*64;sequence=2;state='passed';exitCode=0;session=4
         autoApproved=$true;managed=$true;budgetSeconds=$Budget;items=$items;originSessionId=1;intent='private-intent'
         owner=@{pid=42};submitterSid='private-sid';binding='private-binding'}
+    if ($Key.StartsWith('cb')) {
+        $g.comparison=$true
+        $g.snapshot=$null
+        $items[1].project='demo'
+        $items[1].snapshot='a'*64
+        $items[2].project='other'
+        $items[2].suite='smoke'
+        $items[2].snapshot='b'*64
+        switch ($case) {
+            '10' { $items[1].project='other' }
+            '11' { $items[2].project='demo' }
+            '12' { $items[2].snapshot='a'*64 }
+            '13' { $items[2].suite='load' }
+            '14' { $g.comparison=$false }
+            '15' { $g.snapshot='a'*64 }
+            '16' { $items[0].mode='run';$items[0].suite='smoke' }
+            '17' { $items[2].project='../private-path' }
+            '18' { $items[2].snapshot='private-hash' }
+            '19' { $g.legacy=$true }
+            '20' { $g.items=@($items[0],$items[1],$items[2],$items[1]) }
+            '21' { $g.autoApproved=$false }
+        }
+        if ([int]$case -ge 10) { $case='01' }
+    }
     switch ($case) {
         { $_ -in '00','06' } { $g.state='queued';$g.managed=$false;$g.session=$g.exitCode=$null
             foreach ($item in $items) {
@@ -152,7 +178,102 @@ function Write-Comparison($Key, $Budget) {
     ConvertTo-Json -InputObject $g -Depth 6 -Compress
     exit ([int]$g.exitCode)
 }
+function Write-External($Action,$Key,$Session) {
+    $case=if ($Key) { $Key.Substring(2,2) } else { '00' }
+    $reply=@{project='demo';suite='manual';snapshot='a'*64;session=$Session;interactive=$true;managed=$false
+        approvalId='private-grant';offerId='private-offer';grant='private-grant';externalLogon='private-logon'
+        submitterSid='private-sid';userSid='private-user';path='private-path';description='private-description'}
+    if ($Action -eq 'preflight') {
+        $reply.requirements=@{script=$true;requiresAdministrator=$false;requiresInteraction=$true;uiAccess=$false
+            executionLevel='unknown';command='private-command'}
+        $reply.authorizationRequired=$true
+        $reply.recommendedMode='interactive'
+        $reply.cleanupApp='Sample.exe'
+        switch ($Session) {
+            5  { $reply.requirements.executionLevel='asInvoker'; $reply.requirements.script=$reply.requirements.requiresInteraction=$false
+                $reply.cleanupApp=$null }
+            11 { [Console]::Error.WriteLine('External session unavailable.'); exit 1 }
+            12 { [Console]::Error.WriteLine('External suite unsupported.'); exit 1 }
+            13 { $reply.session=14 }
+            14 { $reply.authorizationRequired=$false }
+            15 { $reply.cleanupApp='C:\private-path.exe' }
+            16 { $reply.requirements.requiresAdministrator=$true }
+            17 { $reply.requirements.requiresInteraction=$false }
+            18 { $reply.requirements.script=$false }
+            19 { $reply.requirements.executionLevel='highestAvailable'; $reply.requirements.script=$false }
+            20 { $reply.requirements.uiAccess=$true }
+        }
+    } elseif ($Action -eq 'preview') {
+        $reply.id=$Key
+        $reply.phase='authorized'
+        $reply.canSubmit=$true
+        $reply.cleanupApps=@('Sample.exe','Client.exe')
+        $reply.expiresAt='2030-01-02T12:00:00Z'
+        $reply.uacRequested=$false
+        switch ($case) {
+            '01' { $reply.phase='submitted'; $reply.canSubmit=$false }
+            '02' { $reply.phase='expired'; $reply.canSubmit=$false }
+            '03' { [Console]::Error.WriteLine('No external authorization.'); exit 1 }
+            '04' { $reply.uacRequested=$true }
+            '05' { $reply.cleanupApps=@('C:\private-path.exe') }
+            '06' { $reply.phase='expired' }
+            '07' { $reply.id='e'*32 }
+            '08' { $reply.session=0 }
+            '09' { $reply.expiresAt='private-time' }
+        }
+    } else {
+        $reply.id=$Key
+        $reply.state='running'
+        $reply.mode='run'
+        $reply.workerPowerShell='7.6.11'
+        $reply.autoApproved=$false
+        switch ($case) {
+            '01' { $reply.state='queued'; $reply.session=$null }
+            '02' { $reply.state='passed'; $reply.exitCode=0 }
+            '03' { [Console]::Error.WriteLine('External approval required.'); exit 1 }
+            '04' { [Console]::Error.WriteLine('External authorization expired.'); exit 1 }
+            '05' { [Console]::Error.WriteLine('External binding changed.'); exit 1 }
+            '06' { $reply.snapshot='b'*64 }
+            '07' { $reply.managed=$true }
+            '08' { $reply.project='other' }
+            '09' { $reply.session=5 }
+            '10' { $reply.interactive=$false }
+            '11' { $reply.autoApproved=$true }
+            '12' { $reply.state='environmentFailed'; $reply.exitCode=1; $reply.reason='externalSessionChanged' }
+            '13' { $reply.state='environmentFailed'; $reply.exitCode=1; $reply.reason='externalRegistrationChanged' }
+        }
+    }
+    ConvertTo-Json -InputObject $reply -Depth 5 -Compress
+    exit 0
+}
 switch ($action) {
+    sessions {
+        if ($args.Count -ne 1) { exit 1 }
+        $row=@{id=4;state=0;protocol=2;eligible=$true;account='private-account';userSid='private-user'}
+        $items=@($row,$row.Clone())
+        foreach ($variation in @(@{id=0},@{id=3;eligible=$false},@{id=5;state=4},@{id=6;protocol=0},
+            @{id=7;error='private-error'},@{id='9'},@{id=8;eligible='true'})) {
+            $bad=$row.Clone()
+            foreach ($field in $variation.Keys) { $bad[$field]=$variation[$field] }
+            $items+=$bad
+        }
+        ConvertTo-Json -InputObject $items -Compress
+        exit 0
+    }
+    preflight {
+        $session=[int]$args[6]
+        if (($args -join ' ') -cne "preflight --project demo --suite manual --session $session") { exit 1 }
+        Write-External $action $null $session
+    }
+    preview {
+        if ($args.Count -ne 2) { exit 1 }
+        Write-External $action $args[1] 4
+    }
+    submitexternal {
+        $key=$args[10]
+        if (($args -join ' ') -cne "submitexternal --project demo --suite manual --session 4 --snapshot $('a'*64) --request-id $key") { exit 1 }
+        Write-External $action $key 4
+    }
     projects { '[]'; exit 0 }
     view {
         $key=$args[1]
@@ -221,6 +342,11 @@ switch ($action) {
         if (($args -join ' ') -cne "submitgroup --project demo --suites @probe,load,load --budget-seconds $budget --request-id $key") { exit 1 }
         Write-Group $key $budget
     }
+    comparesuites {
+        $key=$args[6];$budget=[int]$args[4]
+        if (($args -join ' ') -cne "comparesuites --runs demo:load:$('a'*64),other:smoke:$('b'*64) --budget-seconds $budget --request-id $key") {exit 1}
+        Write-Group $key $budget
+    }
     compare {
         $key=$args[8];$budget=[int]$args[6]
         if (($args -join ' ') -cne "compare --prebuilt-snapshot $('4'*32) --on-demand-snapshot $('5'*32) --budget-seconds $budget --request-id $key") { exit 1 }
@@ -228,6 +354,8 @@ switch ($action) {
     }
     status {
         $key=$args[1]
+        if ($key.StartsWith('cb')) { Write-Group $key 120 }
+        if ($key -cmatch '^cc[0-9]{2}b{28}$') { Write-External $action $key 4 }
         if ($key.StartsWith('ce')) { Write-Comparison $key 120 }
         if ($key.StartsWith('cd')) { Write-Group $key 120 }
         if ($key.StartsWith('9')) {
@@ -291,6 +419,9 @@ switch ($action) {
     default { exit 1 }
 }
 '@)
+    # The portable sessions action normally invokes the bundled CLI. Keep it
+    # pointed at this fixture so this test never enumerates real sessions.
+    [IO.File]::Copy("$lab\rdp-test.ps1",(Join-Path (Split-Path $entry -Parent) 'runner\rdp-test.ps1'),$true)
     $server = Start-McpTestClient -InstallRoot $lab -Entry $entry -NoHandshake
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/list","id":0}' -32600
     foreach ($line in '{','{"jsonrpc":"2.0","method":"\ud800","id":1}',
@@ -309,13 +440,18 @@ switch ($action) {
     Send-McpTestMessage $server $init
     $reply = Read-McpTestReply $server
     Assert-Mcp ($reply.result.protocolVersion -ceq '2025-11-25') 'Failed version negotiation.'
-    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.16') 'Stale MCP package version.'
+    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.17') 'Stale MCP package version.'
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/list","id":1}' -32600
     Send-McpTestMessage $server @{jsonrpc='2.0';method='notifications/initialized'}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/list';id=2}
     $tools = (Read-McpTestReply $server).result.tools
-    Assert-Mcp ($tools.Count -eq 11 -and !($tools | Where-Object { $_.inputSchema.additionalProperties -ne $false }) -and
-        ($tools | Where-Object { $_.annotations.destructiveHint }).Count -eq 4) 'Check tool schemas.'
+    Assert-Mcp ($tools.Count -eq 15 -and !($tools | Where-Object { $_.inputSchema.additionalProperties -ne $false }) -and
+        ($tools | Where-Object { $_.annotations.destructiveHint }).Count -eq 5) 'Check tool schemas.'
+    $external=$tools|Where-Object name -CEQ rdp_submit_external
+    Assert-Mcp ($external.annotations.destructiveHint -and !$external.annotations.readOnlyHint -and
+        ($external.inputSchema.required -join ' ') -ceq 'project suite sessionId snapshot requestId' -and
+        $external.inputSchema.properties.sessionId.minimum -eq 1 -and
+        ($tools | Where-Object {$_.name -in 'rdp_sessions','rdp_preflight','rdp_preview' -and $_.annotations.readOnlyHint}).Count -eq 3) 'Unsafe external schema.'
     $tool=$tools | Where-Object name -CEQ rdp_group
     $schema=$tool.inputSchema
     $fields='budgetSeconds project requestId suites'
@@ -327,12 +463,14 @@ switch ($action) {
         $schema.properties.budgetSeconds.minimum -eq 5 -and $schema.properties.budgetSeconds.maximum -eq 1800) 'Unsafe group schema.'
     $comparison=$tools | Where-Object name -CEQ rdp_compare
     $schema=$comparison.inputSchema
-    $fields='budgetSeconds onDemandSnapshot prebuiltSnapshot requestId'
+    $fields='budgetSeconds onDemandSnapshot prebuiltSnapshot requestId runs'
     Assert-Mcp ($comparison.annotations.destructiveHint -and !$comparison.annotations.readOnlyHint -and $comparison.annotations.idempotentHint -and
-        ($schema.required | Sort-Object) -join ' ' -ceq $fields -and
+        ($schema.required | Sort-Object) -join ' ' -ceq 'budgetSeconds requestId' -and
         ($schema.properties.PSObject.Properties.Name | Sort-Object) -join ' ' -ceq $fields -and
-        $schema.properties.budgetSeconds.type -ceq 'integer' -and $schema.properties.budgetSeconds.minimum -eq 30 -and
+        $schema.properties.budgetSeconds.type -ceq 'integer' -and $schema.properties.budgetSeconds.minimum -eq 5 -and
         $schema.properties.budgetSeconds.maximum -eq 1800) 'Unsafe comparison schema.'
+    Assert-Mcp ($schema.properties.runs.items.additionalProperties -eq $false -and $schema.properties.runs.minItems -eq 2 -and
+        $schema.properties.runs.maxItems -eq 7 -and ($schema.properties.runs.items.required -join ' ') -ceq 'project suite snapshot') 'Unsafe run schema.'
     $watch = $tools | Where-Object name -CEQ rdp_observe
     Assert-Mcp ($watch.annotations.readOnlyHint -and $watch.inputSchema.properties.screenshot.type -ceq 'boolean' -and
         $watch.inputSchema.properties.screenshot.default -is [bool] -and !$watch.inputSchema.properties.screenshot.default -and
@@ -406,8 +544,125 @@ switch ($action) {
         $r=Invoke-McpTestTool $server rdp_view $bad
         Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidArguments') 'Invalid viewer request accepted.'
     }
+    Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/call","id":4,"params":{"name":"rdp_authorize_external"}}' -32602
+    $pf=@{project='demo';suite='manual';sessionId=4}
+    $externalArgs=$pf+@{snapshot='a'*64;requestId=(Get-ExternalId '00')}
+    Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/call';params=@{name='rdp_submit_external';arguments=$externalArgs}}
+    foreach ($key in $externalArgs.Keys) {
+        $bad=$externalArgs.Clone(); $bad.Remove($key)
+        $r=Invoke-McpTestTool $server rdp_submit_external $bad
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidArguments') "External submit accepted missing $key."
+    }
+    foreach ($invalid in @(@{sessionId=0},@{sessionId=-1},@{sessionId='4'},@{sessionId=1.5},@{sessionId=$true},
+        @{snapshot='A'*64},@{snapshot='0'*64},@{snapshot='a'*32},@{project='../other'},@{suite='NUL'},
+        @{mode='interactive'},@{approvalId='grant'},@{canSubmit=$true},@{command='app.exe'},@{cleanupPaths=@('app.exe')})) {
+        $bad=$externalArgs.Clone(); foreach ($key in $invalid.Keys) { $bad[$key]=$invalid[$key] }
+        $r=Invoke-McpTestTool $server rdp_submit_external $bad
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidArguments') "Unsafe external parameter $($invalid.Keys) accepted."
+    }
+    foreach ($call in @(
+        @{name='rdp_sessions';params=@{user='test'}},
+        @{name='rdp_preflight';params=($pf+@{path='app.exe'})},
+        @{name='rdp_preflight';params=@{project='demo';suite='manual'}},
+        @{name='rdp_preview';params=@{jobId=$id;authorize=$true}},
+        @{name='rdp_preview';params=@{jobId=$id;uacRequested=$true}})) {
+        $r=Invoke-McpTestTool $server $call.name $call.params
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidArguments') "Unsafe $($call.name) request accepted."
+    }
+    $runs=@(@{project='demo';suite='load';snapshot='a'*64},@{project='other';suite='smoke';snapshot='b'*64})
+    $pair=@{runs=$runs;budgetSeconds=5;requestId=(Get-RunId '01')}
+    Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/call';params=@{name='rdp_compare';arguments=$pair}}
+    foreach ($invalid in @(@{runs=@($runs[0])},@{runs=$runs*4},@{runs='demo:load'},@{runs=@($runs[0],$null)},
+        @{runs=@($runs[0],($runs[1]+@{command='app.exe'}))},@{runs=@($runs[0],@{project='demo';suite='smoke'})},
+        @{runs=@($runs[0],@{project='demo';suite='@probe';snapshot='a'*64})},
+        @{runs=@($runs[0],@{project='other:smoke';suite='load';snapshot='a'*64})},
+        @{runs=@($runs[0],@{project='other';suite='load';snapshot='A'*64})},
+        @{runs=@($runs[0],@{project='other';suite='load';snapshot='0'*64})},
+        @{prebuiltSnapshot=$null},@{onDemandSnapshot='5'*32},@{sessionId=4},@{budgetSeconds=4})) {
+        $bad=$pair.Clone(); foreach ($key in $invalid.Keys) { $bad[$key]=$invalid[$key] }
+        $r=Invoke-McpTestTool $server rdp_compare $bad
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidArguments') "Unsafe comparison runs accepted ($($invalid.Keys))."
+    }
     Assert-Mcp (!(Get-ChildItem -LiteralPath $lab -Filter '*.called')) 'CLI ran for an invalid call or notification.'
     'PASS no path, session, mode, ID, type or approval overrides and no submission via a notification'
+
+    $r=Invoke-McpTestTool $server rdp_sessions
+    Assert-Mcp (!$r.isError -and $r.structuredContent.sessions.Count -eq 1 -and
+        $r.structuredContent.sessions[0].sessionId -eq 4 -and ($r|ConvertTo-Json -Depth 12) -notmatch 'private-') 'Session filtering failed.'
+    $r=Invoke-McpTestTool $server rdp_preflight $pf
+    $v=$r.structuredContent
+    Assert-Mcp (!$r.isError -and $v.session -eq 4 -and $v.requirements.script -and $v.requirements.requiresInteraction -and
+        $v.authorizationRequired -and $v.cleanupApp -ceq 'Sample.exe' -and $v.snapshot -ceq ('a'*64) -and
+        ($r|ConvertTo-Json -Depth 12) -notmatch 'private-') 'Unsafe or incomplete preflight.'
+    $exe=$pf.Clone(); $exe.sessionId=5
+    $r=Invoke-McpTestTool $server rdp_preflight $exe
+    $v=$r.structuredContent
+    Assert-Mcp (!$r.isError -and !$v.requirements.script -and !$v.requirements.requiresInteraction -and $v.interactive -and
+        $null -eq $v.cleanupApp -and $v.requirements.executionLevel -ceq 'asInvoker') 'Ordinary EXE preflight failed.'
+    foreach ($num in 11..20) {
+        $bad=$pf.Clone(); $bad.sessionId=$num
+        $r=Invoke-McpTestTool $server rdp_preflight $bad
+        $reason=switch ($num) { 11 {'externalSessionUnavailable'} 12 {'unsupportedSuite'} default {'invalidReceipt'} }
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq $reason -and
+            ($r|ConvertTo-Json -Depth 12) -notmatch 'private-') "Unexpected preflight result for $num."
+    }
+    foreach ($num in 0..9) {
+        $key=Get-ExternalId ('{0:D2}' -f $num)
+        $r=Invoke-McpTestTool $server rdp_preview @{jobId=$key}
+        $v=$r.structuredContent
+        if ($num -lt 3) {
+            Assert-Mcp (!$r.isError -and $v.id -ceq $key -and $v.phase -ceq ('authorized','submitted','expired')[$num] -and
+                $v.canSubmit -eq ($num -eq 0) -and $v.uacRequested -eq $false -and
+                ($v.cleanupApps -join ',') -ceq 'Sample.exe,Client.exe') "Wrong authorization preview $num."
+        } else {
+            $reason=if ($num -eq 3) {'approvalRequired'} else {'invalidReceipt'}
+            Assert-Mcp ($r.isError -and $v.reason -ceq $reason) "Unexpected preview result for $num."
+        }
+        Assert-Mcp (($r|ConvertTo-Json -Depth 12) -notmatch 'private-') "Preview $num leaked a private field."
+    }
+    foreach ($num in 0..13) {
+        $request=$externalArgs.Clone(); $request.requestId=Get-ExternalId ('{0:D2}' -f $num)
+        $r=Invoke-McpTestTool $server rdp_submit_external $request
+        $v=$r.structuredContent
+        if ($num -lt 3) {
+            Assert-Mcp (!$r.isError -and $v.id -ceq $request.requestId -and $v.state -ceq ('running','queued','passed')[$num] -and
+                !$v.managed -and $v.interactive -and !$v.autoApproved -and ($num -ne 1 -or $null -eq $v.session)) "Wrong external receipt $num."
+        } else {
+            $reason=switch ($num) {
+                3 {'approvalRequired'} 4 {'approvalExpired'} 5 {'bindingChanged'}
+                12 {'externalSessionChanged'} 13 {'externalRegistrationChanged'} default {'invalidReceipt'}
+            }
+            Assert-Mcp ($r.isError -and $v.reason -ceq $reason) "Unexpected external receipt for $num."
+        }
+        Assert-Mcp (($r|ConvertTo-Json -Depth 12) -notmatch 'private-') "External submit $num leaked a private field."
+    }
+    $r=Invoke-McpTestTool $server rdp_wait @{jobId=$externalArgs.requestId;until='started';waitSeconds=1}
+    $v=$r.structuredContent
+    Assert-Mcp (!$r.isError -and $v.state -ceq 'running' -and $v.session -eq 4 -and $v.project -ceq 'demo' -and
+        $v.suite -ceq 'manual' -and $v.snapshot -ceq ('a'*64) -and $v.interactive -and !$v.managed -and
+        $v.workerPowerShell -ceq '7.6.11' -and ($r|ConvertTo-Json -Depth 12) -notmatch 'private-') 'Missing or unsafe external start metadata.'
+    'PASS external candidates, preflight, read-only authorization preview, bound submission and start metadata'
+
+    foreach ($num in @(0..4)+@(10..21)) {
+        $request=$pair.Clone(); $request.requestId=Get-RunId ('{0:D2}' -f $num)
+        $r=Invoke-McpTestTool $server rdp_compare $request
+        $v=$r.structuredContent
+        if ($num -lt 3) {
+            Assert-Mcp (!$r.isError -and $v.id -ceq $request.requestId -and $v.state -ceq ('queued','passed','testFailed')[$num] -and
+                $v.comparison -and !$v.legacy -and $null -eq $v.snapshot -and $v.items.Count -eq 3 -and
+                $v.items[0].mode -ceq 'probe' -and $v.items[1].project -ceq 'demo' -and $v.items[1].snapshot -ceq ('a'*64) -and
+                $v.items[2].project -ceq 'other' -and $v.items[2].snapshot -ceq ('b'*64)) "Wrong comparison receipt $num."
+        } else {
+            $reason=switch ($num) { 3 {'approvalRequired'} 4 {'requestConflict'} default {'invalidReceipt'} }
+            Assert-Mcp ($r.isError -and $v.reason -ceq $reason) "Unexpected comparison receipt for $num."
+        }
+        Assert-Mcp (($r|ConvertTo-Json -Depth 12) -notmatch 'private-') "Comparison $num leaked a private field."
+    }
+    $r=Invoke-McpTestTool $server rdp_wait @{jobId=(Get-RunId '02');waitSeconds=1}
+    $v=$r.structuredContent
+    Assert-Mcp (!$r.isError -and $v.comparison -and $v.state -ceq 'testFailed' -and
+        $v.items[1].exitCode -eq 19 -and $v.items[2].state -ceq 'passed') 'Comparison wait lost child results.'
+    'PASS registered comparisons with one implicit probe, pinned projects and snapshots and separate child results'
 
     $result = Invoke-McpTestTool $server rdp_projects
     Assert-Mcp ($result.structuredContent.projects -is [array] -and !$result.structuredContent.projects.Count) 'Empty projects changed shape.'

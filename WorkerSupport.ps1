@@ -188,7 +188,8 @@ function Assert-RdpRunReady($Context) {
     Assert-RdpRunPending $Context
     try { $live = Assert-RdpLiveDesktop $Context.Request $Context.JobId $Context.Identity $Context.SubmitterSid }
     catch {
-        $Context.Result.reason = if ($_.Exception.Data['rdpReason']) { $_.Exception.Data['rdpReason'] } else { 'sessionUnavailable' }
+        $Context.Result.reason = if ($_.Exception.Data['rdpReason']) { $_.Exception.Data['rdpReason'] }
+            elseif ($Context.Request.PSObject.Properties['externalLogon']) { 'externalSessionChanged' } else { 'sessionUnavailable' }
         throw
     }
     if ($Context.Request.managed) {
@@ -432,6 +433,10 @@ function Resolve-RdpBoundSuite {
     param($Context, $Config)
     $request = $Context.Request
     $suite = Resolve-RdpSuite -Config $Config -Project $request.project -Suite $request.suite -SubmitterSid $Context.SubmitterSid -Overrides $request.overrides
+    if ($request.PSObject.Properties['externalLogon'] -and !(Test-RdpExternalRegistration $request $suite)) {
+        $Context.Result.reason='externalRegistrationChanged'
+        throw 'The external test registration changed before execution.'
+    }
     if ($suite.Snapshot -cne $request.snapshot) { throw 'The installed snapshot differs from the submitted snapshot. Submit a new job.' }
     $requirements = Get-RdpRequirements $suite
     if ($requirements.requiresAdministrator) {
@@ -929,6 +934,12 @@ function Invoke-RdpWorker {
             }
         }
         foreach ($field in @('mode','originSessionId','project','suite','snapshot')) { $result[$field] = $request.$field }
+        if ($request.PSObject.Properties['externalLogon'] -or $request.PSObject.Properties['externalRegistration']) {
+            $result.reason='externalSessionChanged'
+            Assert-RdpExternalBinding $request $submission.Sid
+            $result.externalLogon=$request.externalLogon
+            $result.reason=$null
+        }
         $requestedAt = ConvertTo-RdpTime $request.requestedAt
         $result.requestedAt = $requestedAt.ToString('o')
         Assert-RdpDispatchOpen $submission $requestedAt

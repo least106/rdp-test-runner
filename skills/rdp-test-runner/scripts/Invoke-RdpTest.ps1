@@ -1,12 +1,14 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumeQueue','allowHandoff','run','group','submitGroup','compare','resume','status','observe','view','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','preflight','preview','authorizeExternal','submitExternal','refresh','queue','resources','pause','resumeQueue','allowHandoff','run','group','submitGroup','compare','compareSuites','resume','status','observe','view','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
     [string]$InstallRoot = $env:RDP_TEST_RUNNER_HOME,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Project,
     [ValidateNotNullOrEmpty()][string]$Manifest,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Suite,
     [ValidateNotNullOrEmpty()][string]$Suites,
+    [ValidateNotNullOrEmpty()][string]$Runs,
+    [ValidateNotNullOrEmpty()][string]$Snapshot,
     [ValidateNotNullOrEmpty()][string]$PrebuiltSnapshot,
     [ValidateNotNullOrEmpty()][string]$OnDemandSnapshot,
     [ValidateRange(5,1800)][int]$BudgetSeconds,
@@ -116,6 +118,56 @@ function Wait-RdpReceipt {
 try {
     # Forward a closed argument list. Even a suite allowing the current RDP must use another session.
     $options = @($Action.ToLowerInvariant())
+    if ($Action -in 'preflight','preview','authorizeExternal','submitExternal','compareSuites') {
+        if ($PSVersionTable.PSVersion -lt [version]'7.6' -or $PSVersionTable.PSVersion.Major -ne 7 -or ![Environment]::Is64BitProcess) {
+            throw 'Use 64-bit PowerShell 7.6 or later in the 7.x series.'
+        }
+        $keys=@('Action','InstallRoot')
+        if ($Action -eq 'preview') {
+            $keys+='JobId'
+            if (!$JobId -or $JobId -ceq ('0'*32)) { throw 'Provide a job ID.' }
+            $options+=$JobId
+        } elseif ($Action -eq 'compareSuites') {
+            $keys+=@('Runs','BudgetSeconds','RequestId')
+            $entries=$Runs.Split(',')
+            if (!$BudgetSeconds -or $entries.Count -notin (2..7)) { throw 'Use 2 to 7 registered runs and a shared budget.' }
+            foreach ($item in $entries) {
+                if ($item -cnotmatch '\A(?:[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}:){2}[a-f0-9]{64}\z') { throw 'Invalid registered run.' }
+            }
+            $options+=@('--runs',$Runs,'--budget-seconds',"$BudgetSeconds")
+        } else {
+            $keys+=@('Project','Suite','SessionId')
+            if (!$Project -or !$Suite -or !$SessionId) { throw 'Specify a registered project, suite and dedicated external RDP session.' }
+            $options+=@('--project',$Project,'--suite',$Suite,'--session',"$SessionId")
+            if ($Action -ne 'preflight') {
+                $keys+=@('Snapshot','RequestId')
+                if ($Snapshot -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Use the exact snapshot from preflight.' }
+                $options+=@('--snapshot',$Snapshot)
+            }
+            if ($Action -eq 'authorizeExternal') {
+                $keys+=@('CleanupPaths','CleanupDescription')
+                if ($CleanupPaths) { $options+=@('--cleanup-paths',$CleanupPaths) }
+                if ($CleanupDescription) { $options+=@('--cleanup-description',$CleanupDescription) }
+            }
+        }
+        if ('RequestId' -in $keys) {
+            if (!$RequestId -or $RequestId -ceq ('0'*32)) { throw 'Use a nonempty request ID.' }
+            $options+=@('--request-id',$RequestId)
+        }
+        foreach ($key in $PSBoundParameters.Keys) {
+            if ($key -notin $keys) { throw "Unsupported parameter for $Action." }
+        }
+        if (!$InstallRoot) { $InstallRoot=Join-Path $env:LOCALAPPDATA 'RdpTestRunner' }
+        $core=Join-Path $InstallRoot 'RdpCore.dll'
+        if ($InstallRoot -notmatch '^[A-Za-z]:[\\/]' -or ![IO.File]::Exists("$InstallRoot\runner.json") -or
+            ![IO.File]::Exists($core) -or [Reflection.AssemblyName]::GetAssemblyName($core).Version -lt [version]'0.3.17.0') {
+            throw "Update the runner to v0.3.17 or later for -Action $Action."
+        }
+        if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false) }
+        & "$InstallRoot\rdp-test.ps1" @options
+        exit $LASTEXITCODE
+    }
+    if ($Snapshot -or $Runs) { throw 'Unexpected submission fields.' }
     $comparison = $PSBoundParameters.ContainsKey('PrebuiltSnapshot') -or $PSBoundParameters.ContainsKey('OnDemandSnapshot')
     if ($Action -eq 'refresh' -and !$Manifest) { throw 'Refresh requires -Manifest and -Suite for an approved project.' }
     if ($Action -in 'group','submitGroup','compare') {
@@ -309,7 +361,7 @@ try {
     }
     # Hidden pwsh may default to an OEM code page. Window titles and exit
     # receipts can contain localized names, even when no image is requested.
-    if ($Action -in 'observe','view','group','submitGroup','compare','status','wait' -and $PSEdition -eq 'Core') {
+    if ($Action -in 'sessions','observe','view','group','submitGroup','compare','status','wait' -and $PSEdition -eq 'Core') {
         if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
     }
     # Never direct a chat-only workflow at an installation with a desktop preview.

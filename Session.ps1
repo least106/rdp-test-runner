@@ -16,7 +16,7 @@ function Initialize-IsolatedTestSessionApi {
         $clock=[Diagnostics.Stopwatch]::StartNew()
         while ($true) {
             if ([IO.File]::GetAttributes($dll) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked RdpCore.dll.' }
-            if ([Reflection.AssemblyName]::GetAssemblyName($dll).Version -eq [version]'0.3.16.0') { break }
+            if ([Reflection.AssemblyName]::GetAssemblyName($dll).Version -eq [version]'0.3.17.0') { break }
             if ($clock.ElapsedMilliseconds -ge 1500) { throw 'Unexpected RdpCore.dll. Check the installed runner.' }
             Start-Sleep -Milliseconds 50
         }
@@ -187,6 +187,7 @@ function Assert-RdpLiveDesktop {
     $rows = @(Get-IsolatedTestSessions)
     $live = Select-IsolatedTestSession -Sessions $rows -OriginSessionId $Request.originSessionId -ConsoleSessionId (Get-IsolatedConsoleSessionId) -SessionId $Request.targetSessionId -User $Request.targetUserSid -AllowCurrent:$Request.allowCurrent
     if ($live.Account -ne $Request.targetAccount) { throw 'The live RDP account differs from the request.' }
+    if ($Request.PSObject.Properties['externalLogon']) { Assert-RdpExternalLogon $Request $SubmitterSid }
     try {
         $name = Get-RdpInputDesktop
         if ($name -ine 'Default') { throw "Input desktop is '$name'. The dedicated session must be on Default." }
@@ -200,4 +201,33 @@ function Assert-RdpLiveDesktop {
 function Get-RdpInputDesktop {
     Initialize-IsolatedTestSessionApi
     [RdpTest.TestSessionApi]::InputDesktop()
+}
+
+# A WTS session number can be reused, even by the same user. The logon
+# stamp identifies one login, independently of the application's PID.
+function Assert-RdpExternalBinding($Request,[string]$SubmitterSid) {
+    if ($Request.mode -cne 'run' -or $Request.targetUserSid -isnot [string] -or $Request.targetUserSid -cne $SubmitterSid -or
+        !(Test-IsolatedInteger $Request.originSessionId) -or $Request.originSessionId -le 0 -or
+        !(Test-IsolatedInteger $Request.targetSessionId) -or $Request.targetSessionId -le 0 -or
+        $Request.originSessionId -eq $Request.targetSessionId -or
+        $Request.interactive -isnot [bool] -or !$Request.interactive -or
+        $Request.managed -isnot [bool] -or $Request.managed -or $Request.ownerToken -or
+        $Request.allowCurrent -isnot [bool] -or $Request.allowCurrent -or
+        $Request.requireAutoApproval -isnot [bool] -or $Request.requireAutoApproval -or $null -ne $Request.approvalId -or
+        $Request.externalLogon -isnot [string] -or $Request.externalLogon -cnotmatch '\A[1-9][0-9]{0,18}\z') {
+        throw 'Invalid external RDP binding.'
+    }
+}
+
+function Assert-RdpExternalLogon($Request,[string]$SubmitterSid) {
+    Assert-RdpExternalBinding $Request $SubmitterSid
+    if ($Request.externalLogon -cne [string](Get-RdpLogonTime $Request.targetSessionId)) {
+        throw 'The selected external RDP logon is no longer valid.'
+    }
+}
+
+function Test-RdpExternalRegistration($Request,$Suite) {
+    # Re-registering identical files still changes the authorized deployment.
+    return ($Request.externalRegistration -is [string] -and $Request.externalRegistration -cmatch '\A[a-f0-9]{32}\z' -and
+        $Request.externalRegistration -cne ('0'*32) -and $Request.externalRegistration -ceq $Suite.RegistrationId)
 }

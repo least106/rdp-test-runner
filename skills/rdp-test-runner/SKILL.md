@@ -7,7 +7,7 @@ description: "在 Windows 后台排队运行 GUI 测试，隔离工作桌面的�
 
 只从用户的工作会话调度。用本 Skill 目录中的 `scripts/Invoke-RdpTest.ps1`，下文以 `$entry` 表示它的绝对路径。保留项目的静音设置，禁止在工作桌面直接启动测试、点击、切换焦点或播放声音。
 
-如果已配置本地 MCP，可用 `rdp_projects`、`rdp_inspect` 和 `rdp_queue` 查看项目、权限和排位。仅在已明确要求测试、`recommendedMode=auto` 且 `autoApproval.approved=true` 时用 `rdp_submit` 提交。先保存新生成的 32 位小写十六进制 `requestId`。用同一 ID 调用 `rdp_status` 或 `rdp_wait`，收到 `waitExpired` 继续等待原任务。中断后先查原 ID，不自动换 ID、切换入口或放宽授权。仅经用户明确同意后用 `rdp_cancel` 取消指定任务。MCP 返回精简回执，终态和产物仍按下文核对。人工协作、授权和退出流程继续使用原入口。
+如果已配置本地 MCP，可用 `rdp_projects`、`rdp_inspect` 和 `rdp_queue` 查看项目、权限和排位。仅在已明确要求测试、`recommendedMode=auto` 且 `autoApproval.approved=true` 时用 `rdp_submit` 提交。先保存新生成的 32 位小写十六进制 `requestId`。用同一 ID 调用 `rdp_status` 或 `rdp_wait`，收到 `waitExpired` 继续等待原任务。中断后先查原 ID，不自动换 ID、切换入口或放宽授权。仅经用户明确同意后用 `rdp_cancel` 取消指定任务。MCP 返回精简回执，终态和产物仍按下文核对。外部会话按下节单独核对。授权和退出流程使用本机入口。
 
 下文 `$shell` 优先使用为所有用户安装的 64 位 PowerShell 7.6+（7.x），实际执行版本以回执 `workerPowerShell` 为准。使用已核对的绝对路径，不依据 PATH、项目目录或项目输出选择解释器。仅在用户明确选择兼容模式时使用 Windows PowerShell 5.1。MCP 和同组测试用 PowerShell 7。
 
@@ -16,6 +16,13 @@ $shell = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PowerShell\7\
 $version = (Get-Item -LiteralPath $shell -ErrorAction Stop).VersionInfo
 if ($version.FileMajorPart -ne 7 -or $version.FileMinorPart -lt 6) { throw 'Install PowerShell 7.6 or later in the 7.x series.' }
 ~~~
+
+## 手动连接的专用 RDP（MCP v0.3.17+）
+
+1. 只读调用 `rdp_sessions` 和 `rdp_preflight(project, suite, sessionId)`。核实用户指定的专用会话、登记的入口、快照及权限。不能因自动桌面忙就借用外部连接。
+2. 仅在用户明确同意本次用例使用该会话、已准备好时，保存新的请求 ID，通过本机入口运行 `& $entry -Action authorizeExternal -SessionId $sessionId -Project $project -Suite $suite -Snapshot $snapshot -RequestId $id`。交互用例需要退出提醒时按下文在此步绑定用途和目标。此授权只用于本次普通权限入队，不包含启动或退出 UAC。
+3. 调用 `rdp_preview(jobId)`，逐项比对快照、会话、用例和退出清单。仅在 `canSubmit=true` 时，5 分钟内按原值调用 `rdp_submit_external(project, suite, sessionId, snapshot, requestId)`。已提交可正常排队。过期或绑定改变时停止，不自动续期。中断先查原 ID。
+4. 用 `rdp_wait(jobId, until="started")` 核对实际会话、项目、用例和快照，等待终态后按原流程核对产物。外部任务不使用查看器或截图，启动和结束管理员程序仍须分别征求本人同意。
 
 ## 只读查看测试
 
@@ -130,7 +137,11 @@ v0.3.6 支持[更新排队](references/setup.md#升级执行器)。仅在用户�
 
 ## 同组连续测试
 
-同一快照的登记用例用通用分组，需要两份快照的 FrameRai 旧入口用专用对照。不要为分组切换到手动 RDP、修改授权或传入覆盖参数。
+同一登记项目的一份快照用分组，跨项目或版本用通用对照。不要为分组切换到手动 RDP、修改授权或传入覆盖参数。
+
+### 通用对照（MCP v0.3.17+）
+
+先按顺序逐项 `rdp_inspect`，核对均为已获自动授权的普通用例。不同版本需已有各自的项目登记名。保存组 ID，调用 `rdp_compare(runs, budgetSeconds, requestId)`，传入 2 至 7 个 `{project, suite, snapshot}`，快照用完整的 64 位小写十六进制值。可重复，自动在首项前探测一次。总预算 5 至 1800 秒。按 `items` 逐项核对任务 ID、项目、用例、快照、退出码和项目产物。不要从执行器通过与否推断业务指标。旧入口参数不能与 `runs` 混用。
 
 ### 已登记用例
 

@@ -110,19 +110,35 @@ function Wait-RdpGroupAdmission($Config,$Identity,$Inbox,$Id,$Intent,$Process,$W
     throw 'Group admission still pending. Query the original request ID.'
 }
 
+function Get-RdpGroupGrantKey($Item) {
+    # Keep the existing key for single-project groups. A comparison can use
+    # the same suite name in multiple projects, each with its own grant.
+    if ($Item.snapshot) { return "$($Item.project):$($Item.suite):$($Item.snapshot)" }
+    $Item.suite
+}
+
 function Resolve-RdpGroupPlan($Config,$Identity,$Project,$Items) {
     $grants=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     $empty=[pscustomobject]@{}
     $snapshot=$null
     foreach ($item in $Items) {
-        if ($item.mode -ceq 'probe' -or $grants.ContainsKey($item.suite)) { continue }
-        $suite=Resolve-RdpSuite $Config $Project $item.suite $Identity.UserSid $empty
-        $needs=Get-RdpRequirements $suite
-        $check=Get-RdpAutoApproval $Config $Project $item.suite $Identity.UserSid $suite $needs $empty
+        if ($item.mode -ceq 'probe') { continue }
+        $key=Get-RdpGroupGrantKey $item
+        if ($grants.ContainsKey($key)) { continue }
+        $target=$item.project ?? $Project
+        try {
+            $suite=Resolve-RdpSuite $Config $target $item.suite $Identity.UserSid $empty
+            $needs=Get-RdpRequirements $suite
+            $check=Get-RdpAutoApproval $Config $target $item.suite $Identity.UserSid $suite $needs $empty
+        } catch {
+            if ($item.snapshot) { throw 'Group approval required.' }
+            throw
+        }
+        $expected=$item.snapshot ?? $snapshot
         if (!$check.approved -or !$check.grantId -or $needs.requiresAdministrator -or $needs.requiresInteraction -or
-            !$suite.Snapshot -or ($snapshot -and $snapshot -cne $suite.Snapshot)) { throw 'Group approval required.' }
-        $snapshot=$suite.Snapshot
-        $grants.Add($item.suite,$check.grantId)
+            !$suite.Snapshot -or ($expected -and $expected -cne $suite.Snapshot)) { throw 'Group approval required.' }
+        if (!$item.snapshot) { $snapshot=$suite.Snapshot }
+        $grants.Add($key,$check.grantId)
     }
     [pscustomobject]@{snapshot=$snapshot;grants=$grants}
 }
@@ -136,27 +152,41 @@ function Assert-RdpGroupTurn($Config,$Identity,$Inbox,$Group) {
 }
 
 function Invoke-RdpGroup($Config,$Identity,$Inbox,[string]$Project,[string]$Suites,[int]$BudgetSeconds,[string]$Id,
-        [switch]$Background,[string]$ExpectedBinding) {
+        [switch]$Background,[string]$ExpectedBinding,[switch]$Comparison) {
     $names=$Suites.Split(',')
     if (![RdpTest.QueueStore]::ValidId($Id) -or $Identity.Elevated -or $Identity.Session -le 0 -or
         $Identity.UserSid -ne $Config.targetSid -or $Config.submitterSids -notcontains $Identity.UserSid -or
         $names.Count -lt 2 -or $names.Count -gt 8 -or $BudgetSeconds -lt 5 -or $BudgetSeconds -gt 1800 -or
         $Project -match '\s' -or $Suites -match '\s') { throw 'Invalid group submission.' }
-    Assert-RdpName $Project
+    if ($Comparison) {
+        if ($Project -or $names.Count -gt 7) { throw 'Invalid group submission.' }
+        $names=@('@probe')+$names
+    } else { Assert-RdpName $Project }
     $items=for ($i=0;$i -lt $names.Count;$i++) {
         $mode='run'
         $name=$names[$i]
         if ($i -eq 0 -and $name -ceq '@probe') { $mode='probe'; $name=$null }
-        else { Assert-RdpName $name }
-        [pscustomobject]@{id=$null;mode=$mode;suite=$name;state='pending';reason=$null
+        elseif ($Comparison) {
+            $parts=$name.Split(':')
+            if ($parts.Count -ne 3 -or $parts[2] -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid group submission.' }
+            Assert-RdpName $parts[0]
+            Assert-RdpName $parts[1]
+            $name=$parts[1]
+        } else { Assert-RdpName $name }
+        $entry=[pscustomobject]@{id=$null;mode=$mode;suite=$name;state='pending';reason=$null
             exitCode=$null;processExitCode=$null;workerPowerShell=$null;dispatched=$false
             session=$null;started=$null;finished=$null;autoApproved=$false}
+        if ($Comparison -and $mode -ceq 'run') {
+            $entry | Add-Member -NotePropertyMembers @{project=$parts[0];snapshot=$parts[2]}
+        }
+        $entry
     }
+    if ($Comparison) { $Project=$items[1].project }
     $path="$Inbox\$Id.group.json"
-    $kind=if ($Background -or $ExpectedBinding) { 'approvedGroup' } else { 'group' }
+    $kind=if ($Comparison) { 'comparisonGroup' } elseif ($Background -or $ExpectedBinding) { 'approvedGroup' } else { 'group' }
     $intent=Get-RdpIntent @($Identity.Session,$kind,$Project,$Suites,$BudgetSeconds)
     $plan=$null
-    if ($kind -ceq 'approvedGroup') {
+    if ($kind -cne 'group') {
         if ([IO.File]::Exists($path)) { return Wait-RdpGroupAdmission $Config $Identity $Inbox $Id $intent }
         foreach ($suffix in 'json','turn.json','intake.json','queue-end.json','cancel','local') {
             if ([IO.File]::Exists("$Inbox\$Id.$suffix")) {
@@ -170,8 +200,9 @@ function Invoke-RdpGroup($Config,$Identity,$Inbox,[string]$Project,[string]$Suit
         $binding=Get-RdpIntent @($intent,$plan.snapshot,$plan.grants)
         if ($ExpectedBinding -and $binding -cne $ExpectedBinding) { throw 'Group approval required.' }
         if ($Background) {
+            $selector=if ($Comparison) { '@compare' } else { $Project }
             return Start-RdpGroupCoordinator $Config $Identity $Inbox $Id $intent 'group-worker' @(
-                $Project,$Suites,$BudgetSeconds,$Id,$binding)
+                $selector,$Suites,$BudgetSeconds,$Id,$binding)
         }
     }
     $gate=Enter-RdpLifecycle
@@ -185,6 +216,7 @@ function Invoke-RdpGroup($Config,$Identity,$Inbox,[string]$Project,[string]$Suit
             exitCode=$null;budgetSeconds=$BudgetSeconds;queuedAt=[DateTimeOffset]::UtcNow.ToString('o')
             started=$null;deadlineUtc=$null;finished=$null;session=$null;items=$items;originSessionId=$Identity.Session
             intent=$intent;owner=(Get-RdpQueueOwner ([Diagnostics.Process]::GetCurrentProcess()))}
+        if ($Comparison) { $group | Add-Member NoteProperty comparison $true }
         Write-RdpJson $path $group
     } finally { Exit-RdpLifecycle $gate }
 
@@ -217,7 +249,8 @@ function Invoke-RdpGroup($Config,$Identity,$Inbox,[string]$Project,[string]$Suit
         $firstFailure=$null
         foreach ($item in $items) {
             $stage='dispatchRejected'
-            $child=New-RdpTurn $Identity ([guid]::NewGuid().ToString('N')) $item.mode $Project $item.suite @()
+            $target=$item.project ?? $Project
+            $child=New-RdpTurn $Identity ([guid]::NewGuid().ToString('N')) $item.mode $target $item.suite @()
             while ($true) {
                 $left=($deadline-[DateTimeOffset]::UtcNow).TotalMilliseconds
                 if ($left -le 0) { throw [TimeoutException]::new('Group budget expired.') }
@@ -243,9 +276,9 @@ function Invoke-RdpGroup($Config,$Identity,$Inbox,[string]$Project,[string]$Suit
                         Write-RdpJson $path $group -Replace
                         $child.request=[pscustomobject]@{version=1;id=$item.id;mode=$item.mode;originSessionId=$Identity.Session
                             targetSessionId=$desktop.session;targetUserSid=$Config.targetSid;targetAccount=$desktop.account
-                            allowCurrent=$false;project=$(if ($run) { $Project });suite=$item.suite
-                            snapshot=$(if ($run) { $group.snapshot });requireAutoApproval=$run
-                            approvalId=$(if ($run) { $grants[$item.suite] });interactive=$false;managed=$true
+                            allowCurrent=$false;project=$(if ($run) { $target });suite=$item.suite
+                            snapshot=$(if ($run) { $item.snapshot ?? $group.snapshot });requireAutoApproval=$run
+                            approvalId=$(if ($run) { $grants[(Get-RdpGroupGrantKey $item)] });interactive=$false;managed=$true
                             ownerToken=$desktop.token;overrides=$empty;intent=$null;requestedAt=$null
                             queuedAt=$child.queuedAt;sequence=$turn.sequence;groupId=$Id;groupDeadlineUtc=$group.deadlineUtc}
                         Publish-RdpTurn $Config $Identity $Inbox $child $task

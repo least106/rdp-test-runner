@@ -66,6 +66,10 @@ For asynchronous submission use [MCP `rdp_group`](mcp.en.md) or switch to `-Acti
 - The 5–1800 second budget starts at admission and includes desktop setup and handoffs. Individual timeouts still apply. At the deadline the worker stops the active step and the group skips remaining steps. Cleanup and result reporting can take a few extra seconds.
 - A test failure allows the comparison to continue. The group returns the first failing test's exit code. An environment failure, authorization change, queue pause or timeout stops further dispatch. Unstarted items are marked `skipped`. Other jobs cannot interleave, though machine load and cache state can still change.
 
+### Compare projects or versions
+
+Use [MCP `rdp_compare`](mcp.en.md) with an ordered list of 2 to 7 approved runs. Specify each registered project, suite and snapshot. Register versions separately, for example as `reader-a` and `reader-b`. A single probe precedes the runs. Repetitions are allowed. Retrieve artifacts by `items[].id` and use the project's own tests to measure accuracy or other application metrics.
+
 ### FrameRai ReimportMonitor
 
 For FrameRai's legacy entry point, [install the adapter once](installation.en.md#framerai-reimportmonitor). Prepare two trusted dynamic scaling snapshots with the same build, media, dependencies and arguments. Add `-PrepareScale` only to the prebuilt variant. Both require scaler reuse, the helper thread, fast seek and pressure sampling. Leave fixed zoom and queue stall injection off. If your staging command changes the global manifest, wait until other tests finish before staging.

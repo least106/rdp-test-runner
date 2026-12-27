@@ -8,7 +8,7 @@ function Get-RdpRunnerFiles {
     'Set-PicPickStartup.ps1','PicPickStartup.cs','Restore-PicPickStartup.cmd','Get-StartupDiagnostics.ps1',
     'Worker.ps1','WorkerSupport.ps1','JobProcess.cs','Observation.cs','JobView.cs','ViewClient.cs','Group.ps1','LegacyGroup.ps1',
     'ProcessActivity.cs','Launch.cs','ExitReview.cs',
-    'Queue.ps1','ExitChoices.ps1','rdp-test.ps1','Register-Project.ps1','Remove-RunnerTask.ps1','probe\Test-Desktop.ps1'
+    'Queue.ps1','External.ps1','ExitChoices.ps1','rdp-test.ps1','Register-Project.ps1','Remove-RunnerTask.ps1','probe\Test-Desktop.ps1'
 }
 
 function Invoke-RdpReceiptIO([scriptblock]$Operation) {
@@ -1021,6 +1021,44 @@ function Get-RdpTerminalStatus($Result, $Request, [string]$SubmitterSid, [string
     return $Result
 }
 
+function Set-RdpRunningStatus($Status, $Started, $Request, [string]$SubmitterSid) {
+    Assert-RdpRecordBinding $Started $Request $SubmitterSid
+    if ($Started.state -cne 'running' -or $null -ne $Started.exitCode) { throw 'Invalid worker start record.' }
+    $Status.state = 'running'
+    $Status.workerPid = $Started.workerPid
+    $Status.activity = Read-RdpActivity $Started $Status.jobDirectory
+
+    # Report the desktop actually validated by this worker at start. Older
+    # receipts without desktop evidence retain their original status shape.
+    $external = $Request.PSObject.Properties['externalLogon']
+    if (!$external -and !$Started.PSObject.Properties['protocol'] -and !$Started.PSObject.Properties['inputDesktop']) { return }
+    Assert-RdpBinding $Request $Started.id $Started $SubmitterSid
+    if (!(Test-IsolatedInteger $Started.originSessionId) -or $Request.allowCurrent -or $Started.originSessionId -eq $Started.session -or
+        !(Test-IsolatedInteger $Started.protocol) -or $Started.protocol -ne 2 -or
+        $Started.inputDesktop -isnot [string] -or $Started.inputDesktop -ine 'Default' -or
+        ($Started.interactive -and $Started.managed)) { throw 'Invalid worker desktop binding.' }
+    if ($external -or $Started.PSObject.Properties['externalLogon']) {
+        # Recovery must still work after a disconnect, without consulting the
+        # current occupant of the same numeric session.
+        Assert-RdpExternalBinding $Request $SubmitterSid
+        if ($Started.externalLogon -isnot [string] -or $Started.externalLogon -cne $Request.externalLogon -or
+            $Started.managed -isnot [bool] -or $Started.interactive -isnot [bool] -or $Started.autoApproved) {
+            throw 'Invalid external worker logon.'
+        }
+    }
+    foreach ($key in 'interactive','managed') {
+        if (!$Started.PSObject.Properties[$key] -or !$Request.PSObject.Properties[$key]) { continue }
+        if ($Started.$key -isnot [bool] -or $Request.$key -isnot [bool] -or $Started.$key -ne $Request.$key) {
+            throw 'Invalid worker interaction mode.'
+        }
+        $Status[$key] = $Started.$key
+    }
+    foreach ($key in 'mode','session','project','suite','snapshot','started','workerPowerShell') {
+        if ($Started.PSObject.Properties[$key]) { $Status[$key] = $Started.$key }
+    }
+    if ($Started.autoApproved -is [bool]) { $Status.autoApproved = $Started.autoApproved }
+}
+
 function Get-RdpStatus($Config, $Request, [string]$Inbox, [string]$SubmitterSid) {
     if ($Request.id -cnotmatch '\A[0-9a-f]{32}\z' -or $Request.targetUserSid -ne $Config.targetSid) { throw 'Invalid job binding.' }
     $dir = Join-Path $Config.stateRoot ('jobs\' + $Request.id)
@@ -1033,11 +1071,7 @@ function Get-RdpStatus($Config, $Request, [string]$Inbox, [string]$SubmitterSid)
     $status = [ordered]@{id=$Request.id;state='queued';exitCode=$null;jobDirectory=$dir}
     if ([IO.File]::Exists($startPath)) {
         $started = Read-RdpJson $startPath
-        Assert-RdpRecordBinding $started $Request $SubmitterSid
-        if ($started.state -cne 'running' -or $null -ne $started.exitCode) { throw 'Invalid worker start record.' }
-        $status.state = 'running'
-        $status.workerPid = $started.workerPid
-        $status.activity = Read-RdpActivity $started $dir
+        Set-RdpRunningStatus $status $started $Request $SubmitterSid
     }
     $receipt = Join-Path $Inbox ($Request.id + '.dispatch.json')
     $inboxPath = Join-Path $Inbox ($Request.id + '.recovered.json')

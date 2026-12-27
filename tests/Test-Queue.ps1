@@ -186,6 +186,49 @@ function Get-RdpTask {
     Require ($rejected.reason -eq 'dispatchRejected' -and !$rejected.dispatched -and $rejected.error -like '*ownership*') 'Ownership change ignored.'
     [IO.File]::Delete("$lab\owner")
     'PASS legacy participant blocks later submissions and changed desktop ownership fails closed'
+    & {
+        function Get-RdpLogonTime([int]$Session) {
+            Require ($Session -eq 3) 'Wrong WTS lookup.'
+            if ($scenario -eq 'unavailable') { throw 'WTS query failed.' }
+            if ($scenario -eq 'before' -or ($scenario -eq 'during' -and $fixture.resolved)) { return 224L }
+            223L
+        }
+        function Get-RdpLiveHost {
+            if ($scenario -eq 'managed' -and $fixture.resolved) { [pscustomobject]@{session=3;token='managed'} }
+        }
+        function Resolve-RdpSuite {
+            $fixture.resolved=$true
+            [pscustomobject]@{Snapshot='stable';RegistrationId=if ($scenario -eq 'registration') {'c'*32} else {'e'*32}}
+        }
+        function Get-RdpRequirements { [pscustomobject]@{requiresAdministrator=$false;requiresInteraction=$true} }
+        $task=[pscustomobject]@{calls=0}
+        $task|Add-Member ScriptMethod RunEx {
+            $this.calls++
+            [pscustomobject]@{InstanceGuid=[guid]::NewGuid()}
+        }
+        foreach ($scenario in 'before','during','managed','unavailable','registration','valid') {
+            $fixture=@{resolved=$false}
+            $id=[guid]::NewGuid().ToString('N')
+            $turn=New-RdpTurn $identity $id 'run' 'sample' 'one' @()
+            $turn.request=[pscustomobject]@{id=$id;mode='run';project='sample';suite='one';snapshot='stable'
+                targetUserSid=$sid;targetAccount='lab\test';originSessionId=1;targetSessionId=3
+                allowCurrent=$false;interactive=$true;managed=$false;requireAutoApproval=$false
+                requestedAt=$null;externalLogon='223';externalRegistration=('e'*32)}
+            Write-RdpJson "$inbox\$id.turn.json" $turn
+            Invoke-RdpDispatch $cfg $identity $inbox $turn $task
+            if ($scenario -eq 'valid') {
+                Require ($task.calls -eq 1 -and (Read-RdpJson "$inbox\$id.json").externalLogon -ceq '223') 'External logon was lost.'
+                [IO.File]::Delete("$inbox\$id.turn.json")
+                continue
+            }
+            $end=Read-RdpJson "$inbox\$id.queue-end.json"
+            $expected=if ($scenario -eq 'registration') { 'externalRegistrationChanged' } else { 'externalSessionChanged' }
+            Require (!$task.calls -and !$end.dispatched -and $end.reason -ceq $expected -and
+                $fixture.resolved -eq ($scenario -in 'during','managed','registration') -and ![IO.File]::Exists("$inbox\$id.json") -and
+                ![IO.File]::Exists("$inbox\$id.turn.json")) "External desktop drift ignored in $scenario."
+        }
+    }
+    'PASS external logon and ownership rechecked before and after queued snapshot validation'
     $lock=[IO.File]::Open("$lab\external.lock",'Open','ReadWrite','None')
     $keys=@(1..4 | ForEach-Object { [guid]::NewGuid().ToString('N') })
     $children=foreach($key in ($keys+@($keys[1]))) {
@@ -221,8 +264,13 @@ function Get-RdpTask {
         $record.id=$slow
         $record.state='running'
         $record.exitCode=$null
+        $record|Add-Member NoteProperty protocol 2
+        $record|Add-Member NoteProperty inputDesktop 'Default'
+        $record|Add-Member NoteProperty managed $false
+        $record|Add-Member NoteProperty interactive $false
         Write-RdpJson "$dir\started.json" $record
-        $null=Receive-Receipt $onStart 0 'running'
+        $seen=Receive-Receipt $onStart 0 'running'
+        Require ($seen.session -eq 3 -and $seen.mode -ceq 'probe') 'Verified session missing on start.'
         Require (!$onEnd.process.HasExited) 'Started was reported as finished.'
         $record.state='testFailed'
         $record.exitCode=23

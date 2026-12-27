@@ -29,7 +29,7 @@ try {
     $kit = "$root\portable\rdp-test-runner"
     $entry = "$kit\scripts\Invoke-RdpTest.ps1"
     $all = @(Get-ChildItem -LiteralPath "$root\portable" -Recurse -File -Force)
-    Require ($all.Count -eq 50) 'Unexpected kit size.'
+    Require ($all.Count -eq 51 -and (Test-Path "$kit\scripts\runner\External.ps1")) 'Unexpected kit size.'
     foreach ($file in 'StartupObservation.cs','StartupManager.cs','StartupFilter.cs','Set-PicPickStartup.ps1',
         'Restore-PicPickStartup.cmd','PicPickStartup.cs','Get-StartupDiagnostics.ps1','Viewer.cs','Set-DesktopIdle.ps1',
         'Dispatch.cs','Launch.cs','Queue.ps1','Set-AutoApproval.ps1','Install-Runner.ps1','ExitReview.cs',
@@ -230,6 +230,10 @@ exit 0
     $queuedGroup[1]='submitGroup'
     $detail=Call-Entry $queuedGroup 1
     Require ($detail -like '*Update the runner to v0.3.16*') 'Async groups reached an incompatible runner.'
+    $external=@('-Project','example','-Suite','smoke','-SessionId','3')
+    $pinned=$external+@('-Snapshot',('c'*64),'-RequestId',$id)
+    $detail=Call-Entry (@('-Action','submitExternal')+$pinned) 1
+    Require ($detail -like '*Update the runner to v0.3.17*') 'External request reached an old runner.'
     $reply=Call-Entry $view 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "view $id") 'Viewer changed the job ID or leaked options.'
     'PASS opening the viewer forwards only the original ID to a compatible runner'
@@ -245,6 +249,16 @@ exit 0
     $null=Call-Entry ($queuedGroup+@('-SessionId','2')) 1
     $null=Call-Entry ($queuedGroup+$prebuilt+$onDemand) 1
     'PASS async groups require the current runner and exclude comparison and desktop overrides'
+    $submit=@('-Action','submitExternal')+$pinned
+    $reply=Call-Entry $submit 0|ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "submitexternal --project example --suite smoke --session 3 --snapshot $('c'*64) --request-id $id") 'External binding changed.'
+    foreach ($extra in @('-RequireAutoApproval'),@('-CleanupPaths','scope.exe'),@('-WaitSeconds','5'),@('-Mode','auto')) {
+        $null=Call-Entry ($submit+$extra) 1
+    }
+    $null=Call-Entry (@('-Action','preflight')+$pinned) 1
+    $null=Call-Entry (@('-Action','preview','-JobId',$id,'-SessionId','3')) 1
+    $null=Call-Entry ($run+@('-Snapshot',('c'*64))) 1
+    'PASS external controls reject authority changes, mixed arguments and managed fallback'
     [IO.File]::Delete("$runner\called")
     $limit=@('-BudgetSeconds','1200')
     foreach ($tokens in @(

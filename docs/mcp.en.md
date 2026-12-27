@@ -2,11 +2,11 @@
 
 [Home](../README.en.md) · [Permissions and consent](security.en.md) · [中文](mcp.md)
 
-Codex talks to the local runner over standard input and output (stdio). MCP and the CLI share one queue and the same job IDs. MCP submits preapproved standard-user suites and [separately approved FrameRai comparisons](#framerai-reimportmonitor) on managed desktops. Use the existing workflow for manual RDP sessions, administrator apps and UAC.
+Codex talks to the local runner over standard input and output (stdio). MCP and the CLI share one queue and the same job IDs. Managed desktops support preapproved standard-user suites and [cross-project comparisons](#cross-project-comparisons). A [dedicated external RDP session](#use-an-external-rdp-session) requires local approval for each run. MCP cannot grant permissions or request UAC.
 
 ## Setup
 
-[Install or upgrade both the Skill and runner to v0.3.16](installation.en.md), then start a new chat. For ordinary suites, [register a project](usage.en.md#register-your-own-suite) first. Adding the server grants no test permissions.
+[Install or upgrade both the Skill and runner to v0.3.17](installation.en.md), then start a new chat. For ordinary suites, [register a project](usage.en.md#register-your-own-suite) first. Adding the server grants no test permissions.
 
 Run Codex without elevation and add this section to `~/.codex/config.toml`. Replace `C:\CodexHome` with the full path to your Codex home directory, normally `%USERPROFILE%\.codex`. Use 64-bit PowerShell 7.6 or a later 7.x release. See [Codex MCP configuration](https://developers.openai.com/codex/mcp/) for more options.
 
@@ -30,7 +30,7 @@ approval_mode = "prompt"
 
 > Use MCP to list projects and inspect `my-app` / `smoke`. Run it only if preapproved. Save its ID and wait for completion.
 
-Submit only if `recommendedMode=auto` and `autoApproval.approved=true`. If approval is missing or changes, stop and report the reason. Never grant approval automatically.
+For standard suites on a managed desktop, submit only if `recommendedMode=auto` and `autoApproval.approved=true`. If approval is missing or changes, stop and report the reason. Never grant approval automatically.
 
 | Tool | Usage |
 | --- | --- |
@@ -39,7 +39,11 @@ Submit only if `recommendedMode=auto` and `autoApproval.approved=true`. If appro
 | `rdp_queue()` | View the current queue. |
 | `rdp_submit(project, suite, requestId)` | Equivalent to `run -RequireAutoApproval -WaitSeconds 0`. Returns without waiting for completion. |
 | `rdp_group(project, suites, budgetSeconds, requestId)` | Queue approved suites on one snapshot and return one group ID. |
-| `rdp_compare(prebuiltSnapshot, onDemandSnapshot, budgetSeconds, requestId)` | Queue an approved FrameRai comparison and use the original ID to check progress or wait. |
+| `rdp_compare(runs, budgetSeconds, requestId)` | Probe once and run approved comparisons in order. Also accepts [legacy FrameRai arguments](#framerai-reimportmonitor). |
+| `rdp_sessions()` | List candidate session IDs for the user to choose a dedicated RDP desktop. |
+| `rdp_preflight(project, suite, sessionId)` | Check the external session, requirements and snapshot without joining the queue. |
+| `rdp_preview(jobId)` | Read the local authorization for one external run. |
+| `rdp_submit_external(project, suite, sessionId, snapshot, requestId)` | Queue one locally authorized interactive run in the specified external session. |
 | `rdp_status(jobId)` | Check status and any available estimates. |
 | `rdp_observe(jobId, screenshot?)` | Inspect a running job's foreground and visible windows. Only an explicit `true` requests a single image. |
 | `rdp_view(jobId)` | Open or reuse a local read-only viewer only at the user's explicit request. The reply contains no images. |
@@ -47,6 +51,8 @@ Submit only if `recommendedMode=auto` and `autoApproval.approved=true`. If appro
 | `rdp_cancel(jobId)` | Can interrupt a running test. Verify the exact job and your right to cancel it, ask the user to confirm, then check status after requesting cancellation. |
 
 Generate and save a new `requestId` for each new test. Use `[guid]::NewGuid().ToString('N')` for 32 lowercase hexadecimal characters. The same value is the `jobId`. If the reply is lost, look up that ID first. If a retry is necessary, reuse the ID and original request to avoid a second run.
+
+Call `rdp_wait` with `until="started"`. For a single `running` job, verify the worker's `session`, `project`, `suite`, `snapshot`, `interactive`, `managed` and, when available, `workerPowerShell`. A requested session ID on a queued job does not prove that it started. If the job has already finished, check the final result.
 
 **One snapshot, multiple workloads.** Check each suite's snapshot and approval with `rdp_inspect`. Pass `rdp_group` a JSON array of 2–8 registered names. Repeats are allowed. An optional first `@probe` counts toward the limit. Both workloads in this example need prior approval.
 
@@ -67,9 +73,38 @@ Tools return filtered results as both `structuredContent` and JSON text, omittin
 - `approvalRequired` means approval is missing. Stop submitting and check permissions.
 - `isError=false` means the tool returned a result. A successful test requires `state=passed` with `exitCode=0`. For `rdp_submit` jobs, verify `managed=true` and `autoApproved=true`. [Check the local result](usage.en.md#retrieve-results) and expected artifacts using the original ID.
 
+## Cross-project comparisons
+
+When the user requests a comparison, prefer `rdp_compare` with `runs`. Check each suite's approval with `rdp_inspect` and replace the sample digests with the registered 64-character lowercase hexadecimal `snapshot` values. To compare two builds, register each under a distinct project name.
+
+~~~json
+{
+  "runs": [
+    {"project":"app-a","suite":"scan","snapshot":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    {"project":"app-b","suite":"scan","snapshot":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+  ],
+  "budgetSeconds":300,
+  "requestId":"07d8085bed854eba9a6b08ac114210fb"
+}
+~~~
+
+Supply 2–7 runs. Repeats are allowed. An automatic probe precedes the runs. One queue position, managed desktop and 5–1800 second budget cover the entire group. Omit `@probe`, paths and overrides. The group reports `comparison=true` and `snapshot=null`. Check each run's project, suite, snapshot and result in `items`. The runner rechecks the snapshot and approval before each dispatch.
+
+## Use an external RDP session
+
+1. Call `rdp_sessions` and ask the user to identify the dedicated test connection. Use `rdp_preflight` to verify an active, separate external RDP session under the same account. Review `requirements`, `snapshot` and any `cleanupApp`. Use only standard-user `asInvoker` applications or manually reviewed scripts that require interaction. Administrator and `uiAccess` suites are rejected.
+2. Explain the project, suite, snapshot, session and purpose. **Only after explicit consent for this run**, run the following local command without elevation from the submitting session. Supply the verified values and your fresh `$requestId`. For a custom installation, pass the same `-InstallRoot` as MCP.
+
+~~~powershell
+& "$HOME\.codex\skills\rdp-test-runner\scripts\Invoke-RdpTest.ps1" -Action authorizeExternal -Project $project -Suite $suite -SessionId $sessionId -Snapshot $snapshot -RequestId $requestId
+~~~
+
+3. Pass that ID as `jobId` to `rdp_preview`. Check `expiresAt`, `cleanupApps` and all bound values. Only when `phase=authorized` and `canSubmit=true`, call `rdp_submit_external` with the original values. The one-use approval allows five minutes to submit. For `submitted`, check the original ID. If approval expires, the logon or registration changes, or the session becomes unavailable, stop and verify with the user again. Never switch desktops automatically.
+4. The job shares the normal queue. Verify `interactive=true`, `managed=false`, `autoApproved=false` and the actual session with `rdp_wait`. Only the local authorization step accepts `-CleanupDescription` and optional `-CleanupPaths` to register possible exit targets for an interactive suite. Registration grants no exit rights. Administrator launches and exits each require [separate consent](security.en.md#confirm-startup-and-exit-on-the-console).
+
 ## FrameRai ReimportMonitor
 
-Use `rdp_compare` only when the user explicitly requests a comparison and has [approved the snapshot pair and budget cap](installation.en.md#framerai-reimportmonitor). The project is fixed to `framerai`. All four arguments are required. Paths, scripts, session IDs and additional options are rejected.
+The legacy form `rdp_compare(prebuiltSnapshot, onDemandSnapshot, budgetSeconds, requestId)` cannot be combined with `runs`. Use it only when the user explicitly requests a comparison and has [approved the snapshot pair and budget cap](installation.en.md#framerai-reimportmonitor). The project is fixed to `framerai`. All four arguments are required. Paths, scripts, session IDs and additional options are rejected.
 
 - Use distinct nonzero 32-character lowercase hex directory IDs for `prebuiltSnapshot` and `onDemandSnapshot`, in that order. Set `budgetSeconds` to an integer from 30 to 1800 within the approved cap. Generate a fresh group ID for `requestId`.
 - Stop on `approvalRequired`. MCP cannot grant approval. Do not switch entry points to retry.

@@ -737,6 +737,26 @@ function Get-RdpQueueStatus($Config,$Identity,$Inbox,$Id,[switch]$Cancel,[ref]$E
     } finally { Exit-RdpLifecycle $gate }
 }
 
+function Test-RdpDispatchDesktop($Config,$Identity,$Request,$Plan) {
+    try {
+        $Plan.Validate($Identity.Session,$Identity.UserSid,$Config.targetSid)
+        $target=Select-IsolatedTestSession -Sessions @(Get-IsolatedTestSessions) -OriginSessionId $Identity.Session -ConsoleSessionId (Get-IsolatedConsoleSessionId) -SessionId $Request.targetSessionId -User $Config.targetSid
+        $live=Get-RdpLiveHost (Get-RdpHostPath $Config $Identity)
+        $managed=$null -ne $live -and $live.session -eq $target.Id
+        $Plan.CheckOwner($target.Account,$Request.targetAccount,$managed,$live.token,$Request.ownerToken)
+        if ($Request.PSObject.Properties['externalLogon'] -or $Request.PSObject.Properties['externalRegistration']) {
+            Assert-RdpExternalLogon $Request $Identity.UserSid
+        }
+        $managed
+    } catch {
+        if ($Request.PSObject.Properties['externalLogon'] -or $Request.PSObject.Properties['externalRegistration']) {
+            $_.Exception.Data['rdpReason']='externalSessionChanged'
+        }
+        elseif ($Request.managed) { Set-RdpDesktopBlocker $_.Exception $Config $Identity }
+        throw
+    }
+}
+
 function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
     if (!$Timing) { $Timing=[RdpTest.DispatchTiming]::new() }
     $Timing.validationAt=[DateTimeOffset]::UtcNow.ToString('o')
@@ -752,21 +772,17 @@ function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
         AllowCurrent=$request.allowCurrent;Interactive=[bool]$request.interactive;Managed=$request.managed
         RequireApproval=$request.requireAutoApproval
     }
-    $plan.Validate($Identity.Session,$Identity.UserSid,$Config.targetSid)
-    try {
-        $target=Select-IsolatedTestSession -Sessions @(Get-IsolatedTestSessions) -OriginSessionId $Identity.Session -ConsoleSessionId (Get-IsolatedConsoleSessionId) -SessionId $request.targetSessionId -User $Config.targetSid
-        $live=Get-RdpLiveHost (Get-RdpHostPath $Config $Identity)
-        $managed=$null -ne $live -and $live.session -eq $target.Id
-        $plan.CheckOwner($target.Account,$request.targetAccount,$managed,$live.token,$request.ownerToken)
-    } catch {
-        if ($request.managed) { Set-RdpDesktopBlocker $_.Exception $Config $Identity }
-        throw
-    }
+    $managed=Test-RdpDispatchDesktop $Config $Identity $request $plan
     $Timing.sessionMs=$timer.ElapsedMilliseconds
     if ($request.mode -eq 'run') {
         $timer.Restart()
         $suite=Resolve-RdpSuite $Config $request.project $request.suite $Identity.UserSid $request.overrides
         $Timing.snapshotMs=$timer.ElapsedMilliseconds
+        if ($request.PSObject.Properties['externalLogon'] -and !(Test-RdpExternalRegistration $request $suite)) {
+            $failure=[InvalidOperationException]::new('The external test registration changed while queued.')
+            $failure.Data['rdpReason']='externalRegistrationChanged'
+            throw $failure
+        }
         if ($suite.Snapshot -cne $request.snapshot) { throw 'The queued snapshot changed.' }
         $timer.Restart()
         $needs=Get-RdpRequirements $suite
@@ -778,6 +794,12 @@ function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
             $Timing.approvalMs=$timer.ElapsedMilliseconds
             if (!$managed -or !$check.approved -or $check.grantId -cne $request.approvalId) { throw 'Queued approval is no longer valid.' }
         }
+    }
+    if ($request.PSObject.Properties['externalLogon']) {
+        # Recheck after the snapshot read and before publishing the request.
+        $timer.Restart()
+        $null=Test-RdpDispatchDesktop $Config $Identity $request $plan
+        $Timing.sessionMs+=$timer.ElapsedMilliseconds
     }
     $timer.Restart()
     $receipt=$plan.Publish($Inbox,{
@@ -802,7 +824,9 @@ function Invoke-RdpDispatch($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
     try { Publish-RdpTurn $Config $Identity $Inbox $Turn $Task $Timing }
     catch {
         if ([IO.File]::Exists("$Inbox\$($Turn.id).json")) { throw }
-        Stop-RdpTurn $Inbox $Turn 'dispatchRejected' $_.Exception.Message $_.Exception.Data['desktopBlocker']
+        $reason=$_.Exception.Data['rdpReason']
+        if ($reason -cnotin 'externalSessionChanged','externalRegistrationChanged') { $reason='dispatchRejected' }
+        Stop-RdpTurn $Inbox $Turn $reason $_.Exception.Message $_.Exception.Data['desktopBlocker']
     }
 }
 

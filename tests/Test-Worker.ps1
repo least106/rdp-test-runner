@@ -39,6 +39,7 @@ function Get-IsolatedTestSessions {
     if ($blockPoll -and [IO.File]::Exists("$root\jobs\$script:job\stdout.txt")) {
         # Simulate a single slow WTS lookup while the silent fixture finishes.
         $done = "$root\jobs\$script:job\output\finishing"
+        [IO.File]::WriteAllText("$root\jobs\$script:job\output\polling",'')
         $wait = [Diagnostics.Stopwatch]::StartNew()
         while (![IO.File]::Exists($done) -and $wait.ElapsedMilliseconds -lt 6000) { Start-Sleep -Milliseconds 20 }
         Require ([IO.File]::Exists($done)) 'Child did not finish during the WTS lookup.'
@@ -72,7 +73,7 @@ function Resolve-RdpSuite {
         Arguments=@('-NoProfile','-NonInteractive','-File',$fixture,$fixtureState,'{output}\test report.txt')
         Environment=@{FIXTURE_SESSION=[string]$workerSession; FIXTURE_OUT='{output}'; FIXTURE_CANCEL="$root\inbox\$sid\$script:job.cancel"}; Artifacts=@('report.txt')
         IsScript=$true; RequiresAdministrator=$adminFixture; RequiresInteraction=$interactiveFixture
-        Snapshot='v1'; AllowCurrent=$allowCurrent; DesktopProbe=$false}
+        Snapshot='v1'; RegistrationId=('e'*32); AllowCurrent=$allowCurrent; DesktopProbe=$false}
 }
 function New-Submission([hashtable]$Change=@{}) {
     $script:job = [guid]::NewGuid().ToString('N')
@@ -116,7 +117,14 @@ switch ($Mode) {
     disconnect { [IO.File]::WriteAllText((Join-Path $env:RDP_TEST_OUTPUT 'disconnect'),''); Start-Sleep 20 }
     hang { Start-Sleep 20 }
     late { Start-Sleep -Milliseconds 2150 }
-    cancelling { [IO.File]::WriteAllText($env:FIXTURE_CANCEL,''); Start-Sleep -Milliseconds 250 }
+    cancelling {
+        # Race cancellation against this lookup, not against worker startup.
+        $polling = Join-Path $env:RDP_TEST_OUTPUT 'polling'
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while (![IO.File]::Exists($polling) -and $wait.ElapsedMilliseconds -lt 6000) { Start-Sleep -Milliseconds 20 }
+        if (![IO.File]::Exists($polling)) { exit 16 }
+        [IO.File]::WriteAllText($env:FIXTURE_CANCEL,'')
+    }
 }
 if ($Mode -in 'late','cancelling') { [IO.File]::WriteAllText((Join-Path $env:RDP_TEST_OUTPUT 'finishing'),'') }
 exit 0
@@ -146,6 +154,60 @@ exit 0
         $adminFixture = $false; $interactiveFixture = $true
         New-Submission; $r = Run-Submitted 'environmentFailed'
         Require ($r.reason -eq 'interactiveRequired' -and !$r.processExitCode) 'Interactive suite admitted.'
+    }
+    Check 'external jobs require an exact limited same-account logon before a child starts' {
+        $external=@{interactive=$true; managed=$false; requireAutoApproval=$false; externalLogon='134407170000000001'; externalRegistration=('e'*32)}
+        function Get-RdpLogonTime([int]$Session) {
+            Require ($Session -eq $workerSession) 'Wrong synthetic session.'
+            if ($unavailable) { throw 'Missing WTS timestamp.' }
+            if ($changeOnStart -and [IO.File]::Exists("$root\jobs\$script:job\started.json")) { return 134407170000000002L }
+            134407170000000001L
+        }
+        function Get-RdpVisibleApps {}
+        foreach ($bad in @(@{externalLogon=$null},@{externalLogon=134407170000000001L},@{externalLogon='0'},
+                @{externalLogon='134407170000000002'},@{interactive=$false},@{managed=$true},@{ownerToken=('a'*32)},
+                @{requireAutoApproval=$true},@{approvalId=('b'*32)})) {
+            $argsMap=$external.Clone()
+            foreach ($key in $bad.Keys) { $argsMap[$key]=$bad[$key] }
+            New-Submission $argsMap
+            $r=Run-Submitted 'environmentFailed'
+            Require ($r.reason -ceq 'externalSessionChanged' -and ![IO.File]::Exists("$root\jobs\$script:job\started.json")) 'Invalid external identity reached launch.'
+        }
+        $unavailable=$true
+        New-Submission $external
+        $r=Run-Submitted 'environmentFailed'
+        Require ($r.reason -ceq 'externalSessionChanged' -and !$r.processExitCode) 'WTS lookup failure admitted a test.'
+        $unavailable=$false
+        foreach ($registration in $null,('b'*32)) {
+            $mismatch=$external.Clone()
+            $mismatch.externalRegistration=$registration
+            New-Submission $mismatch
+            $r=Run-Submitted 'environmentFailed'
+            Require ($r.reason -ceq 'externalRegistrationChanged' -and ![IO.File]::Exists("$root\jobs\$script:job\started.json")) 'A different registration with the same snapshot ran.'
+        }
+        $changeOnStart=$true
+        New-Submission $external
+        $r=Run-Submitted 'environmentFailed'
+        Require ($r.reason -ceq 'externalSessionChanged' -and [IO.File]::Exists("$root\jobs\$script:job\started.json") -and
+            ![IO.File]::Exists("$root\jobs\$script:job\stdout.txt")) 'Logon was not rechecked at launch.'
+        $changeOnStart=$false
+        New-Submission $external
+        $r=Run-Submitted 'passed'
+        $started=Read-RdpJson "$root\jobs\$script:job\started.json"
+        Require ($started.externalLogon -ceq $external.externalLogon -and $r.externalLogon -ceq $external.externalLogon -and
+            $r.interactive -and !$r.autoApproved -and !$r.managed) 'External logon binding lost.'
+    }
+    Check 'external logon replacement during a run stops the test child' {
+        $fixtureState='hang'
+        function Get-RdpVisibleApps {}
+        function Get-RdpLogonTime {
+            if ([IO.File]::Exists("$root\jobs\$script:job\stdout.txt")) { return 456L }
+            123L
+        }
+        New-Submission @{interactive=$true; managed=$false; requireAutoApproval=$false; externalLogon='123'; externalRegistration=('e'*32)}
+        $r=Run-Submitted 'environmentFailed'
+        Require ($r.reason -ceq 'externalSessionChanged' -and $r.activity.rootTerminationRequested -and
+            $r.processExitCode -eq 1) 'The worker continued after a logon change.'
     }
     Check 'native launch codes and application exit codes use different classifications' {
         $expected = @{740='elevationRequired';1223='userCancelled';5='accessDenied';193='invalidExecutable';2='launchFailed'}
