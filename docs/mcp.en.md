@@ -6,7 +6,7 @@ Codex talks to the local runner over standard input and output (stdio). MCP and 
 
 ## Setup
 
-[Install or upgrade both the Skill and runner to v0.3.17](installation.en.md), then start a new chat. For ordinary suites, [register a project](usage.en.md#register-your-own-suite) first. Adding the server grants no test permissions.
+[Install or upgrade both the Skill and runner to v0.3.18](installation.en.md), then start a new chat. For ordinary suites, [register a project](usage.en.md#register-your-own-suite) first. Adding the server grants no test permissions.
 
 Run Codex without elevation and add this section to `~/.codex/config.toml`. Replace `C:\CodexHome` with the full path to your Codex home directory, normally `%USERPROFILE%\.codex`. Use 64-bit PowerShell 7.6 or a later 7.x release. See [Codex MCP configuration](https://developers.openai.com/codex/mcp/) for more options.
 
@@ -66,6 +66,8 @@ Replace the example ID before submitting. One FIFO ticket covers the group. The 
 
 For ordinary suites, submit and status accept optional `impact` (`background` or `blocking`) and `neededBy` including seconds and a time zone (for example, `2030-05-01T16:00:00+08:00`). Hints affect only the current [estimate](usage.en.md#quiet-time-estimates) and leave queue order unchanged.
 
+If the user specifies urgency, pass `userUrgency` (`urgent` or `normal`) to `rdp_submit`, `rdp_status` or `rdp_wait`. This overrides the prediction for one reply. Reordering requires an explicit user request through the [local priority command](usage.en.md#prioritize-a-waiting-test). Read `prioritized` and `position` with the original ID over MCP.
+
 Tools return filtered results as both `structuredContent` and JSON text, omitting runner accounts, internal paths and grant IDs. Images use a separate [MCP content block](https://modelcontextprotocol.io/specification/2025-11-25/server/tools).
 
 - `waitExpired=true` ends only the current wait. The job can still run. Wait again with the same ID.
@@ -74,6 +76,8 @@ Tools return filtered results as both `structuredContent` and JSON text, omittin
 - `isError=false` means the tool returned a result. A successful test requires `state=passed` with `exitCode=0`. For `rdp_submit` jobs, verify `managed=true` and `autoApproved=true`. [Check the local result](usage.en.md#retrieve-results) and expected artifacts using the original ID.
 
 ## Cross-project comparisons
+
+PowerShell tests need a [review of the exact snapshot](security.en.md#review-a-powershell-script). Check that `rdp_inspect` returns `autoApproval.approved=true` and `scope=scriptSnapshot`. The execution level stays `unknown` for scripts. If a check fails, review the grant and dependencies before proceeding.
 
 When the user requests a comparison, prefer `rdp_compare` with `runs`. Check each suite's approval with `rdp_inspect` and replace the sample digests with the registered 64-character lowercase hexadecimal `snapshot` values. To compare two builds, register each under a distinct project name.
 

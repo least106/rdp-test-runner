@@ -29,7 +29,8 @@ try {
     $kit = "$root\portable\rdp-test-runner"
     $entry = "$kit\scripts\Invoke-RdpTest.ps1"
     $all = @(Get-ChildItem -LiteralPath "$root\portable" -Recurse -File -Force)
-    Require ($all.Count -eq 51 -and (Test-Path "$kit\scripts\runner\External.ps1")) 'Unexpected kit size.'
+    Require ($all.Count -eq 52 -and (Test-Path "$kit\scripts\runner\External.ps1") -and
+        (Test-Path "$kit\scripts\runner\Invoke-ConsoleTest.ps1")) 'Unexpected kit size.'
     foreach ($file in 'StartupObservation.cs','StartupManager.cs','StartupFilter.cs','Set-PicPickStartup.ps1',
         'Restore-PicPickStartup.cmd','PicPickStartup.cs','Get-StartupDiagnostics.ps1','Viewer.cs','Set-DesktopIdle.ps1',
         'Dispatch.cs','Launch.cs','Queue.ps1','Set-AutoApproval.ps1','Install-Runner.ps1','ExitReview.cs',
@@ -118,6 +119,11 @@ exit 0
         @('-Action','status','-JobId',('a'*32),'-Until','started'),
         @('-Action','projects','-WaitSeconds','2'),
         @('-Action','queue','-Impact','blocking'),
+        @('-Action','queue','-UserUrgency','urgent'),
+        @('-Action','prioritize','-JobId',('0'*32)),
+        @('-Action','prioritize','-JobId',('a'*32),'-UserUrgency','urgent'),
+        @('-Action','prioritize','-JobId',('a'*32),'-SessionId','3'),
+        @('-Action','wait','-JobId',('a'*32),'-Until','reminder','-UserUrgency','urgent'),
         @('-Action','cancel','-JobId',('a'*32),'-NeededBy','2030-01-01T12:00:00Z'),
         @('-Action','review','-JobId',('a'*32),'-Impact','background'),
         @('-Action','release','-ExistingOnly'),
@@ -182,6 +188,8 @@ exit 0
     Require (($reply.tokens -join ' ') -ceq "status $id") 'Status ID changed.'
     $reply=ConvertFrom-RdpJson (Call-Entry @('-Action','status','-JobId',$id,'-Impact','Blocking','-NeededBy','2030-01-01T12:00:00+08:00') 17)
     Require (($reply.tokens -join ' ') -ceq "status $id --impact blocking --needed-by 2030-01-01T12:00:00+08:00") 'Status hints'
+    $reply=ConvertFrom-RdpJson (Call-Entry @('-Action','status','-JobId',$id,'-Impact','background','-UserUrgency','Urgent') 17)
+    Require (($reply.tokens -join ' ') -ceq "status $id --impact background --user-urgency urgent") 'Explicit user urgency lost'
     'PASS timing hints reach a specific job but never a queue mutation or cleanup decision'
     $invalid = Call-Entry @('-Action','wait','-JobId',$id) 1
     Require ($invalid -like '*Unexpected status ID*') 'An unbound reply was treated as a notification.'

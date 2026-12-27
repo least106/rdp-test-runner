@@ -50,6 +50,17 @@ Prepare a dedicated snapshot containing the executable, dependencies and `deskto
 
 Write the declared report under `RDP_TEST_OUTPUT`. Tests also receive `RDP_TEST_JOB_ID` and `RDP_TEST_SESSION_ID`. Use the same registration command as above, with `$manifest` pointing to your manifest. To verify a new build, finish pending jobs, register a fresh snapshot using `-Replace`, then submit with `-Manifest $manifest` instead of `-Project desktop-sample`. This checks the entire snapshot including binaries and dependencies.
 
+## Run once on the work desktop
+
+Only use this local entry when the user explicitly asks to run this specific test on the console. It may interrupt input. The registered manifest must already contain `"allowConsole": true`. The old `allowCurrent` flag is insufficient. Verify the project, suite and snapshot with `inspect`. Only noninteractive standard-user tests without a desktop probe qualify. Scripts also need [exact snapshot approval](security.en.md#review-a-powershell-script).
+
+~~~powershell
+$newId = [guid]::NewGuid().ToString('N')
+& "$runner\Invoke-ConsoleTest.ps1" -ConfirmConsole -Project $project -Suite $suite -Snapshot $snapshot -RequestId $newId
+~~~
+
+To transfer a pending single test, append `-QueuedJobId $oldId` to this command. The runner verifies that the matching job is still queued before cancelling its original ticket. Keep both IDs. Check the new result under `state\console\<new ID>`. Dispatched jobs and groups cannot transfer. MCP cannot trigger this operation.
+
 ## Compare runs
 
 Use PowerShell 7.6 or a newer 7.x release. Register and preapprove the unattended suites first. Replace the sample names below with your project and suites.
@@ -106,6 +117,10 @@ For a new probe or run, generate a fresh `$key = [guid]::NewGuid().ToString('N')
 
 Only contention starts a temporary hidden PowerShell coordinator. It exits after handoff. Waiting is limited to two hours, independent of test runtime. The dispatcher rechecks session ownership, snapshot and grant at the head. Lost coordinators fail pending requests without replay. The legacy submitter and refresh run synchronously in their original processes. A shared lock alone protects mutual exclusion. To join FIFO, legacy callers must [reserve their own turn](../skills/rdp-test-runner/references/setup.md#接入已有调度器) before taking the shared lock.
 
+### Prioritize a waiting test
+
+Only on explicit user instruction, run `& $entry -Action prioritize -JobId $id` from the original submitting session for a queued test, probe or entire group. It runs next after active work and handoff guards clear. Other tests keep their relative order. Pauses and timeouts still apply. Check `position` and `prioritized`. The original `sequence` stays unchanged. Repeating the command for the same ID has no further effect. If an older dispatcher is still waiting, let it drain first.
+
 ### Quiet time estimates
 
 Queue entries and active submission or status replies may include `estimate`. Long waits never trigger a prompt, reorder jobs or move a test to your work desktop.
@@ -118,6 +133,8 @@ Queue entries and active submission or status replies may include `estimate`. Lo
 - Fewer than three comparable samples, manual steps or a blocked handoff can leave values empty. Check `reason`. Estimates never change timeouts or approval deadlines.
 
 ### Estimate urgency
+
+Use `-UserUrgency urgent` or `-UserUrgency normal` only when the user specifies urgency for this job. The instruction takes precedence over predictions and returns `high/userUrgent` or `normal/userNormal`. It applies to `run`, `probe`, `resume`, `status` and `wait` for start or completion. Repeat it on later queries for the same ID. Use `--user-urgency` in the native CLI.
 
 When a release depends on this test and has a known deadline, include both hints on submission or lookup.
 

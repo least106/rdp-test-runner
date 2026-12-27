@@ -82,6 +82,30 @@ function Add-RdpGuardStatus($Status,$Inbox) {
 # guarded turn only. It never approves a Windows request or resumes a pause.
 function Set-RdpQueueControl($Command,$Inbox,$Identity,$Turns,[string]$Id) {
     if ($Identity.Elevated) { throw 'Use a limited dispatcher for queue controls.' }
+    if ($Command -eq 'prioritize') {
+        $target=$Turns | Where-Object id -CEQ $Id
+        $group=$target.kind -cin 'legacy','refresh' -and $target.suite -ceq 'group' -and
+            [IO.File]::Exists("$Inbox\$Id.group.json")
+        if ($group) {
+            $summary=Read-RdpJson "$Inbox\$Id.group.json"
+            if ($summary.id -cne $Id -or $summary.originSessionId -ne $Identity.Session -or
+                $summary.state -cne 'queued' -or $summary.mode -cne 'group' -or $null -ne $summary.exitCode) {
+                throw 'Only a complete queued group may be prioritized.'
+            }
+        }
+        $order=[RdpTest.QueueStore]::PriorityFor(@($Turns | ForEach-Object { $_.queueTicket }),$Identity.Session,$Id,$group)
+        if ($target.priorityOrder -eq $order) { return }
+        # Read the undecorated ticket under the same lifecycle gate. Sequence,
+        # admission time, job identity, owner and all request fields stay intact.
+        $path="$Inbox\$Id.turn.json"
+        $raw=Read-RdpJson $path
+        if ($raw.id -cne $Id -or $raw.submitterSid -cne $Identity.UserSid -or $raw.originSessionId -ne $Identity.Session -or
+            $raw.sequence -ne $target.sequence -or $raw.priorityOrder -ne 0 -or $raw.owner.pid -ne $target.owner.pid -or
+            $raw.owner.start -ne $target.owner.start) { throw 'The queued test changed.' }
+        $raw.priorityOrder=$order
+        Write-RdpJson $path $raw -Replace
+        return
+    }
     $note=@{at=[DateTime]::UtcNow.ToString('o');originSessionId=$Identity.Session;submitterSid=$Identity.UserSid}
     if ($Command -eq 'allowhandoff') { $note.id=$Id }
     $tickets=@($Turns | ForEach-Object { $_.queueTicket })
@@ -131,6 +155,10 @@ function Read-RdpTicket($Path,$Records) {
     $item.Owner=$record.owner.pid
     $item.Started=$record.owner.start
     $item.Background=$record.background -is [bool] -and $record.background
+    if ($null -ne $record.priorityOrder) {
+        if (!(Test-IsolatedInteger $record.priorityOrder) -or $record.priorityOrder -lt 0) { throw 'Invalid queue priority.' }
+        $item.PriorityOrder=$record.priorityOrder
+    }
     $item.TaskName=$record.taskName
     $Records[$item.Id]=$record
     return $item
@@ -222,16 +250,21 @@ function Get-RdpQueueView($Inbox,$Turns) {
         $mode=if (Test-RdpUpdateTurn $turn) { 'update' }
             elseif ($turn.kind -cin 'refresh','legacy' -and $turn.suite -ceq 'group' -and [IO.File]::Exists("$Inbox\$id.group.json")) { 'group' }
             else { $turn.kind }
-        [pscustomobject]@{id=$id;position=$index;sequence=$turn.sequence;state=$state;mode=$mode
+        [pscustomobject]@{id=$id;position=$index;sequence=$turn.sequence;state=$state;mode=$mode;prioritized=($turn.priorityOrder -gt 0)
             project=$turn.project;suite=$turn.suite;queuedAt=$turn.queuedAt;ageSeconds=$wait;handoffUntil=$turn.handoffUntil}
     }
 }
 
+function Get-RdpNextSequence($Turns,[DateTimeOffset]$Now) {
+    $previous=0L
+    foreach ($turn in $Turns) { $previous=[Math]::Max($previous,[long]$turn.sequence) }
+    [RdpTest.QueueStore]::NextSequence($Now,$previous)
+}
+
 function New-RdpTurn($Identity,$Id,$Kind,$Project,$Suite,$Turns) {
     $now=[DateTimeOffset]::UtcNow
-    $previous=if ($Turns.Count) { [long]$Turns[-1].sequence } else { 0L }
-    $order=[RdpTest.QueueStore]::NextSequence($now,$previous)
-    [pscustomobject]@{id=$Id;kind=$Kind;project=$Project;suite=$Suite;queuedAt=$now.ToString('o');sequence=$order
+    $order=Get-RdpNextSequence $Turns $now
+    [pscustomobject]@{id=$Id;kind=$Kind;project=$Project;suite=$Suite;queuedAt=$now.ToString('o');sequence=$order;priorityOrder=0L
         submitterSid=$Identity.UserSid;originSessionId=$Identity.Session;request=$null;taskName=$null
         owner=(Get-RdpQueueOwner ([Diagnostics.Process]::GetCurrentProcess()))}
 }
@@ -286,7 +319,7 @@ function Invoke-RdpQueuePump($Config,$Identity,$Inbox,$Task,$Join) {
                 @($queue | Where-Object { !(Test-RdpUpdateTurn $_) }).Count) {
                 $path="$Inbox\$localId.turn.json"
                 $row=Read-RdpJson $path
-                $row.sequence=[RdpTest.QueueStore]::NextSequence([DateTimeOffset]::UtcNow,$queue[-1].sequence)
+                $row.sequence=Get-RdpNextSequence $queue ([DateTimeOffset]::UtcNow)
                 Write-RdpJson $path $row -Replace
                 $Join.sequence=$row.sequence
                 $queue=@(Get-RdpTurns $Config $Identity $Inbox)
@@ -682,8 +715,13 @@ function Add-RdpQueueEstimates($Config,$Inbox,$Sid,$Turns,$Items,[bool]$Paused,$
 }
 
 function Add-RdpStatusEstimate($Config,$Inbox,$Sid,$Status,$Turns,$Request,$Timing) {
-    if ($Status.state -cnotin 'running','queued' -or $null -ne $Status.exitCode -or
-        $ExecutionContext.SessionState.PSVariable.GetValue('RdpWaitingForReceipt', $false)) { return }
+    if ($Status.state -cnotin 'running','queued' -or $null -ne $Status.exitCode) { return }
+    # Status for a group and the event-driven waiter do not scan timing
+    # history. An explicit declaration still applies to this one reply.
+    if ($Status.mode -ceq 'group' -or $ExecutionContext.SessionState.PSVariable.GetValue('RdpWaitingForReceipt', $false)) {
+        if ($Timing.UserUrgency) { $Status | Add-Member NoteProperty estimate @{urgency=$Timing.UserUrgency} }
+        return
+    }
     if (!$Turns) {
         if ($Request.id -cne $Status.id -or $Request.mode -cnotin 'run','probe') { return }
         # Published requests have already acquired the queue slot.
@@ -691,6 +729,9 @@ function Add-RdpStatusEstimate($Config,$Inbox,$Sid,$Status,$Turns,$Request,$Timi
             request=$Request;queueTicket=@{State=if ($Status.state -ceq 'running') {'running'} else {'dispatched'}}})
     }
     Add-RdpQueueEstimates $Config $Inbox $Sid $Turns @($Status) ([bool]$Status.paused) $Timing
+    if ($Status.estimate -and !$Status.estimate.urgency -and $Timing.UserUrgency) {
+        $Status.estimate.urgency=$Timing.UserUrgency
+    }
 }
 
 function Get-RdpQueueStatus($Config,$Identity,$Inbox,$Id,[switch]$Cancel,[ref]$EstimateTurns) {
@@ -831,7 +872,7 @@ function Invoke-RdpDispatch($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
 }
 
 function Start-RdpCoordinator($Turns,$Identity,$Inbox) {
-    $existing=[RdpTest.Scheduler]::Coordinator(@($Turns | ForEach-Object { $_.queueTicket }),$Identity.Session)
+    $existing=[RdpTest.Scheduler]::Coordinator(@($Turns | Where-Object { $null -ne $_.priorityOrder } | ForEach-Object { $_.queueTicket }),$Identity.Session)
     if ($existing) { return [pscustomobject]@{pid=$existing.Owner;start=$existing.Started} }
     # Use the independent Windows launch path. A child inheriting the CLI's
     # output handles can prevent the caller from receiving its queued receipt.

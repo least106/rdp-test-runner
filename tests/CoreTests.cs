@@ -41,6 +41,33 @@ internal static class CoreTests {
     }
 
     static void StateMachine(string inbox) {
+        var older = Row(Job);
+        var selected = Row(Next);
+        selected.PriorityOrder = 0;
+        var pending = new[] { older, selected };
+        Check(Rejected<InvalidOperationException>(() => QueueStore.PriorityFor(pending,7,Next,false)),
+            "pre-upgrade waiting coordinator blocks reordering");
+        older.PriorityOrder = 0;
+        Check(Rejected<InvalidOperationException>(() => QueueStore.PriorityFor(pending,8,Next,false)) &&
+            Rejected<InvalidOperationException>(() => QueueStore.PriorityFor(pending,7,new string('3',32),false)),
+            "priority is tied to the submitting session and original ID");
+        selected.PriorityOrder = QueueStore.PriorityFor(pending,7,Next,false);
+        Check(QueueStore.Compare(older,selected) > 0 && QueueStore.PriorityFor(pending,7,Next,false) == selected.PriorityOrder,
+            "explicit promotion overrides admission order once");
+        older.Local = true;
+        Check(QueueStore.Compare(older,selected) < 0 &&
+            Rejected<InvalidOperationException>(() => QueueStore.PriorityFor(pending,7,Job,false)),
+            "a live local slot is never displaced or promoted");
+        older.Local = false;
+        older.Published = true;
+        older.Blocked = true;
+        Check(QueueStore.Compare(older,selected) < 0 &&
+            Rejected<InvalidOperationException>(() => QueueStore.PriorityFor(pending,7,Job,false)),
+            "a live guard stays ahead of promoted tests");
+        var update = Row(Job,"refresh");
+        update.PriorityOrder = 0;
+        Check(Rejected<InvalidOperationException>(() => QueueStore.PriorityFor(new[] { update },7,Job,false)),
+            "maintenance tasks cannot be promoted");
         var t = Row(Job);
         Check(QueueStore.NextSequence(Now, Now.AddHours(1).ToUnixTimeMilliseconds()) ==
             Now.AddHours(1).ToUnixTimeMilliseconds() + 1 && QueueStore.Compare(t,Row(Next)) < 0,
@@ -194,7 +221,15 @@ internal static class CoreTests {
             new TimingContext("background", null).Assess(Now, 0, 0, 10, 20, null).level == "low" &&
             new TimingContext(null, "2026-06-01T10:01:00Z").Assess(Now, 0, 0, 10, 20, null).level == "normal",
             "missing history, blocked work, background and sufficient time are distinct");
-        Check(Rejected<ArgumentException>(() => new TimingContext("priority", null)) &&
+        var urgent = new TimingContext("background", null, "urgent").Assess(Now, null, null, null, null, null);
+        var routine = new TimingContext("blocking", Now.AddSeconds(-5).ToString("o"), "normal")
+            .Assess(Now, 10, 20, 5, 10, boundary, 250);
+        Check(urgent.level == "high" && urgent.reason == "userUrgent" && !urgent.slackSeconds.HasValue &&
+            routine.level == "normal" && routine.reason == "userNormal" && routine.slackSeconds == -20 &&
+            routine.slowSlackSeconds == -35, "explicit urgency wins over inferred impact and deadline without hiding margins");
+        Check(Rejected<ArgumentException>(() => new TimingContext(null, null, "foreground")) &&
+            Rejected<ArgumentException>(() => new TimingContext(null, "2026-02-30T10:00:00Z", "normal")) &&
+            Rejected<ArgumentException>(() => new TimingContext("priority", null)) &&
             Rejected<ArgumentException>(() => new TimingContext(null, "2026-06-01T10:02:00")) &&
             Rejected<ArgumentException>(() => new TimingContext(null, "2026-02-30T10:00:00Z")),
             "no implicit zone, invalid date or scheduling override");

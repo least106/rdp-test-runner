@@ -6,7 +6,7 @@ Codex 通过标准输入输出（stdio）调用本机执行器，与命令行共
 
 ## 接入
 
-先将 Skill 和执行器都[升级到 v0.3.17](installation.md)，再开启新对话。普通项目需先[登记用例](usage.md#登记项目)。配置 MCP 不会自动授权。
+先将 Skill 和执行器都[升级到 v0.3.18](installation.md)，再开启新对话。普通项目需先[登记用例](usage.md#登记项目)。配置 MCP 不会自动授权。
 
 用普通权限启动 Codex，在 `~/.codex/config.toml` 添加以下配置。先把示例中的 `C:\CodexHome` 换成实际的 Codex 主目录，默认是 `%USERPROFILE%\.codex`。填写完整的绝对路径，使用 64 位 PowerShell 7.6 或更高的 7.x 版本。配置选项见 [Codex MCP 文档](https://developers.openai.com/codex/mcp/)。
 
@@ -68,6 +68,8 @@ approval_mode = "prompt"
 
 普通用例的提交和查询可选传入 `impact`（`background` 或 `blocking`）和带秒及时区的 `neededBy`（如 `2030-05-01T16:00:00+08:00`）。提示只影响当次[估算](usage.md#静默估时)，不改变排位。
 
+用户对该任务明确说紧急或不急时，给 `rdp_submit`、`rdp_status` 或 `rdp_wait` 传 `userUrgency`（`urgent` 或 `normal`）。该指令优先于当次预测。仅在用户另行明确要求优先执行时使用[本机调序入口](usage.md#明确要求优先执行)，通过 MCP 查看原 ID 的 `prioritized` 与 `position`。
+
 工具在 `structuredContent` 和 JSON 文本中返回经过筛选的结果，省略执行账号、内部路径和授权编号。图片按 [MCP 工具协议](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) 单独返回。
 
 - `waitExpired=true` 表示本次等待到期。任务不会因此取消，可用原 ID 继续等。
@@ -76,6 +78,8 @@ approval_mode = "prompt"
 - `isError=false` 只说明工具成功返回结果。测试通过需 `state=passed` 且 `exitCode=0`。`rdp_submit` 提交的任务还要核对 `managed=true` 和 `autoApproved=true`，按原 ID [核对本机结果](usage.md#查询结果)及用例产物。
 
 ## 跨项目对照
+
+普通 PowerShell 测试必须先完成[脚本快照审核](security.md#审核-powershell-脚本)。确认 `rdp_inspect` 返回 `autoApproval.approved=true` 和 `scope=scriptSnapshot`。脚本的执行级别仍显示 `unknown`。无权运行时，先检查授权和依赖，不能改成无审批提交。
 
 用户明确要求对照时，优先向 `rdp_compare` 传入 `runs`。用 `rdp_inspect` 逐项核对自动审批，把示例摘要替换为当前登记的 64 位小写十六进制 `snapshot`。比较两个版本时，请先用不同项目名分别登记。
 

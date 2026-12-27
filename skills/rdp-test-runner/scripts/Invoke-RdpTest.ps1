@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','preflight','preview','authorizeExternal','submitExternal','refresh','queue','resources','pause','resumeQueue','allowHandoff','run','group','submitGroup','compare','compareSuites','resume','status','observe','view','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','preflight','preview','authorizeExternal','submitExternal','refresh','queue','resources','pause','resumeQueue','allowHandoff','prioritize','run','group','submitGroup','compare','compareSuites','resume','status','observe','view','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
     [string]$InstallRoot = $env:RDP_TEST_RUNNER_HOME,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Project,
     [ValidateNotNullOrEmpty()][string]$Manifest,
@@ -14,6 +14,7 @@ param(
     [ValidateRange(5,1800)][int]$BudgetSeconds,
     [ValidateSet('auto','interactive','assisted')][string]$Mode,
     [ValidateSet('blocking','background')][string]$Impact,
+    [ValidateSet('urgent','normal')][string]$UserUrgency,
     [ValidateNotNullOrEmpty()][string]$NeededBy,
     [switch]$ExistingOnly,
     [switch]$RequireAutoApproval,
@@ -47,6 +48,8 @@ function Wait-RdpReceipt {
     # Inherited only by child script scopes in this invocation. File notifications
     # and the fallback health check should not scan history on every wake.
     $RdpWaitingForReceipt = $true
+    $query = @('status',$JobId)
+    if ($UserUrgency) { $query += @('--user-urgency',$UserUrgency.ToLowerInvariant()) }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $token = 'RdpReceipt.' + [guid]::NewGuid().ToString('N')
     $watch = $null
@@ -54,7 +57,7 @@ function Wait-RdpReceipt {
     if ($PSVersionTable.PSVersion -ge [version]'7.5') { $parse.DateKind='String' }
     try {
         while ($true) {
-            $raw = & $cli status $JobId
+            $raw = & $cli @query
             $code = $LASTEXITCODE
             if (!$raw) { throw "No status returned for $JobId." }
             $receipt = ConvertFrom-Json -InputObject ($raw -join ' ') @parse
@@ -118,6 +121,12 @@ function Wait-RdpReceipt {
 try {
     # Forward a closed argument list. Even a suite allowing the current RDP must use another session.
     $options = @($Action.ToLowerInvariant())
+    if ($Action -eq 'prioritize') {
+        foreach ($key in $PSBoundParameters.Keys) {
+            if ($key -notin 'Action','InstallRoot','JobId') { throw 'Prioritize accepts only an existing job or group ID.' }
+        }
+        if (!$JobId -or $JobId -ceq ('0'*32)) { throw 'Prioritize requires the original job ID.' }
+    }
     if ($Action -in 'preflight','preview','authorizeExternal','submitExternal','compareSuites') {
         if ($PSVersionTable.PSVersion -lt [version]'7.6' -or $PSVersionTable.PSVersion.Major -ne 7 -or ![Environment]::Is64BitProcess) {
             throw 'Use 64-bit PowerShell 7.6 or later in the 7.x series.'
@@ -225,10 +234,10 @@ try {
         $options += @('--project',$selector,'--suite',$Suite)
     } elseif ($Project -or $Manifest -or $Suite) { throw 'Project and suite options require inspect, refresh or run.' }
 
-    if ($Action -in 'status','observe','view','wait','cancel','stop','review','claim','delivered','resume','allowHandoff','prepareLaunch','launch') {
+    if ($Action -in 'status','observe','view','wait','cancel','stop','review','claim','delivered','resume','allowHandoff','prioritize','prepareLaunch','launch') {
         if ($JobId -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Specify a canonical -JobId.' }
         $options += $JobId
-    } elseif ($JobId) { throw 'Job ID requires status, observe, view, wait, cancel, stop, review, claim, delivered, resume, launch, prepareLaunch or allowHandoff.' }
+    } elseif ($JobId) { throw 'Job ID requires status, observe, view, wait, cancel, stop, review, claim, delivered, resume, launch, prepareLaunch, prioritize or allowHandoff.' }
     if ($Action -eq 'view' -and $JobId -ceq ('0'*32)) { throw 'View requires a non-empty job ID.' }
     if ($Action -eq 'observe') {
         if ($JobId -ceq ('0'*32)) { throw 'Observe requires a non-empty job ID.' }
@@ -238,6 +247,12 @@ try {
         if ($Action -notin 'run','probe','resume','status') { throw 'Timing hints require run, probe, resume or status.' }
         if ($Impact) { $options+=@('--impact',$Impact.ToLowerInvariant()) }
         if ($NeededBy) { $options+=@('--needed-by',$NeededBy) }
+    }
+    if ($UserUrgency) {
+        if ($Action -in 'run','probe','resume','status') { $options+=@('--user-urgency',$UserUrgency.ToLowerInvariant()) }
+        elseif ($Action -ne 'wait' -or $Until -notin 'started','finished') {
+            throw 'User urgency applies to a specific test, not to queue controls or consent.'
+        }
     }
     if ($Action -in 'prepareLaunch','launch') {
         if (!$LaunchPaths -or $LaunchPaths.Split('|').Count -gt 2 -or

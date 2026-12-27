@@ -8,11 +8,37 @@
 
 ## 自动审批
 
-仅对明确授权的普通权限套件生效。需要对固定构建授权时使用[快照授权](../skills/rdp-test-runner/references/setup.md#自动审批)。需要信任后续构建时，先核对[项目和用例授权](../skills/rdp-test-runner/references/setup.md#项目和测试用例授权)限定的入口、路径和文件范围。审批不会授权管理员操作，也不会自动同意 Windows 提示。
+仅限同账号受管桌面上的普通权限、非交互用例，按登记参数运行。直接 EXE 必须内嵌 `asInvoker` 清单且未申请 UIAccess。固定构建使用[快照授权](../skills/rdp-test-runner/references/setup.md#自动审批)。仅在信任后续构建时使用限定 EXE 路径和文件范围的[项目和用例授权](../skills/rdp-test-runner/references/setup.md#项目和测试用例授权)。审批不会授权管理员操作或自动同意 Windows 提示。
 
-`-Mode interactive` 与 `-ExistingOnly` 互斥。用户已指定可见专用连接时，用 `-Mode interactive -SessionId $session`。未准备好时只传 `-Mode interactive` 生成待办。
+### 审核 PowerShell 脚本
+
+脚本只支持精确快照。请在本机为所有用户安装的 64 位 PowerShell 7.6+（7.x）中，以普通权限[设置调用路径](usage.md)，填写已登记的项目名、用例名和核对过的快照。声明 `#requires -RunAsAdministrator` 的脚本不适用。
+
+~~~powershell
+$policy = Join-Path $runner 'Set-AutoApproval.ps1'
+$reviewed = '<已核对的 64 位小写快照 SHA-256>'
+$scope = @{ Project=$project; Suite=$suite; Snapshot=$reviewed }
+# 如有外部依赖，列出 1 至 16 个本地文件的绝对路径
+# $scope.ScriptDependency = @('C:\Tools\TestHost.exe')
+$r = & $policy -Action ReviewScript @scope | ConvertFrom-Json
+$r
+~~~
+
+`ReviewScript` 仅生成候选记录，返回 `approved=false` 和 64 位小写 `reviewHash`。逐一审核登记副本中的脚本、调用链、输入和实际依赖。普通权限脚本仍可读写用户文件。哈希无法判断行为是否安全，也不涵盖全部系统运行时和环境。无法审清时不要授权。
+
+**仅在本人单独批准这份记录后**，使用原参数和原依赖清单执行以下命令。MCP 不签发或续期授权。
+
+~~~powershell
+& $policy -Action Grant @scope -ScriptReview $r.reviewHash
+~~~
+
+用 `inspect` 核对 `autoApproval.approved=true` 和 `autoApproval.scope=scriptSnapshot`。未授权的普通脚本仍报 `unverifiedPermissions`。重新登记或更改完整快照、固定参数、工作目录、清单环境、解释器路径、版本、哈希或所列依赖会使审核结果不再匹配。可用原项目、用例和快照执行 `Pause`、`Resume`、`Revoke`。更换版本须重新审核。
+
+[通用对照](mcp.md#跨项目对照)使用 `rdp_compare(runs, budgetSeconds, requestId)`，每项独立核对授权。组内脚本也须精确匹配，不能借用其他项目的授权。
 
 ## 人工协作
+
+`-Mode interactive` 与 `-ExistingOnly` 互斥。用户已指定可见专用连接时，用 `-Mode interactive -SessionId $session`。未准备好时只传 `-Mode interactive` 生成待办。
 
 先[设置调用路径](usage.md)，将 `$project` 和 `$suite` 设为要检查的项目和用例名。运行 `& $entry -Action inspect -Project $project -Suite $suite`。它校验已登记的快照并读取 EXE 内嵌清单，不连接桌面。套件可用布尔字段 `requiresAdministrator` 和 `requiresInteraction` 声明额外要求。脚本、运行过程中启动的程序和 Windows 兼容性设置无法完全预判。
 

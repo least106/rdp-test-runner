@@ -16,6 +16,7 @@
 | `LegacyGroup.ps1` | 复用组位置，检查剩余时间、受管会话和旧入口回执。FrameRai 只接受已链接目录下的两份对照快照 |
 | `projects/framerai/Install-Comparison.ps1`、`Resolve-Comparison.ps1` | [一次性适配旧入口](installation.md#framerai-reimportmonitor)，在各任务目录内校验并绑定清单。适配器单独从源码部署 |
 | `Queue.ps1`、`Session.ps1` | 原调用接口、磁盘格式、项目权限复核和系统调用 |
+| `Invoke-ConsoleTest.ps1` | 显式本机测试的独立入口，校验当前控制台和原排队任务，不经过 RDP 工作进程 |
 | `ExitChoices.ps1` | 一次性退出选择、跨对话提醒和送达确认 |
 | `AutoDesktop.ps1`、`WorkerSupport.ps1` | 连接生命周期、工作进程和产物验证 |
 | `skills/rdp-test-runner/scripts/McpServer.cs`、`McpTools.cs` | 可选的本地 stdio 接口。协议收发和并发控制与工具参数、回执筛选分开维护 |
@@ -52,12 +53,11 @@ CLI 在返回队列视图或未完成任务状态时计算估算。先在锁内�
 
 入口在启动时从源码加载适配器。`serverInfo.version` 表示适配器自身的接口版本。每个连接最多同时进行 4 次工具调用，其中等待最多占 2 次，状态与取消保留 1 个位置。输入每行最多 64 KiB，单次 CLI 回执上限为 1,048,576 个 UTF-16 代码单元。标准输出只传递 JSON-RPC，CLI 的标准错误与项目原始输出不会回传。适配器不保存任务状态。
 
-在仓库根目录的普通权限 PowerShell 运行下列命令。一次只用一个解释器，每个脚本在独立进程内执行。可换用 Windows PowerShell 5.1 验证兼容性。
+在仓库根目录使用为所有用户安装的 64 位 PowerShell 7.6+，每个脚本在独立的普通权限进程内执行。脚本审核和主桌面测试明确绑定此解释器。`Test-ConsoleTest.ps1` 使用模拟会话和静默程序核对转移与取消，不操作工作桌面。
 
 ~~~powershell
-$shell = Join-Path $PSHOME 'pwsh.exe'
-if (!(Test-Path -LiteralPath $shell)) { $shell = Join-Path $PSHOME 'powershell.exe' }
-foreach ($name in 'Core','Estimates','LegacyTiming','Queue','Worker','Launch','ExitReview','ReviewDelivery','ReviewRecovery','JobProcess','Upgrade','QueuedUpgrade','Skill',
+$shell = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
+foreach ($name in 'Core','ConsoleTest','Estimates','LegacyTiming','Queue','Worker','Launch','ExitReview','ReviewDelivery','ReviewRecovery','JobProcess','Upgrade','QueuedUpgrade','Skill',
     'Registration','Assistance','AutoApproval','AutoDesktop','DesktopHost','StatusRecovery','ConsoleStartup',
     'PicPickStartup','StartupDiagnostics','StartupPolicy','StartupStore','StartupManagerUI','StartupObservation') {
     & $shell -NoProfile -NonInteractive -File ".\tests\Test-$name.ps1"

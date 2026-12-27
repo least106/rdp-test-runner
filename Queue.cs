@@ -15,6 +15,7 @@ namespace RdpTest {
         public string Id, Submitter, TaskName, WorkerState, HoldUntil;
         public int Origin, Owner;
         public long Started, Sequence;
+        public long? PriorityOrder;
         public bool Background, Published, Completed, Blocked, Local;
         public DateTimeOffset QueuedAt;
         public TurnKind Kind;
@@ -198,7 +199,21 @@ namespace RdpTest {
         private readonly string impact;
         private readonly DateTimeOffset? neededBy;
 
-        public TimingContext(string impact, string deadline) {
+        public TimingContext(string impact, string deadline) : this(impact, deadline, null) { }
+
+        private readonly string userUrgency;
+        public UrgencyEstimate UserUrgency {
+            get {
+                if (userUrgency == "urgent") return new UrgencyEstimate("high", "userUrgent");
+                if (userUrgency == "normal") return new UrgencyEstimate("normal", "userNormal");
+                return null;
+            }
+        }
+
+        public TimingContext(string impact, string deadline, string userUrgency) {
+            if (!String.IsNullOrEmpty(userUrgency) && userUrgency != "urgent" && userUrgency != "normal")
+                throw new ArgumentException("Expected --user-urgency urgent or normal.");
+            this.userUrgency = userUrgency;
             if (!String.IsNullOrEmpty(impact) && impact != "blocking" && impact != "background")
                 throw new ArgumentException("Expected --impact blocking or background.");
             this.impact = impact;
@@ -223,8 +238,12 @@ namespace RdpTest {
             long? budget = neededBy.HasValue ? (long?)Math.Floor((neededBy.Value - now).TotalSeconds) : null;
             long? slack = budget - wait - execution;
             long? slowSlack = budget - slowWait - slowExecution;
+            // An explicit user instruction outranks predictions but leaves the
+            // measured time margins intact. It never changes the FIFO.
             UrgencyEstimate result;
-            if (neededBy <= now)
+            if (!String.IsNullOrEmpty(userUrgency))
+                result = UserUrgency;
+            else if (neededBy <= now)
                 result = new UrgencyEstimate("high", "deadlinePassed");
             else if (slack <= 0)
                 result = new UrgencyEstimate("high", "deadlineLikelyMissed");
@@ -317,8 +336,32 @@ namespace RdpTest {
         }
 
         public static int Compare(Ticket left, Ticket right) {
+            // A published request (including its handoff guard) or a local
+            // reservation owns the desktop. Only reorder waiting tickets.
+            bool active = left.Local || left.Published;
+            bool otherActive = right.Local || right.Published;
+            if (active != otherActive) return active ? -1 : 1;
+            if (!active) {
+                int priority = (right.PriorityOrder ?? 0).CompareTo(left.PriorityOrder ?? 0);
+                if (priority != 0) return priority;
+            }
             int order = left.Sequence.CompareTo(right.Sequence);
             return order != 0 ? order : String.CompareOrdinal(left.Id, right.Id);
+        }
+        public static long PriorityFor(Ticket[] turns, int origin, string id, bool group) {
+            var target = Array.Find(turns, t => t.Id == id);
+            if (!ValidId(id) || origin <= 0 || target == null || target.Origin != origin || target.State != "queued" ||
+                !(target.Synchronous ? group : target.Background && (target.Kind == TurnKind.Run || target.Kind == TurnKind.Probe)))
+                throw new InvalidOperationException("Only a queued test or complete queued group from this submitting session can be prioritized.");
+            long highest = 0;
+            foreach (var ticket in turns) {
+                // A pre-upgrade coordinator understands sequence numbers only.
+                if (!ticket.PriorityOrder.HasValue && ticket.State == "queued")
+                    throw new InvalidOperationException("Wait for earlier runner versions to drain before prioritizing.");
+                highest = Math.Max(highest, ticket.PriorityOrder ?? 0);
+            }
+            // Replaying an earlier instruction must not undo a later one.
+            return target.PriorityOrder > 0 ? target.PriorityOrder.Value : checked(highest + 1);
         }
         public static void Retire(string inbox, string id, bool local) {
             if (!ValidId(id)) throw new InvalidDataException("Invalid queue ID.");

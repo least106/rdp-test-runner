@@ -272,6 +272,19 @@ function Get-RdpTask {
         $seen=Receive-Receipt $onStart 0 'running'
         Require ($seen.session -eq 3 -and $seen.mode -ceq 'probe') 'Verified session missing on start.'
         Require (!$onEnd.process.HasExited) 'Started was reported as finished.'
+        $later=@(1..3 | ForEach-Object { (Submit-Probe ([guid]::NewGuid().ToString('N'))).id })
+        $target=$later[2]
+        $original=Read-RdpJson "$inbox\$target.turn.json"
+        $null=Invoke-TestCli @('prioritize',$slow) 1 '*Only a queued*'
+        $promoted=Invoke-TestCli @('prioritize',$target)
+        $hash=(Get-FileHash "$inbox\$target.turn.json").Hash
+        $repeat=Invoke-TestCli @('prioritize',$target)
+        $ordered=@($target,$later[0],$later[1])
+        $next=Invoke-TestCli @('status',$target)
+        Require (($promoted.items.id -join ',') -ceq "$slow,$($ordered -join ',')" -and $promoted.items[0].state -eq 'running' -and
+            ($repeat.items.id -join ',') -ceq ($promoted.items.id -join ',') -and $next.prioritized -and $next.position -eq 2 -and
+            $next.sequence -eq $original.sequence -and $next.queuedAt -ceq $original.queuedAt -and
+            $hash -ceq (Get-FileHash "$inbox\$target.turn.json").Hash -and ![IO.File]::Exists("$inbox\$target.json")) 'Priority disturbed active work, timestamps or the remaining FIFO.'
         $record.state='testFailed'
         $record.exitCode=23
         Write-RdpJson "$dir\result.json" $record
@@ -279,6 +292,11 @@ function Get-RdpTask {
     $null=Receive-Receipt $onEnd 23 'testFailed'
     $null=Receive-Receipt (Start-ReceiptWait $slow 'started') 23 'testFailed'
     'PASS scheduled, running and finished are distinct and reattaching preserves the test failure'
+    Wait-ForFile "$lab\state\jobs\$($ordered[-1])\result.json"
+    $null=Invoke-TestCli @('prioritize',$target) 1 '*Only a queued*'
+    Require (((Get-Content "$lab\order.txt" -Tail 3) -join ',') -ceq ($ordered -join ',') -and
+        (Invoke-TestCli @('queue')).count -eq 0) 'Priority did not dispatch next or a completed test replayed.'
+    'PASS user priority after an active worker, original receipt, stable remaining order and inert retries'
     & "$PSScriptRoot\New-PermissionFixture.ps1" -Destination "$lab\fixture"
     $manifest="$lab\fixture\desktop-tests.json"
     $null=& "$lab\Register-Project.ps1" -Manifest $manifest -Submitter $sid
@@ -430,6 +448,9 @@ finally { Exit-RdpLocalTurn $slot }
     $v=Invoke-TestCli @('pause')
     Require ($v.paused -and $v.handoffBlocked -and $v.blockingApps.Count -eq 2) 'Pause lost guarded applications.'
     $p=Submit-Probe ([guid]::NewGuid().ToString('N'))
+    $v=Invoke-TestCli @('prioritize',$p.id)
+    Require ($v.paused -and $v.handoffBlocked -and $v.items[0].id -eq $heavy.id -and $v.items[1].prioritized -and
+        !(Test-Path "$inbox\$($p.id).json")) 'Priority bypassed a pause or guard.'
     $v=Invoke-TestCli @('resumeQueue')
     Require (!$v.paused -and $v.items[0].state -eq 'blockedByApps' -and $v.items[1].id -eq $p.id) 'Resume ignored the active guard.'
     $v=Invoke-TestCli @('review',$heavy.id,'--offer',$heavy.exitReview.offerId,'--choice','keep')

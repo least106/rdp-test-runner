@@ -137,9 +137,15 @@ try {
     $silent=[pscustomobject]@{id=$head.id;state='running';exitCode=$null}
     Add-RdpStatusEstimate $cfg $inbox $sid $silent $null $head
     Require (!$silent.estimate) 'Receipt wait triggered a history scan'
+    $manual=[RdpTest.TimingContext]::new('background','','urgent')
+    Add-RdpStatusEstimate $cfg $inbox $sid $silent $null $head $manual
+    Require ($silent.estimate.urgency.reason -ceq 'userUrgent' -and !$silent.estimate.execution) 'Wait ignored the instruction or scanned history'
     $RdpWaitingForReceipt=$false
+    $group=[pscustomobject]@{id=$b.id;state='queued';mode='group';exitCode=$null}
+    Add-RdpStatusEstimate $cfg $inbox $sid $group $null $null $manual
+    Require ($group.estimate.urgency.reason -ceq 'userUrgent' -and !$group.estimate.ahead) 'No ETA should be invented for a group'
     $finished=[pscustomobject]@{id=$b.id;state='passed';exitCode=0}
-    Add-RdpStatusEstimate $cfg $inbox $sid $finished @($a,$b) $null
+    Add-RdpStatusEstimate $cfg $inbox $sid $finished @($a,$b) $null $manual
     Require (!$finished.estimate -and !$b.estimate -and !$b.request.estimate) 'Receipt or ticket mutated'
     'PASS status and queue agree without leaking historical IDs or changing terminal results'
     $paused=Get-TestView @($a,$b,$c) $true

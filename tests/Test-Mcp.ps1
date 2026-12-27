@@ -440,7 +440,7 @@ switch ($action) {
     Send-McpTestMessage $server $init
     $reply = Read-McpTestReply $server
     Assert-Mcp ($reply.result.protocolVersion -ceq '2025-11-25') 'Failed version negotiation.'
-    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.17') 'Stale MCP package version.'
+    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.18') 'Stale MCP package version.'
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/list","id":1}' -32600
     Send-McpTestMessage $server @{jsonrpc='2.0';method='notifications/initialized'}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/list';id=2}
@@ -523,7 +523,7 @@ switch ($action) {
     }
     foreach ($invalid in @(@{},@{jobId=$id},@{sessionId=1},@{installRoot='elsewhere'},@{mode='interactive'},
         @{project='..\demo'},@{suite='NUL'},@{requestId='0'*32},@{requestId='F'*32},@{impact='urgent'},
-        @{neededBy='2030-01-02'},@{project=@('demo')},@{suite="smoke"+[char]10})) {
+        @{userUrgency='foreground'},@{userUrgency=$true},@{neededBy='2030-01-02'},@{project=@('demo')},@{suite="smoke"+[char]10})) {
         $bad = $submit.Clone()
         foreach ($field in $invalid.Keys) { $bad[$field] = $invalid[$field] }
         if (!$invalid.Count) { $bad.Remove('requestId') }

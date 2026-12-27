@@ -166,11 +166,21 @@ function Get-RdpTask {
         $queue.count -eq 1 -and $queue.items[0].id -ceq $id -and $queue.items[0].suite -ceq 'first') 'Request ID conflict changed the queue.'
     'PASS concurrent retry across clients retains one ticket and conflicting reuse fails'
 
-    $wait=(Invoke-McpTestTool $two rdp_wait @{jobId=$id;waitSeconds=1}).structuredContent
-    Assert-McpQueue ($wait.waitExpired -and $wait.id -ceq $id -and $wait.state -ceq 'queued') 'Wait did not preserve the pending request.'
+    $wait=(Invoke-McpTestTool $two rdp_wait @{jobId=$id;waitSeconds=1;userUrgency='urgent'}).structuredContent
+    Assert-McpQueue ($wait.waitExpired -and $wait.id -ceq $id -and $wait.state -ceq 'queued' -and
+        $wait.estimate.urgency.reason -ceq 'userUrgent') 'Wait did not preserve the pending request or explicit urgency.'
     $other=[guid]::NewGuid().ToString('N')
     $queued=(Invoke-McpTestTool $two rdp_submit @{project='example';suite='second';requestId=$other;impact='blocking'}).structuredContent
     Assert-McpQueue ($queued.id -ceq $other -and $queued.position -eq 2 -and $queued.estimate.urgency.level -ceq 'elevated') 'Second request did not join the FIFO with its estimate.'
+    $ticketHash=(Get-FileHash "$inbox\$other.turn.json").Hash
+    $retry=(Invoke-McpTestTool $two rdp_submit @{project='example';suite='second';requestId=$other;impact='background';userUrgency='urgent'}).structuredContent
+    $normal=(Invoke-McpTestTool $one rdp_status @{jobId=$other;userUrgency='normal';neededBy='2020-01-01T00:00:00Z'}).structuredContent
+    $unhinted=(Invoke-McpTestTool $two rdp_status @{jobId=$other}).structuredContent
+    Assert-McpQueue ($retry.id -ceq $other -and $retry.position -eq 2 -and $retry.estimate.urgency.reason -ceq 'userUrgent' -and
+        $normal.position -eq 2 -and $normal.estimate.urgency.reason -ceq 'userNormal' -and $unhinted.position -eq 2 -and
+        $unhinted.estimate.urgency.reason -ceq 'noContext' -and
+        (Get-FileHash "$inbox\$other.turn.json").Hash -ceq $ticketHash) 'Hint changed FIFO, ticket or a later reply.'
+    'PASS explicit user urgency overrides the estimate for just this call, preserving FIFO and replay'
     $cancel=(Invoke-McpTestTool $two rdp_cancel @{jobId=$other}).structuredContent
     Assert-McpQueue ($cancel.id -ceq $other -and $cancel.state -ceq 'cancelled' -and $cancel.exitCode -eq 125) 'Cancellation did not yield a terminal receipt.'
     'PASS wait timeout retains the first ticket and explicit cancellation removes the second'
@@ -222,6 +232,8 @@ function Get-RdpTask {
             !($g.items | Where-Object { $_.id -or $_.dispatched -or $_.state -cne 'pending' })) 'Duplicate group did not preserve a single queued receipt.'
     }
     $groupOwner=(Read-RdpJson "$inbox\$groupId.group.json").owner
+    $groupHint=(Invoke-McpTestTool $two rdp_status @{jobId=$groupId;userUrgency='urgent'}).structuredContent
+    Assert-McpQueue ($groupHint.estimate.urgency.reason -ceq 'userUrgent' -and $groupHint.state -ceq 'queued') 'Missing explicit urgency on a queued group.'
     $different=$group.Clone();$different.suites=@('@probe','second','first','first')
     $conflict=Invoke-McpTestTool $two rdp_group $different
     $waiting=(Invoke-McpTestTool $two rdp_wait @{jobId=$groupId;waitSeconds=1}).structuredContent
@@ -232,6 +244,18 @@ function Get-RdpTask {
     $queue=(Invoke-McpTestTool $two rdp_queue).structuredContent
     Assert-McpQueue ($behind.position -eq 2 -and $queue.count -eq 2 -and $queue.items[0].id -ceq $groupId -and
         $queue.items[0].mode -ceq 'group' -and $queue.items[1].id -ceq $next.requestId) 'A group must occupy one queue slot.'
+    $entry="$root\skills\rdp-test-runner\scripts\Invoke-RdpTest.ps1"
+    $prioritize=@('-NoProfile','-NonInteractive','-File',$entry,'-InstallRoot',$lab,'-Action','prioritize','-JobId')
+    $first=& "$PSHOME\pwsh.exe" @prioritize $next.requestId | ConvertFrom-Json
+    Assert-McpQueue ($LASTEXITCODE -eq 0 -and $first.items[0].id -ceq $next.requestId -and $first.items[0].prioritized) 'Ordinary run was not moved to the next slot.'
+    $selected=& "$PSHOME\pwsh.exe" @prioritize $groupId | ConvertFrom-Json
+    Assert-McpQueue ($LASTEXITCODE -eq 0 -and $selected.items[0].id -ceq $groupId -and $selected.items[0].prioritized) 'Queued group was not prioritized as a whole.'
+    $repeated=& "$PSHOME\pwsh.exe" @prioritize $next.requestId | ConvertFrom-Json
+    $groupPosition=(Invoke-McpTestTool $two rdp_status @{jobId=$groupId}).structuredContent
+    $behind=(Invoke-McpTestTool $one rdp_status @{jobId=$next.requestId}).structuredContent
+    Assert-McpQueue ($LASTEXITCODE -eq 0 -and $repeated.items[0].id -ceq $groupId -and $groupPosition.position -eq 1 -and
+        $groupPosition.prioritized -and $behind.prioritized -and $behind.position -eq 2) 'A replay undid later user instructions or MCP hid the new positions.'
+    'PASS explicit local promotion of a queued test and whole group is visible over MCP and replay-safe'
     Stop-McpTestClient $one
     $one=$null
     $lock.Dispose()
@@ -293,7 +317,6 @@ function Get-RdpTask {
         Assert-McpQueue ($bad.isError -and $bad.structuredContent.reason -ceq 'approvalRequired' -and
             !(Test-Path "$inbox\$reqId.*") -and !(Test-Path "$lab\registry\external.$reqId.*")) 'Managed approval or preview authorized external execution.'
     }
-    $entry="$root\skills\rdp-test-runner\scripts\Invoke-RdpTest.ps1"
     $permit=& "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -File $entry -InstallRoot $lab -Action authorizeExternal -Project example -Suite first -SessionId 3 -Snapshot $reg.snapshot -RequestId $reqId | ConvertFrom-Json
     Assert-McpQueue ($LASTEXITCODE -eq 0 -and $permit.canSubmit) 'Could not authorize exact local request.'
     $digest=(Get-FileHash "$lab\registry\external.$reqId.permit").Hash

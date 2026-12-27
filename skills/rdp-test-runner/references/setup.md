@@ -88,7 +88,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.17.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.18.0') { throw "Unexpected version of $name" }
 }
 & .\scripts\Invoke-RdpTest.ps1 -Action desktop -InstallRoot $runner
 ~~~
@@ -311,9 +311,13 @@ if ($notice.reminderClaimed) {
 
 ## 多项目排队
 
+默认按入队先后执行。用户另行明确要求优先时，核实原 ID 和专用会话，使用 `& $entry -Action prioritize -JobId $id`。仅限原提交会话的排队中用例、探测或整个组。已派发任务、正在执行的组及交接保护不可超越，队列暂停时只调序，不恢复。查询 `position` 核对顺序，原入队 `sequence`、ID 和超时不变。同一 ID 重复请求无额外效果。另一项新请求优先时，原已优先项退居其后。旧版调度进程仍在等待时暂不调序。
+
 ### 静默估时
 
 `run`、`probe`、`resume` 和 `status` 支持可选的 `-Impact blocking|background` 与 `-NeededBy`。例如用户明确要求在北京时间 2030 年 5 月 1 日 16 点前完成检查，且依赖结果才能交付时，可在原命令末尾加 `-Impact blocking -NeededBy '2030-05-01T16:00:00+08:00'`。不传对话内容。相关信息不写入队列，旧版执行器省略这两个参数。
+
+v0.3.18 起，用户明确表示紧急或不急时，传 `-UserUrgency urgent` 或 `-UserUrgency normal`。对同一任务后续的 `status` 和 `wait`（开始或完成）重复传入最新指令，优先于推断。原因分别为 `userUrgent` 和 `userNormal`，不改变实际排位。
 
 `estimate.urgency.level` 可为 `high`、`elevated`、`normal`、`low` 或 `unknown`。`reason` 说明判断依据。`slackSeconds`、`slowSlackSeconds` 分别表示按典型和偏慢耗时计算的剩余余量，可以为负或未知。已到期或典型估算会用尽时间时为高，偏慢情形有风险、预计可能排队超时或阻塞后续步骤时为较高。没有期限、依赖或排队超时风险等依据时保留未知。
 
@@ -389,9 +393,13 @@ text(output)
 
 保留本轮调用。用 `functions.wait` 收取同一调用的完整结果，没有其他工作时可以直接挂起等待。核对命令退出码及 JSON 中的 ID、状态、审批和结果文件，`unverified` 需要排查命令错误。这里的空输入只收取同一进程的输出。旧入口和 `refresh` 可以用相同方式等待原提交命令返回，不能对这两类任务另发 `wait`。若宿主没有后台通知接口，直接等待同一条 PowerShell 命令返回。工具中断时保留 ID，恢复后再等同一个任务。关闭对话或结束本轮后不会自动发起新对话。不要为此添加定时任务、弹窗或跨对话消息。
 
+### 通用对照授权
+
+优先使用 `rdp_compare(runs, budgetSeconds, requestId)`。传入 2 至 7 个有序的 `{project, suite, snapshot}`，各自使用 `inspect` 核对过的 64 位小写快照摘要。项目和版本可以不同，也可重复。每一项均须已获[自动审批](#自动审批)，脚本只认其精确快照授权。无需额外授予整组权限。执行器先探测一次，所有项共用一个受管桌面、一个排位和 5 至 1800 秒预算。按组 ID 查看 `items`，保留每个子任务的回执。授权不符时停止，不改用其他入口。
+
 ### FrameRai 对照授权
 
-v0.3.14 起，`rdp_compare` 仅提交已适配的 FrameRai 旧入口对照。必须由用户明确授权具体的预建和按需快照及预算上限。授权脚本位于对应版本的源码仓库，使用普通提交账号，不能通过 MCP 授权。下列变量分别为已核对的两个快照目录 ID。
+仅当使用 FrameRai 旧入口的 `rdp_compare(prebuiltSnapshot, onDemandSnapshot, budgetSeconds, requestId)` 时，才需单独授权预建和按需快照及预算上限。此格式不能和 `runs` 混用。授权脚本位于对应版本的源码仓库，使用普通提交账号，不能通过 MCP 授权。下列变量分别为已核对的两个快照目录 ID。
 
 ~~~powershell
 $approval = '.\projects\framerai\Set-ComparisonApproval.ps1'
@@ -423,7 +431,7 @@ try {
 
 ## 自动审批
 
-授权保存在这台电脑执行器的登记目录，随工具包复制的只有代码。使用前确认测试程序和依赖可信、静音、只在独立会话操作，核对参数、环境变量和产物。普通权限程序依然能访问当前账号的文件。两种授权都绑定同一个提交和执行账号、项目、套件与固定参数。默认快照授权还绑定一次登记和完整快照。仅支持嵌入 `asInvoker` 清单且未申请 UIAccess 的直接 EXE。脚本、交互、管理员、权限不明的入口和参数覆盖均不支持自动审批。
+授权保存在这台电脑执行器的登记目录，随工具包复制的只有代码。使用前确认测试程序和依赖可信、静音、只在独立会话操作，核对参数、环境变量和产物。普通权限程序依然能访问当前账号的文件。所有授权都绑定同一个提交和执行账号、项目、套件与固定参数，只限受管桌面上的普通权限非交互测试。快照授权还绑定一次登记和完整快照。直接 EXE 须内嵌 `asInvoker` 清单且未申请 UIAccess。PowerShell 脚本需[单独审核](#脚本精确快照授权)，不允许项目级授权或临时参数覆盖。
 
 部署者在 PowerShell 中用下面的命令管理授权。先检查 `$report`，从实际审查的版本填写 `$reviewed`，不要自动把当前快照当作已授权版本。将套件名和项目名替换为本机已登记的值。
 
@@ -434,7 +442,7 @@ $report = & $entry -Action inspect -Project $project -Suite $suite | ConvertFrom
 $report | Select-Object project,suite,snapshot,requirements,autoApproval
 ~~~
 
-明确同意后，部署者选择一种范围授权。默认的快照授权命令如下。只有安装目录的登记写入者能管理授权。授权不会改变 Windows 权限，也不代替 Codex 的命令审批。
+明确同意后，部署者选择授权范围。以下默认快照授权命令仅用于直接 EXE。只有安装目录的登记写入者能管理授权。授权不会改变 Windows 权限，也不代替 Codex 的命令审批。
 
 ~~~powershell
 $reviewed = '<reviewed 64-character snapshot SHA-256>'
@@ -453,6 +461,30 @@ $key = [guid]::NewGuid().ToString('N')
 ~~~powershell
 & "$runner\Set-AutoApproval.ps1" -Action Revoke -Project $project -Suite $suite -Snapshot $reviewed
 ~~~
+
+### 脚本精确快照授权
+
+在为所有用户安装的 64 位 PowerShell 7.6+（7.x）中用普通权限操作。先核对登记副本和整份快照。未获授权的普通脚本仍报 `unverifiedPermissions`。不允许 `#requires -RunAsAdministrator`、需要人工交互或会自行提权的脚本。
+
+~~~powershell
+$policy = Join-Path $runner 'Set-AutoApproval.ps1'
+$reviewed = '<已核对的 64 位小写快照 SHA-256>'
+$scope = @{ Project=$project; Suite=$suite; Snapshot=$reviewed }
+# 如需固定快照外依赖，列出 1 至 16 个本地文件的绝对路径
+# $scope.ScriptDependency = @('C:\Tools\TestHost.exe')
+$r = & $policy -Action ReviewScript @scope | ConvertFrom-Json
+$r
+~~~
+
+`ReviewScript` 只输出候选记录，`approved=false`。核对 64 位小写 `reviewHash` 及其对应的登记副本、实际调用和依赖。桌面隔离不会限制脚本对用户文件的读写，摘要不能判定行为安全，也无法覆盖全部系统运行时和环境。无法完成审核时停止。
+
+**仅在用户单独明确批准本次审核结果后**，部署者才可用原参数和依赖清单执行下面的命令。不得由 MCP 或测试流程自动授权、替换或续期。
+
+~~~powershell
+& $policy -Action Grant @scope -ScriptReview $r.reviewHash
+~~~
+
+重新 `inspect`，核对 `autoApproval.approved=true`、`autoApproval.scope=scriptSnapshot` 和授权 ID。完整快照、固定参数、工作目录、清单环境、解释器路径、版本、哈希及列出的外部文件都必须匹配。重新登记或内容变化后须重新审核。用原项目、套件和快照执行 `Pause`、`Resume` 或 `Revoke`，无需重复传审核摘要和依赖清单。
 
 ### 项目和测试用例授权
 

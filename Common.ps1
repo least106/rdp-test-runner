@@ -8,7 +8,7 @@ function Get-RdpRunnerFiles {
     'Set-PicPickStartup.ps1','PicPickStartup.cs','Restore-PicPickStartup.cmd','Get-StartupDiagnostics.ps1',
     'Worker.ps1','WorkerSupport.ps1','JobProcess.cs','Observation.cs','JobView.cs','ViewClient.cs','Group.ps1','LegacyGroup.ps1',
     'ProcessActivity.cs','Launch.cs','ExitReview.cs',
-    'Queue.ps1','External.ps1','ExitChoices.ps1','rdp-test.ps1','Register-Project.ps1','Remove-RunnerTask.ps1','probe\Test-Desktop.ps1'
+    'Queue.ps1','External.ps1','ExitChoices.ps1','rdp-test.ps1','Invoke-ConsoleTest.ps1','Register-Project.ps1','Remove-RunnerTask.ps1','probe\Test-Desktop.ps1'
 }
 
 function Invoke-RdpReceiptIO([scriptblock]$Operation) {
@@ -116,7 +116,7 @@ function Get-RdpSnapshotId([string]$Root, [string]$RebuiltExe) {
 
 function ConvertTo-RdpSuite {
     param($Definition, [string]$Root, [string]$Snapshot, $Overrides)
-    $fields = @('executable','arguments','workingDirectory','environment','timeoutSeconds','artifacts','desktopProbe','allowCurrent','argumentOverrides','fingerprints','requiresAdministrator','requiresInteraction','highLoadApps')
+    $fields = @('executable','arguments','workingDirectory','environment','timeoutSeconds','artifacts','desktopProbe','allowCurrent','allowConsole','argumentOverrides','fingerprints','requiresAdministrator','requiresInteraction','highLoadApps')
     foreach ($key in $Definition.PSObject.Properties.Name) {
         if ($key -notin $fields) { throw "Unknown suite field: $key" }
     }
@@ -136,7 +136,7 @@ function ConvertTo-RdpSuite {
     if (-not [IO.Directory]::Exists($cwd)) { throw "Missing working directory: $cwd" }
     if ($Definition.timeoutSeconds -isnot [int] -and $Definition.timeoutSeconds -isnot [long] -or
         $Definition.timeoutSeconds -lt 1 -or $Definition.timeoutSeconds -gt 86400) { throw 'timeoutSeconds must be an integer from 1 to 86400.' }
-    foreach ($flag in 'desktopProbe','allowCurrent','requiresAdministrator','requiresInteraction') {
+    foreach ($flag in 'desktopProbe','allowCurrent','allowConsole','requiresAdministrator','requiresInteraction') {
         if ($Definition.PSObject.Properties[$flag] -and $Definition.$flag -isnot [bool]) { throw "Expected boolean: $flag" }
     }
     foreach ($field in 'arguments','artifacts','fingerprints') {
@@ -184,7 +184,7 @@ function ConvertTo-RdpSuite {
         HighLoadApps=[string[]]$Definition.highLoadApps
         IsScript=$isScript; RequiresAdministrator=[bool]$Definition.requiresAdministrator; RequiresInteraction=[bool]$Definition.requiresInteraction
         TimeoutSeconds=[int]$Definition.timeoutSeconds; Artifacts=[string[]]$Definition.artifacts
-        Snapshot=$Snapshot; AllowCurrent=[bool]$Definition.allowCurrent; DesktopProbe=[bool]$Definition.desktopProbe}
+        Snapshot=$Snapshot; AllowCurrent=[bool]$Definition.allowCurrent; AllowConsole=[bool]$Definition.allowConsole; DesktopProbe=[bool]$Definition.desktopProbe}
 }
 
 # These names can delay a handoff. They never select an application for exit.
@@ -397,23 +397,102 @@ function Get-RdpProjectMismatch($Grant,$Bound) {
     } catch { return 'buildUnavailable' }
 }
 
+# A review describes one invocation, never a class of scripts. All project
+# files, including dependencies, have already been hashed by Resolve-RdpSuite.
+function Get-RdpReviewedArguments($Bound) {
+    $argv=$Bound.Arguments
+    if (!$Bound.IsScript -or $argv.Count -lt 6 -or
+        ($argv[0..4] -join ' ') -cne '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File' -or
+        $argv[5].Contains('{output}') -or [IO.Path]::GetExtension($argv[5]) -ine '.ps1') {
+        throw 'Unexpected PowerShell entry point.'
+    }
+    # Use the machine's normal execution policy for reviewed test scripts.
+    '-NoProfile','-NonInteractive','-File'
+    $argv[5..($argv.Count-1)]
+}
+
+function Get-RdpScriptReview($Config,$Project,$Suite,$Sid,$Bound,[string[]]$Dependencies) {
+    $shell=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PowerShell\7\pwsh.exe'
+    if ($Sid -cne $Config.targetSid -or $Sid -cne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -or
+        !$Bound.IsScript -or $Bound.RequiresAdministrator -or $Bound.RequiresInteraction -or
+        $Bound.RegistrationId -cnotmatch '\A[a-f0-9]{32}\z' -or $Bound.Snapshot -cnotmatch '\A[a-f0-9]{64}\z' -or
+        $PSEdition -ne 'Core' -or $PSVersionTable.PSVersion.Major -ne 7 -or $PSVersionTable.PSVersion.Minor -lt 6 -or
+        ![Environment]::Is64BitProcess -or $Bound.Executable -ine $shell -or (Get-RdpPowerShell) -ine $shell) {
+        throw 'Expected a same-account, non-interactive standard script and the machine installation of PowerShell 7.6+.'
+    }
+    $root=Get-RdpLocalPath $Bound.SnapshotRoot -Directory
+    if ($root -ine [IO.Path]::Combine($Config.snapshotRoot,$Bound.RegistrationId)) { throw 'Unexpected registration directory.' }
+    Assert-RdpRelativePath $Bound.ManifestName
+    [string[]]$argv=@(Get-RdpReviewedArguments $Bound)
+    $file=Get-RdpLocalPath $argv[3]
+    $cwd=Get-RdpLocalPath $Bound.WorkingDirectory -Directory
+    if (!$file.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase) -or
+        ($cwd -ine $root -and !$cwd.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase))) {
+        throw 'Script entry and working directory must be in this snapshot.'
+    }
+    $errors=$null
+    $ast=[Management.Automation.Language.Parser]::ParseFile($file,[ref]$null,[ref]$errors)
+    if ($errors.Count -or $ast.ScriptRequirements.IsElevationRequired) {
+        throw 'Script syntax errors or an explicit administrator requirement prevent review.'
+    }
+    $envMap=[ordered]@{}
+    [string[]]$keys=@($Bound.Environment.Keys)
+    [array]::Sort($keys,[StringComparer]::Ordinal)
+    foreach ($key in $keys) {
+        if ($key -ieq 'PSExecutionPolicyPreference') { throw 'A reviewed script cannot override execution policy.' }
+        $envMap[$key]=$Bound.Environment[$key]
+    }
+    if ($Dependencies.Count -gt 16) { throw 'Specify at most 16 additional local files.' }
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $extra=@(foreach ($path in $Dependencies) {
+        if (!$path -or $path.Substring(2).Contains(':')) { throw 'Expected a local dependency file.' }
+        $path=Get-RdpLocalPath $path
+        if (!$seen.Add($path)) { throw 'Duplicate local dependency.' }
+        [ordered]@{path=$path;sha256=(Get-RdpFileDigest $path)}
+    })
+    $runtime=@(foreach ($name in 'pwsh.exe','pwsh.dll','System.Management.Automation.dll') {
+        $path=Get-RdpLocalPath (Join-Path $PSHOME $name)
+        [ordered]@{path=$path;sha256=(Get-RdpFileDigest $path)}
+    })
+    $details=[ordered]@{version=1;project=$Project;suite=$Suite;sid=$Sid;registration=$Bound.RegistrationId
+        snapshot=$Bound.Snapshot;manifest=$Bound.ManifestName;entry=$file;entrySha256=(Get-RdpFileDigest $file)
+        workingDirectory=$cwd;arguments=$argv;environment=$envMap;desktopProbe=$Bound.DesktopProbe;allowConsole=$Bound.AllowConsole
+        timeoutSeconds=$Bound.TimeoutSeconds;powerShell=$PSVersionTable.PSVersion.ToString();runtime=$runtime;dependencies=$extra}
+    $bytes=[Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $details -Depth 6 -Compress))
+    $details.reviewHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    [pscustomobject]$details
+}
+
+function Get-RdpScriptMismatch($Config,$Project,$Suite,$Sid,$Bound,$Grant) {
+    if ($Grant.reviewHash -isnot [string] -or $Grant.reviewHash -cnotmatch '\A[a-f0-9]{64}\z' -or
+        $Grant.dependencies -isnot [array] -or $Grant.dependencies.Count -gt 16) { return 'approvalMismatch' }
+    foreach ($item in $Grant.dependencies) { if ($item -isnot [string]) { return 'approvalMismatch' } }
+    try {
+        $current=Get-RdpScriptReview $Config $Project $Suite $Sid $Bound $Grant.dependencies
+        if ($current.reviewHash -cne $Grant.reviewHash) { return 'scriptReviewChanged' }
+    } catch { return 'scriptReviewUnavailable' }
+}
+
 function Get-RdpAutoApproval($Config,$Project,$Suite,$Sid,$Bound,$Requirements,$Overrides) {
+    $scriptEntry=$Requirements.script -or $Bound.IsScript
     $decision = [ordered]@{eligible=$false;approved=$false;reason=$null;grantId=$null;scope=$null}
     $decision.reason = if ($Requirements.requiresAdministrator) { 'elevationRequired' }
         elseif ($Requirements.requiresInteraction) { 'interactiveRequired' }
-        elseif ($Requirements.script -or $Requirements.executionLevel -cne 'asInvoker' -or $Requirements.uiAccess) { 'unverifiedPermissions' }
+        elseif ($Requirements.uiAccess -or (!$scriptEntry -and $Requirements.executionLevel -cne 'asInvoker') -or
+            ($scriptEntry -and (!$Bound.IsScript -or !$Requirements.script -or $Requirements.executionLevel -cne 'unknown'))) { 'unverifiedPermissions' }
         elseif ($Sid -ne $Config.targetSid) { 'differentAccount' }
         elseif ($null -ne $Overrides -and @($Overrides.PSObject.Properties).Count) { 'argumentsChanged' }
         elseif ($Bound.RegistrationId -cnotmatch '\A[0-9a-f]{32}\z') { 'unknownRegistration' }
     if ($decision.reason) { return [pscustomobject]$decision }
-    $decision.eligible = $true
+    $decision.eligible = !$scriptEntry
     $path = Get-RdpApprovalPath $Config $Project $Suite $Sid
-    $decision.reason = 'approvalRequired'
+    $decision.reason = if ($scriptEntry) { 'unverifiedPermissions' } else { 'approvalRequired' }
     if ([IO.File]::Exists($path)) {
         $grant = Read-RdpJson $path
         if ($grant -isnot [pscustomobject] -or $grant.version -isnot [int] -and $grant.version -isnot [long] -or
             $grant.version -ne 1 -or $grant.grantId -isnot [string] -or $grant.grantId -cnotmatch '\A[0-9a-f]{32}\z' -or
-            $grant.scope -isnot [string] -or $grant.scope -cnotin 'managed-default-args','project' -or
+            $grant.scope -isnot [string] -or $grant.scope -cnotin 'managed-default-args','project','script-snapshot' -or
+            $scriptEntry -ne ($grant.scope -ceq 'script-snapshot') -or
             $grant.project -isnot [string] -or $grant.project -cne $Project -or $grant.suite -isnot [string] -or $grant.suite -cne $Suite -or
             $grant.submitterSid -isnot [string] -or $grant.submitterSid -cne $Sid -or
             $grant.targetSid -isnot [string] -or $grant.targetSid -cne $Config.targetSid -or
@@ -422,11 +501,13 @@ function Get-RdpAutoApproval($Config,$Project,$Suite,$Sid,$Bound,$Requirements,$
             $decision.reason = 'approvalMismatch'
             return [pscustomobject]$decision
         }
-        $decision.scope = if ($grant.scope -ceq 'project') { 'project' } else { 'snapshot' }
+        $decision.scope = if ($scriptEntry) { 'scriptSnapshot' } elseif ($grant.scope -ceq 'project') { 'project' } else { 'snapshot' }
         $decision.reason = if ($grant.PSObject.Properties['paused'] -and ($grant.paused -isnot [bool] -or $grant.paused)) { 'approvalPaused' }
             elseif ($decision.scope -eq 'project') { Get-RdpProjectMismatch $grant $Bound }
             elseif ($grant.snapshot -cne $Bound.Snapshot -or $grant.registrationId -cne $Bound.RegistrationId) { 'approvalMismatch' }
+            elseif ($scriptEntry) { Get-RdpScriptMismatch $Config $Project $Suite $Sid $Bound $grant }
         if (!$decision.reason) {
+            $decision.eligible = $true
             $decision.approved = $true
             $decision.grantId = $grant.grantId
             $decision.reason = 'approved'

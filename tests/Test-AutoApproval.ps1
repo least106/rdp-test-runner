@@ -82,7 +82,7 @@ function Exit-RdpLifecycle {}
         $decision = Get-RdpAutoApproval $cfg 'approval-test' 'normal' $sid @{} @{executionLevel=$level;uiAccess=$ui} $null
         Require ($decision.reason -eq 'unverifiedPermissions') 'UI access or highestAvailable admitted.'
     }
-    'PASS no automatic grants for scripts, UI access, elevation, interaction or unspecified consent'
+    'PASS no implicit grants for scripts, UI access, elevation, interaction or unspecified consent'
     $null = & $tool -Action Grant @scope
     $report = Invoke-TestCli (@('inspect') + $select) 0
     $grant = $report.autoApproval.grantId
@@ -229,6 +229,141 @@ function Exit-RdpLifecycle {}
     Reject-Worker
     $null = Assert-Denied $run 'approvalRequired'
     'PASS pause, resume and revoke stop stale workers and block refresh while paused'
+
+    # The review is local and read-only. Even a reviewed script stays an unknown
+    # execution level and cannot inherit an EXE grant or a project refresh.
+    if ($PSEdition -eq 'Core' -and $PSVersionTable.PSVersion -ge [version]'7.6') {
+        $source = "$lab\script source"
+        [void][IO.Directory]::CreateDirectory("$source\work")
+        $manifest = "$source\desktop-tests.json"
+        $dep = "$lab\external input.txt"
+        $copyDep = "$lab\same bytes.txt"
+        [IO.File]::WriteAllText($dep,'reviewed')
+        [IO.File]::Copy($dep,$copyDep)
+        [IO.File]::WriteAllText("$source\Test.ps1",'param([string]$Label) throw "Review must not execute the test"')
+        [IO.File]::WriteAllText("$source\Admin.ps1","#requires -RunAsAdministrator" + [Environment]::NewLine + 'exit 0')
+        [IO.File]::WriteAllText("$source\work\input.txt",'fixture')
+        [IO.File]::Copy("$dir\TestApp.exe","$source\TestApp.exe")
+        $definition = @{executable='Test.ps1';workingDirectory='work';arguments=@('fixed');timeoutSeconds=10}
+        Write-RdpJson $manifest @{version=1;project='script-test';suites=@{
+            check=$definition; other=$definition
+            declared=($definition + @{requiresAdministrator=$true})
+            manual=($definition + @{requiresInteraction=$true})
+            admin=@{executable='Admin.ps1';workingDirectory='.';timeoutSeconds=10}
+            exe=@{executable='TestApp.exe';workingDirectory='.';timeoutSeconds=10}
+        }}
+        $reg = & "$lab\Register-Project.ps1" -Manifest $manifest -Submitter $sid | ConvertFrom-Json
+        $scope = @{Project='script-test';Suite='check';Snapshot=$reg.snapshot}
+        $select = @('--project','script-test','--suite','check')
+        $run = @('run') + $select + @('--approval','auto')
+        $path = Get-RdpApprovalPath $cfg $scope.Project $scope.Suite $sid
+        function Assert-ScriptRefused($Selection,$Options,[string]$Action='Grant') {
+            $refused = $false
+            try { $null = & $tool -Action $Action @Selection @Options } catch { $refused = $true }
+            $file = Get-RdpApprovalPath $cfg $Selection.Project $Selection.Suite $sid
+            Require ($refused -and ![IO.File]::Exists($file)) "Unexpected $Action for $($Selection.Suite)."
+        }
+        $null = Assert-Denied $run 'unverifiedPermissions'
+        $review = & $tool -Action ReviewScript @scope -ScriptDependency $dep | ConvertFrom-Json
+        Require ($review.reviewHash -cmatch '\A[a-f0-9]{64}\z' -and $review.approved -eq $false -and
+            ![IO.File]::Exists($path)) 'Review created a grant or omitted its exact digest.'
+        Require (($review.arguments -join '|') -ceq "-NoProfile|-NonInteractive|-File|$($reg.snapshotRoot)\Test.ps1|fixed" -and
+            $review.workingDirectory -ceq "$($reg.snapshotRoot)\work" -and $review.runtime[0].path -ieq $ps -and
+            $review.dependencies.Count -eq 1 -and $review.dependencies[0].path -ceq $dep -and
+            $review.dependencies[0].sha256 -ceq (Get-FileHash -LiteralPath $dep).Hash) 'Reviewed invocation does not match the script or its dependencies.'
+        $consent = @{ScriptReview=$review.reviewHash;ScriptDependency=$dep}
+        foreach ($name in 'manual','admin','declared','exe') {
+            $invalid=$scope.Clone()
+            $invalid.Suite=$name
+            Assert-ScriptRefused $invalid @{} ReviewScript
+            Assert-ScriptRefused $invalid $consent
+        }
+        $other=$scope.Clone()
+        $other.Suite='other'
+        Assert-ScriptRefused $other $consent
+        Assert-ScriptRefused $scope @{}
+        Assert-ScriptRefused $scope ($consent + $build)
+        Assert-ScriptRefused $scope @{ScriptReview=('9'*64);ScriptDependency=$dep}
+        Assert-ScriptRefused $scope @{ScriptReview=$review.reviewHash}
+        Assert-ScriptRefused $scope @{ScriptReview=$review.reviewHash;ScriptDependency=$copyDep}
+        [IO.File]::WriteAllText($dep,'modified')
+        Assert-ScriptRefused $scope $consent
+        [IO.File]::WriteAllText($dep,'reviewed')
+        'PASS script review binds a specific ordinary suite and exact dependency paths and bytes without granting access'
+
+        $signed = & $tool -Action Grant @scope @consent | ConvertFrom-Json
+        $report = Invoke-TestCli (@('inspect') + $select) 0
+        Require ($signed.approved -and $signed.scope -ceq 'scriptSnapshot' -and $report.autoApproval.approved -and
+            $signed.grantId -ceq $report.autoApproval.grantId -and $report.autoApproval.scope -ceq 'scriptSnapshot' -and
+            $report.requirements.script -and $report.requirements.executionLevel -ceq 'unknown') 'Script approval changed permission evidence.'
+        Invoke-TestCli $run 1 '*Reached scheduling*'
+        $request.project=$scope.Project
+        $request.suite=$scope.Suite
+        $request.snapshot=$scope.Snapshot
+        $request.approvalId=$signed.grantId
+        $null = Resolve-RdpBoundSuite $context $cfg
+        Require ($context.Result.autoApproved -and $context.Result.approvalScope -ceq 'scriptSnapshot') 'Worker rejected reviewed script.'
+        $request.overrides=[pscustomobject]@{label='alternative'}
+        Reject-Worker
+        $request.overrides=[pscustomobject]@{}
+        $context.Bound.Arguments[-1]='alternative'
+        Reject-Worker
+        $context.Bound.Arguments[-1]='fixed'
+        $context.Bound.WorkingDirectory=$reg.snapshotRoot
+        Reject-Worker
+        $context.Bound.WorkingDirectory=$review.workingDirectory
+        $context.Bound.Executable="$dir\TestApp.exe"
+        Reject-Worker
+        $context.Bound.Executable=$ps
+        $stored=Read-RdpJson $path
+        $legacy=[ordered]@{}
+        foreach ($key in 'version','grantId','project','suite','submitterSid','targetSid','snapshot','paused','registrationId','created') {
+            $legacy[$key]=$stored.$key
+        }
+        $legacy.version=1
+        $legacy.scope='managed-default-args'
+        Write-RdpJson $path $legacy -Replace
+        Reject-Worker
+        Write-RdpJson $path $stored -Replace
+        Assert-RdpAutoApproval $context
+        'PASS reviewed PowerShell grants work with fixed arguments and reject overrides and legacy executable grants'
+
+        [IO.File]::WriteAllText($dep,'modified')
+        Reject-Worker
+        $state = & $tool -Action Status @scope | ConvertFrom-Json
+        Require ($state.granted -and !$state.approved) 'External dependency drift did not invalidate consent.'
+        [IO.File]::WriteAllText($dep,'reviewed')
+        $fixture="$($reg.snapshotRoot)\work\input.txt"
+        [IO.File]::WriteAllText($fixture,'drifted')
+        $state = & $tool -Action Status @scope | ConvertFrom-Json
+        Require ($state.granted -and !$state.approved) 'A modified snapshot dependency was accepted.'
+        [IO.File]::WriteAllText($fixture,'fixture')
+        Assert-RdpAutoApproval $context
+        'PASS worker and status reject external dependency drift and changed snapshot contents'
+
+        $paused = & $tool -Action Pause @scope | ConvertFrom-Json
+        Require ($paused.paused -and !$paused.approved) 'Script grant stayed active after pause.'
+        Reject-Worker
+        $resumed = & $tool -Action Resume @scope | ConvertFrom-Json
+        Require ($resumed.approved -and $resumed.grantId -cne $signed.grantId) 'Script resume failed to rotate identity.'
+        Reject-Worker
+        $request.approvalId=$resumed.grantId
+        Assert-RdpAutoApproval $context
+        $null = & $tool -Action Revoke @scope
+        Reject-Worker
+        $null = Assert-Denied $run 'unverifiedPermissions'
+        $null = & $tool -Action Grant @scope @consent
+        $again = & "$lab\Register-Project.ps1" -Manifest $manifest -Submitter $sid -Replace | ConvertFrom-Json
+        $state = & $tool -Action Status @scope | ConvertFrom-Json
+        Require ($again.snapshot -ceq $reg.snapshot -and $state.granted -and !$state.approved) 'Re-registration carried script permission forward.'
+        $null = & $tool -Action Revoke @scope
+        Assert-ScriptRefused $scope $consent
+        $standalone = & $tool -Action ReviewScript @scope | ConvertFrom-Json
+        $updated = & $tool -Action Grant @scope -ScriptReview $standalone.reviewHash | ConvertFrom-Json
+        Require ($updated.approved -and $updated.scope -ceq 'scriptSnapshot' -and $standalone.dependencies.Count -eq 0) 'Fresh self-contained script review did not work.'
+        $null = & $tool -Action Revoke @scope
+        'PASS pause, resume, revoke and identical re-registration invalidate old script decisions'
+    }
 } finally {
     $resolved = (Get-Item -LiteralPath $lab).FullName
     if ([IO.Path]::GetDirectoryName($resolved) -ieq $parent -and [IO.Path]::GetFileName($resolved) -ceq $leaf) {

@@ -6,7 +6,7 @@ Use the [installation variables](usage.en.md) and a trusted, silent test snapsho
 
 ## Opt in to unattended tests
 
-Inspect and review the exact registered snapshot, including all code and dependencies. The operator may choose one grant per account, project and named suite. Local grants only allow a managed desktop, fixed arguments and a direct EXE with an embedded `asInvoker` manifest and no UIAccess. Scripts, elevation, interaction and overrides are excluded.
+Inspect and review the registered snapshot, including all code and dependencies. The operator may choose one grant per account, project and named suite. Unattended runs require a same-account managed desktop, fixed arguments and a noninteractive, standard-user suite. Direct EXEs need an embedded `asInvoker` manifest without UIAccess. PowerShell scripts require a [separate review](#review-a-powershell-script) for each exact snapshot.
 
 - **Snapshot** is the default. Any re-registration invalidates the grant, including an identical replacement.
 - **Project** accepts a rebuilt test EXE at one reviewed path. It pins the local source root, build definition, suite and all other snapshot files. Grant this only when you trust future code on this machine. Path and hash checks cannot establish who built the executable. A limited process can still access user files.
@@ -25,9 +25,35 @@ Use `& $policy -Action Status -Project $project -Suite $suite` to see the origin
 
 For unattended runs require `-RequireAutoApproval` or CLI `--approval auto`. Check `autoApproved=true` and compare `approvalId` to the inspected `autoApproval.grantId`. The worker rechecks the grant before each child. An `approvalRequired` response stops the workflow. Never retry by dropping the guard. Revocation blocks future launches. Cancel a running task separately. Ordinary one-off invocations remain available when specifically authorized. These controls do not change UAC, Codex permissions or file access.
 
-Use `-Mode interactive -SessionId $session` for a designated visible session. Omit the session ID to wait for an operator. Never combine `-Mode interactive` and `-ExistingOnly`.
+### Review a PowerShell script
+
+Use the machine-wide installation of 64-bit PowerShell 7.6+ (7.x) as a standard user. Set the [installation variables](usage.en.md), registered project and suite names, and verified snapshot. Scripts declaring `#requires -RunAsAdministrator` are ineligible. Project grants never apply to scripts.
+
+~~~powershell
+$policy = Join-Path $runner 'Set-AutoApproval.ps1'
+$reviewed = '<verified 64-character lowercase snapshot SHA-256>'
+$scope = @{ Project=$project; Suite=$suite; Snapshot=$reviewed }
+# For external dependencies, list 1 to 16 absolute local file paths
+# $scope.ScriptDependency = @('C:\Tools\TestHost.exe')
+$r = & $policy -Action ReviewScript @scope | ConvertFrom-Json
+$r
+~~~
+
+`ReviewScript` returns `approved=false` and a 64-character lowercase `reviewHash`. Inspect the registered copy, everything it invokes, its inputs and its actual dependencies. Scripts can read and modify user files. Hashes cannot determine whether code is safe or cover the entire system runtime and environment. If the review is incomplete, stop.
+
+**Only after separate, explicit approval of that review**, grant access locally with the original parameters and dependency list. MCP cannot issue or renew grants.
+
+~~~powershell
+& $policy -Action Grant @scope -ScriptReview $r.reviewHash
+~~~
+
+Use `inspect` to check `autoApproval.approved=true` and `autoApproval.scope=scriptSnapshot`. An unapproved ordinary script still reports `unverifiedPermissions`. Re-registration or changes to the snapshot, fixed arguments, working directory, manifest environment, interpreter path, version, hash or listed files invalidate the match. Review new versions separately. Use `Pause`, `Resume` or `Revoke` with the original project, suite and snapshot.
+
+For [cross-project comparisons](mcp.en.md#cross-project-comparisons), `rdp_compare(runs, budgetSeconds, requestId)` checks each run independently. A grant for one project cannot cover another.
 
 ## Check permissions and request operator assistance
+
+Use `-Mode interactive -SessionId $session` for a designated visible session. Omit the session ID to wait for an operator. Never combine `-Mode interactive` and `-ExistingOnly`.
 
 Use `& $entry -Action inspect -Project $project -Suite $suite` before probing. It validates the registered snapshot and reads the embedded EXE manifest without connecting. Use the optional suite booleans `requiresAdministrator` and `requiresInteraction` for additional requirements. Scripts, child processes and compatibility settings may impose requirements that static inspection cannot detect.
 

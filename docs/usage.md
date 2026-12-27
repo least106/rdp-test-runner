@@ -42,6 +42,17 @@ if ($job.state -eq 'passed') { .\tests\Confirm-DesktopResult.ps1 -JobDirectory $
 
 `smoke` 验证按钮点击及截图。另一个套件 `failure-evidence` 故意令断言失败，用来检查失败证据和退出码。
 
+## 本次在主桌面直接测试
+
+只有本人明确指定本次测试使用主桌面时才使用此入口。测试可能打断当前操作。清单须 **事先** 声明 `"allowConsole": true`，旧的 `allowCurrent` 无效。先用 `inspect` 核对项目、用例和快照。仅限普通权限、无桌面探测的非交互测试。脚本还要有[精确快照授权](security.md#审核-powershell-脚本)。
+
+~~~powershell
+$newId = [guid]::NewGuid().ToString('N')
+& "$runner\Invoke-ConsoleTest.ps1" -ConfirmConsole -Project $project -Suite $suite -Snapshot $snapshot -RequestId $newId
+~~~
+
+要转移已有排队单项，在同一命令追加 `-QueuedJobId $oldId`。先核对原单项仍在等待且内容匹配，再取消原排队，保留其回执。按新 ID 在 `state\console\<新 ID>` 核对执行结果。已派发任务和整组不能搬移。此入口不会通过 MCP 自动触发。
+
 ## 查询结果
 
 自动桌面受阻时，先看 `desktopBlocker`。其中 `session` 是已核实的同账号会话号，`protocol` 是连接类型，`ownership` 和 `state` 说明谁在管理及当时的连接状态。身份未核实时不提供会话号。
@@ -135,6 +146,10 @@ v0.3.16 起，查询受限时按会话和创建时间复核原 PID。`exited` �
 
 [暂停、恢复与交接保护](../skills/rdp-test-runner/references/setup.md#测试桌面交接保护) · [多项目排队](../skills/rdp-test-runner/references/setup.md#多项目排队) · [接收完成通知](../skills/rdp-test-runner/references/setup.md#把结果送回当前对话) · [接入已有调度器](../skills/rdp-test-runner/references/setup.md#接入已有调度器)
 
+### 明确要求优先执行
+
+用户明确要求某项优先时，从原提交会话执行 `& $entry -Action prioritize -JobId $id`。指定仍在排队的单项、探测或整个组。已开始的工作和交接保护继续占位，指定项排在其后，其他任务相对次序不变。暂停仍生效，原超时继续计算。用 `position` 和 `prioritized` 核对，`sequence` 仅表示原入队顺序。重复同一请求不会再次调序。若仍有旧版调度器排队，先等它完成。
+
 ### 静默估时
 
 `queue` 的每一项和提交、查询时返回的未完成任务可包含 `estimate`。工具不会因排队太久打断你、调整顺序或切换到工作桌面。
@@ -148,6 +163,8 @@ v0.3.16 起，查询受限时按会话和创建时间复核原 PID。`exited` �
 
 ### 预测紧急程度
 
+用户说“很急”时传 `-UserUrgency urgent`，说“不急”时传 `-UserUrgency normal`。这两项指令优先于预测，返回 `high/userUrgent` 或 `normal/userNormal`。适用于 `run`、`probe`、`resume`、`status` 和等待开始或完成的 `wait`。按原 ID 继续查询时重新传入。原生命令行用 `--user-urgency`。
+
 提交或查询时可给出这次工作的依赖和期限。例如发布要等本次检查通过，且有明确的交付时间。
 
 ~~~powershell
@@ -156,7 +173,7 @@ v0.3.16 起，查询受限时按会话和创建时间复核原 PID。`exited` �
 
 `run`、`probe`、`resume`、`status` 都支持这两项。独立的例行检查可用 `-Impact background`。期限要带秒和时区。不确定时可省略任一项。原生命令行对应 `--impact` 和 `--needed-by`。参数只用于当次回复，不保存或传给程序。
 
-`estimate.urgency` 的 `level` 与 `reason` 表示判断和依据。`high` 表示已到期或按典型耗时将用尽时间。`elevated` 表示偏慢情况下可能赶不上、可能触及排队上限，或结果阻塞下一步。时间充足时为 `normal`，后台例行任务为 `low`。缺少判断依据时为 `unknown`。`slackSeconds` 与 `slowSlackSeconds` 给出两种情形下的时间余量。即使显示紧急，任务仍在原位置静默排队，权限和超时均不改变。
+`estimate.urgency` 的 `level` 与 `reason` 表示判断和依据。`high` 表示未指定时已到期或按典型耗时将用尽时间。`elevated` 表示偏慢情况下可能赶不上、可能触及排队上限，或结果阻塞下一步。时间充足时为 `normal`，后台例行任务为 `low`。缺少判断依据时为 `unknown`。`slackSeconds` 与 `slowSlackSeconds` 给出两种情形下的时间余量。即使显示紧急，任务仍在原位置静默排队，权限和超时均不改变。
 
 ## 原生命令行
 

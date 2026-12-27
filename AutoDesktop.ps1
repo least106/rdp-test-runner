@@ -69,7 +69,7 @@ function New-RdpStartupTools([string]$Destination) {
 
 function New-RdpCoreBinary([string]$Destination) {
     . "$PSScriptRoot\Session.ps1"
-    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.17.0")]'
+    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.18.0")]'
     # Both dispatch and the worker inspect the executable. Compile this once,
     # outside the queue lock, rather than invoking Add-Type for each job.
     $extra = foreach ($file in 'DesktopHost.cs','JobProcess.cs','Observation.cs') {

@@ -317,6 +317,14 @@ function Invoke-RdpJobProcess {
     if ($Context.Request.requireAutoApproval) {
         # Recheck grant revocation immediately before each child, including the desktop probe.
         Assert-RdpAutoApproval $Context
+        if ($isTest -and $Context.Bound.IsScript) {
+            if ($Context.Result.approvalScope -cne 'scriptSnapshot' -or $Program -cne $Context.Bound.Executable -or
+                $WorkingDirectory -cne $Context.Bound.WorkingDirectory) { throw 'Unbound script invocation.' }
+            [string[]]$childArguments=@(foreach ($v in (Get-RdpReviewedArguments $Context.Bound)) { $v.Replace('{output}', $Output) })
+            # The scheduler may use a process-local policy for its own bootstrap.
+            # Do not propagate it to a reviewed test.
+            $childEnvironment['PSExecutionPolicyPreference']=''
+        }
     }
     $Context.Result.stage = 'launch'
     try {

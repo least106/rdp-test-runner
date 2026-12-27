@@ -7,10 +7,10 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Queue.ps1"
 
 function New-RdpTimingContext($Options) {
-    foreach ($key in '--impact','--needed-by') {
+    foreach ($key in '--impact','--needed-by','--user-urgency') {
         if ($Options.ContainsKey($key) -and [string]::IsNullOrWhiteSpace($Options[$key])) { throw "Empty $key." }
     }
-    [RdpTest.TimingContext]::new($Options['--impact'],$Options['--needed-by'])
+    [RdpTest.TimingContext]::new($Options['--impact'],$Options['--needed-by'],$Options['--user-urgency'])
 }
 
 function Write-RdpReply($Value) {
@@ -199,8 +199,8 @@ try {
         Write-RdpReply @{state='verified';version=[RdpTest.QueueStore].Assembly.GetName().Version.ToString()}
         exit 0
     }
-    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','preflight','preview','authorizeexternal','submitexternal','comparesuites','refresh','queue','resources','pause','resumequeue','allowhandoff','run','resume','status','observe','view','group','submitgroup','group-worker','compare','compare-worker','cancel','stop','review','remind','claim','recover','delivered','drain','preparelaunch','launch') {
-        throw 'Usage: rdp-test sessions | preflight --project NAME --suite NAME --session N | authorizeexternal|submitexternal --project NAME --suite NAME --session N --snapshot HASH --request-id ID | preview ID | comparesuites --runs CSV --budget-seconds N --request-id ID | projects | desktop | queue | resources | pause | resumeQueue | allowHandoff ID | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300] [--delivery tracked]] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300] [--delivery tracked]] | prepareLaunch ID --paths PATHS [--foreground-last] | launch ID --paths PATHS --launch-id DIGEST [--foreground-last] | group|submitgroup --project NAME --suites CSV --budget-seconds N --request-id ID | view ID | observe ID [--screenshot] | status ID [--impact blocking|background] [--needed-by ISO8601] | cancel ID | stop ID | claim ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac|showConsoleUac [--batch ID]'
+    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','preflight','preview','authorizeexternal','submitexternal','comparesuites','refresh','queue','resources','pause','resumequeue','allowhandoff','prioritize','run','resume','status','observe','view','group','submitgroup','group-worker','compare','compare-worker','cancel','stop','review','remind','claim','recover','delivered','drain','preparelaunch','launch') {
+        throw 'Usage: rdp-test sessions | preflight --project NAME --suite NAME --session N | authorizeexternal|submitexternal --project NAME --suite NAME --session N --snapshot HASH --request-id ID | preview ID | comparesuites --runs CSV --budget-seconds N --request-id ID | projects | desktop | queue | resources | pause | resumeQueue | prioritize ID | allowHandoff ID | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300] [--delivery tracked]] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300] [--delivery tracked]] | prepareLaunch ID --paths PATHS [--foreground-last] | launch ID --paths PATHS --launch-id DIGEST [--foreground-last] | group|submitgroup --project NAME --suites CSV --budget-seconds N --request-id ID | view ID | observe ID [--screenshot] | status ID [--user-urgency urgent|normal] [--impact blocking|background] [--needed-by ISO8601] | cancel ID | stop ID | claim ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac|showConsoleUac [--batch ID]'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -335,10 +335,10 @@ try {
         if ($reply.state -notin 'awaitingLaunchChoice','started') { exit 4 }
         exit 0
     }
-    if ($command -in 'queue','resources','pause','resumequeue','allowhandoff') {
+    if ($command -in 'queue','resources','pause','resumequeue','allowhandoff','prioritize') {
         $guardId=$null
-        if ($command -eq 'allowhandoff') {
-            if ($args.Count -ne 2 -or $args[1] -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Specify the guarded job ID.' }
+        if ($command -in 'allowhandoff','prioritize') {
+            if ($args.Count -ne 2 -or ![RdpTest.QueueStore]::ValidId($args[1])) { throw 'Specify the original job ID.' }
             $guardId=$args[1]
         } elseif ($args.Count -ne 1) { throw "$command takes no arguments." }
         $gate=Enter-RdpLifecycle -QueueOnly
@@ -429,7 +429,7 @@ try {
         $hints=@{}
         for ($i=2; $i -lt $args.Count; $i+=2) {
             $key=$args[$i]
-            if ($command -ne 'status' -or $key -cnotin '--impact','--needed-by' -or $i+1 -ge $args.Count -or $hints.ContainsKey($key)) {
+            if ($command -ne 'status' -or $key -cnotin '--impact','--needed-by','--user-urgency' -or $i+1 -ge $args.Count -or $hints.ContainsKey($key)) {
                 throw "Unexpected $command option."
             }
             $hints[$key]=[string]$args[$i+1]
@@ -440,6 +440,18 @@ try {
             if ($command -ne 'status') { throw 'A group summary is read-only. Target the active child by ID.' }
             . "$PSScriptRoot\Group.ps1"
             $summary=Get-RdpGroupStatus $config $identity $inbox $id
+            if ($summary.state -ceq 'queued' -and [IO.File]::Exists("$inbox\$id.turn.json")) {
+                $gate=Enter-RdpLifecycle -QueueOnly
+                try {
+                    $turns=@(Get-RdpTurns $config $identity $inbox)
+                    $item=Get-RdpQueueView $inbox $turns | Where-Object id -CEQ $id
+                    if ($item.state -ceq 'queued' -and $item.mode -ceq 'group') {
+                        $summary | Add-Member NoteProperty position $item.position
+                        $summary | Add-Member NoteProperty prioritized $item.prioritized
+                    }
+                } finally { Exit-RdpLifecycle $gate }
+            }
+            Add-RdpStatusEstimate $config $inbox $identity.UserSid $summary $null $null $timing
             Write-RdpReply $summary
             exit ([int]$summary.exitCode)
         }
@@ -510,7 +522,7 @@ try {
         $first = 2
         $allowed = @('--session','--wait','--cleanup','--cleanup-app','--cleanup-paths','--cleanup-description','--cleanup-grace','--delivery','--high-load-apps')
     }
-    if ($command -in 'run','resume','probe') { $allowed+=@('--impact','--needed-by') }
+    if ($command -in 'run','resume','probe') { $allowed+=@('--impact','--needed-by','--user-urgency') }
     for ($i=$first; $i -lt $args.Count; $i+=2) {
         $key = $args[$i]
         if ($key -cnotin $allowed -or $i+1 -ge $args.Count) { throw "Invalid or incomplete option: $key" }
@@ -543,6 +555,7 @@ try {
     $timing=New-RdpTimingContext $options
     $options.Remove('--impact')
     $options.Remove('--needed-by')
+    $options.Remove('--user-urgency')
     if ($options.ContainsKey('--desktop') -and $options['--desktop'] -cnotin 'managed','auto','existing') { throw 'Expected --desktop managed, auto or existing.' }
     $keyId=$options['--request-id']
     if ($options.ContainsKey('--request-id') -and ($keyId -cnotmatch '\A[a-f0-9]{32}\z' -or $keyId -ceq [guid]::Empty.ToString('N'))) {
@@ -657,6 +670,7 @@ try {
         if ($command -eq 'inspect') {
             Write-RdpReply ([pscustomobject]@{project=$project;suite=$suite;snapshot=$snapshot;requirements=$requirements
                 autoApproval=$approval;cleanupTarget=$bound.CleanupTarget;highLoadApps=$bound.HighLoadApps
+                allowConsole=[bool]$bound.AllowConsole;desktopProbe=[bool]$bound.DesktopProbe
                 recommendedMode=$(if ($requirements.requiresAdministrator) {'unsupported'} elseif ($requirements.requiresInteraction) {'interactive'} else {'auto'})})
             exit 0
         }
