@@ -17,8 +17,9 @@ namespace RdpTest
     {
         // RdpCore also builds against Framework references. Only PowerShell
         // Core hosts the pipe; never silently omit the user-only ACL.
-        static readonly PipeOptions Options = PipeOptions.Asynchronous |
-            (PipeOptions)Enum.Parse(typeof(PipeOptions), "CurrentUserOnly");
+        static PipeOptions UserOnly {
+            get { return PipeOptions.Asynchronous | (PipeOptions)Enum.Parse(typeof(PipeOptions), "CurrentUserOnly"); }
+        }
         const int Limit = 1536 * 1024;
         readonly string name;
         readonly int origin;
@@ -51,7 +52,7 @@ namespace RdpTest
         void Listen()
         {
             server = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
-                Options, 128, 16384);
+                UserOnly, 128, 16384);
             read = Accept(server);
             write = null;
         }
@@ -124,7 +125,14 @@ namespace RdpTest
 
         public static string Request(string job, int worker, int target, bool screenshot)
         {
-            using (var pipe = new NamedPipeClientStream(".", Name(job, worker), PipeDirection.InOut, Options,
+            // The inbox Framework viewer is a client only. The worker always
+            // enforces its per-user ACL. Verify server PID and session below.
+#if VIEW_CLIENT
+            const PipeOptions clientOptions = PipeOptions.Asynchronous;
+#else
+            PipeOptions clientOptions = UserOnly;
+#endif
+            using (var pipe = new NamedPipeClientStream(".", Name(job, worker), PipeDirection.InOut, clientOptions,
                        TokenImpersonationLevel.Anonymous)) {
                 pipe.Connect(4500); // preflight may still be drawing the desktop probe
                 int pid, session;

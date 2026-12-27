@@ -379,7 +379,7 @@ function Test-RdpReviewTrace($Config,$Inbox,$Id,$OfferId,$Job) {
 
 # Status is a projection. In particular neither claiming an offer nor starting
 # its worker proves that the Windows prompt was displayed.
-function Add-RdpReviewDelivery($Config,$Inbox,$Status) {
+function Add-RdpDeliveryEvidence($Config,$Inbox,$Status) {
     $r=$Status.exitReview
     if ($Status.mode -cne 'run' -or !$r) { return }
     $offer=if ($r.reviewJobId) { $r.reviewJobId } else { $r.offerId }
@@ -417,6 +417,91 @@ function Add-RdpReviewDelivery($Config,$Inbox,$Status) {
     if ($r.state -ceq 'awaitingChoice' -and $receipt.stage -cne 'notReceived') { $Status.reviewPending=$false }
     $receipt.notify=($receipt.stage -in 'busy','received','failed','declined','expired')
     $Status | Add-Member NoteProperty exitDelivery ([pscustomobject]$receipt) -Force
+}
+
+function Add-RdpReviewDelivery($Config,$Inbox,$Status,$OriginalOffer=$Status.exitReview) {
+    Add-RdpDeliveryEvidence $Config $Inbox $Status
+    if ($Status.mode -cne 'run' -or !$Status.interactive -or $Status.managed) { return }
+
+    # Project only existing evidence. No process access, new decisions or
+    # implied permission to close a program just because it was seen.
+    $delivery=$Status.exitDelivery
+    $review=$Status.exitReview
+    $stage=if ($delivery) { $delivery.stage } else { 'notOffered' }
+    $reason=if ($delivery) { $delivery.reason } else { $review.state }
+    $windows='unknown'
+    if ($delivery.windowsRequestAttempted -eq $true) { $windows='attempted' }
+    elseif ($delivery.windowsRequestAttempted -is [bool] -and $reason -cne 'uncertainDelivery' -and
+        !($review.reviewJobId -and $review.offerId -and $review.state -ceq 'unavailable')) {
+        # When a worker result goes missing, the original offer's placeholder
+        # false cannot tell us whether the helper reached Windows.
+        $windows='notAttempted'
+    }
+    $cleanup=$Status.cleanup
+    $incomplete=[bool](!$cleanup -or $Status.cleanupError -or $cleanup.recordError -or
+        $cleanup.observationError -or $Status.activity.observationError -or $Status.handoffGuard.observationError)
+    $running=$null -eq $Status.exitCode
+    $choice=if ($stage -cin 'preparing','windowsRequested') { 'waitForReview' }
+        elseif ($stage -cin 'declined','kept') { 'keep' }
+        elseif ($stage -ceq 'received' -or $reason -ceq 'uncertainDelivery') { 'checkStatus' }
+        elseif ($Status.reminderPending) { 'awaitReminder' }
+        elseif ($stage -cin 'pendingDelivery','notReceived') { 'awaitChoice' }
+        else { 'manualReview' }
+
+    # Match the original offer even when a timeout before target binding
+    # replaced it with a review receipt that has no PID list. A guard may
+    # observe another application, but it never extends this set.
+    $targets=@{}
+    if ($OriginalOffer.offerId -cmatch '\A[0-9a-f]{32}\z') {
+        foreach ($app in Get-RdpExitInstances $OriginalOffer) {
+            $targets["$($app.pid)/$($app.created)"]=$app.image
+        }
+    }
+    $rows=[ordered]@{}
+    foreach ($source in 'cleanup','guard','activity') {
+        $items=switch ($source) {
+            cleanup { $cleanup.apps }
+            guard { $Status.blockingApps }
+            activity { $Status.activity.externalProcesses }
+        }
+        foreach ($app in $items) {
+            if (!(Test-IsolatedInteger $app.pid) -or $app.pid -le 0 -or $app.created -cnotmatch '\A[0-9]{1,18}\z' -or
+                $app.image -isnot [string] -or $app.image -cnotmatch '\A[^\\/:*?"<>|\p{C}]{1,255}\z') {
+                $incomplete=$true
+                continue
+            }
+            $key="$($app.pid)/$($app.created)"
+            if ($rows.Contains($key)) { continue }
+            # Historical activity alone is not a live process check.
+            $state=if ($source -ne 'activity' -and $app.state -cin 'present','exited','replaced') { $app.state } else { 'unknown' }
+            $listed=$targets[$key] -ceq $app.image
+            $action=if ($state -cin 'exited','replaced') { 'none' }
+                elseif ($running) { 'waitForTest' }
+                elseif (!$listed) { if ($state -ceq 'present') { 'manualReview' } else { 'checkStatus' } }
+                elseif ($state -ceq 'unknown' -and $choice -ceq 'manualReview') { 'checkStatus' }
+                else { $choice }
+            $rows[$key]=[pscustomobject]@{image=$app.image;pid=$app.pid;created=$app.created
+                state=$state;inOffer=$listed;nextAction=$action}
+        }
+    }
+    $apps=@($rows.Values)
+    $remaining=@($apps | Where-Object state -ceq 'present').Count
+    $unknown=@($apps | Where-Object state -ceq 'unknown').Count
+    $next=if ($running) { 'waitForTest' }
+        elseif ($choice -ceq 'waitForReview') { $choice }
+        elseif ($incomplete) { 'checkStatus' }
+        elseif (!$remaining -and !$unknown) { 'none' }
+        elseif ($choice -in $apps.nextAction) { $choice }
+        elseif ('manualReview' -in $apps.nextAction) { 'manualReview' }
+        else { 'checkStatus' }
+    $receipt=[pscustomobject]@{
+        stage=$stage;reason=$reason;windowsRequest=$windows;desktop=$delivery.desktop
+        codexApproval=$(if ($delivery) { $delivery.codexApproval } else { 'notObservable' })
+        apps=$apps;remaining=$remaining;unknown=$unknown;observationIncomplete=$incomplete
+        allExited=(!$running -and !$incomplete -and $apps.Count -gt 0 -and !$remaining -and !$unknown)
+        nextAction=$next
+    }
+    $Status | Add-Member NoteProperty exitReceipt $receipt -Force
 }
 
 function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[string]$BatchId,[switch]$RetryAfterApprovalTimeout) {

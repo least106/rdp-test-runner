@@ -11,7 +11,7 @@ using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("0.3.11.0")]
+[assembly: AssemblyVersion("0.3.12.0")]
 
 namespace RdpTest {
     [DataContract]
@@ -322,6 +322,10 @@ namespace RdpTest {
                 Guid nonce;
                 if (args.Length < 2 || !Guid.TryParseExact(args[1],"N",out nonce)) return 1;
                 string token = nonce.ToString("N");
+                if (args.Length == 2 && args[0] == "--view" && nonce != Guid.Empty && args[1] == token) {
+                    Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+                    return ViewClient.Open(token);
+                }
                 if (args.Length == 2 && args[0] == "--worker" && nonce != Guid.Empty && args[1] == token)
                     return RunWorker(token);
                 if (args.Length == 3 && args[0] == "--shell") return TestShell.Wait(token,Int32.Parse(args[2]));

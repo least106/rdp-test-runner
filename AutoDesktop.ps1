@@ -69,7 +69,7 @@ function New-RdpStartupTools([string]$Destination) {
 
 function New-RdpCoreBinary([string]$Destination) {
     . "$PSScriptRoot\Session.ps1"
-    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.11.0")]'
+    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.12.0")]'
     # Both dispatch and the worker inspect the executable. Compile this once,
     # outside the queue lock, rather than invoking Add-Type for each job.
     $extra = foreach ($file in 'DesktopHost.cs','JobProcess.cs','Observation.cs') {
@@ -81,8 +81,13 @@ function New-RdpCoreBinary([string]$Destination) {
 function New-RdpDesktopBinary([string]$Destination,[switch]$ExitReview,[string]$LaunchPlan) {
     . "$PSScriptRoot\Session.ps1"
     if ($LaunchPlan -and ($ExitReview -or $LaunchPlan -cnotmatch '\A[A-Za-z0-9+/]+=*\z')) { throw 'Invalid launch payload.' }
-    $files = if ($LaunchPlan) { 'ProcessActivity.cs','Launch.cs' } elseif ($ExitReview) { 'ProcessActivity.cs','ExitReview.cs' } else { 'DesktopHost.cs','Viewer.cs','StartupObservation.cs','HostMain.cs' }
+    $files = if ($LaunchPlan) { 'ProcessActivity.cs','Launch.cs' } elseif ($ExitReview) { 'ProcessActivity.cs','ExitReview.cs' } else {
+        'DesktopHost.cs','Viewer.cs','StartupObservation.cs','HostMain.cs','JobView.cs','ViewClient.cs'
+    }
     $sources = [string[]]@((Get-IsolatedTestSessionSource); foreach ($file in $files) { [IO.File]::ReadAllText("$PSScriptRoot\$file").Replace('@@LAUNCH_PLAN@@',$LaunchPlan) })
+    if (!$ExitReview -and !$LaunchPlan) {
+        $sources += "#define VIEW_CLIENT"+[Environment]::NewLine+[IO.File]::ReadAllText("$PSScriptRoot\Observation.cs")
+    }
     New-RdpFrameworkImage $Destination $sources -Automation:([bool]$LaunchPlan)
 }
 

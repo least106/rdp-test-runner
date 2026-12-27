@@ -124,6 +124,23 @@ function Set-RdpDesktopOccupant($Lock, [string]$JobId) {
     $Lock.Flush($true)
 }
 
+function Initialize-RdpGroupDeadline($Context) {
+    $r=$Context.Request
+    if (!$r.PSObject.Properties['groupId'] -and !$r.PSObject.Properties['groupDeadlineUtc']) { return }
+    if ($r.groupId -isnot [string] -or $r.groupId -cnotmatch '\A[0-9a-f]{32}\z' -or
+        $r.groupId -ceq $r.id -or $r.groupId -ceq ('0'*32) -or $r.mode -cnotin 'run','probe' -or
+        $r.managed -isnot [bool] -or !$r.managed -or $r.interactive -or $r.allowCurrent -or
+        ($r.mode -ceq 'run' -and !$r.requireAutoApproval)) { throw 'Invalid group binding.' }
+    $deadline=ConvertTo-RdpTime $r.groupDeadlineUtc
+    $elapsed=[Diagnostics.Stopwatch]::StartNew()
+    $limit=($deadline-[DateTimeOffset]::UtcNow).TotalSeconds
+    if ($limit -gt 1800) { throw 'Invalid group budget.' }
+    $Context.Result.groupId=$r.groupId
+    $Context.Result.groupDeadlineUtc=$deadline.ToString('o')
+    # A suite's own timer restarts after preflight. The group clock must not.
+    $Context | Add-Member NoteProperty GroupBudget @{deadline=$deadline;limit=$limit;clock=$elapsed}
+}
+
 function Assert-RdpRunPending {
     param($Context)
     if ([IO.File]::Exists($Context.Cancel)) {
@@ -131,6 +148,13 @@ function Assert-RdpRunPending {
         $Context.Result.exitCode = 125
         $Context.Result.reason = 'userCancelled'
         throw 'Cancellation requested.'
+    }
+    if ($Context.GroupBudget -and ($Context.GroupBudget.clock.Elapsed.TotalSeconds -ge $Context.GroupBudget.limit -or
+        [DateTimeOffset]::UtcNow -ge $Context.GroupBudget.deadline)) {
+        $Context.Result.state = 'timedOut'
+        $Context.Result.exitCode = 124
+        $Context.Result.reason = 'groupTimeout'
+        throw 'The group reached its execution deadline.'
     }
     if ($Context.Clock.Elapsed.TotalSeconds -ge $Context.Seconds) {
         $Context.Result.state = 'timedOut'
@@ -916,6 +940,8 @@ function Invoke-RdpWorker {
         $context = [pscustomobject]@{Config=$Config; Bound=$null; Requirements=$null; Request=$request; JobId=$JobId; Identity=$identity; SubmitterSid=$submission.Sid
             Cancel=$submission.Cancel; Clock=[Diagnostics.Stopwatch]::StartNew(); Seconds=60; Result=$result
             ActivityPath="$jobDirectory\activity.json"; Since=0L; ReviewHelper=$null}
+        Initialize-RdpGroupDeadline $context
+        if ($context.GroupBudget) { Assert-RdpRunPending $context }
         if ($Config.sharedLockFile) {
             $sharedLock = Enter-RdpSharedLock $context $submission $requestedAt
             Assert-RdpRunPending $context

@@ -652,6 +652,23 @@ exit 0
         New-Submission; $r = Run-Submitted 'timedOut'
         Require ($r.reason -eq 'runtimeTimeout' -and $r.exitCode -eq 124 -and $r.processExitCode -eq 0) 'Lost timeout or child exit code.'
     }
+    Check 'group deadline survives a suite timer reset and does not relax a shorter suite limit' {
+        $gid=[guid]::NewGuid().ToString('N')
+        New-Submission @{mode='probe';managed=$true;groupId=$gid;groupDeadlineUtc=[DateTimeOffset]::UtcNow.AddSeconds(-2).ToString('o')}
+        $r=Run-Submitted 'timedOut'
+        Require ($r.exitCode -eq 124 -and $r.reason -eq 'groupTimeout' -and $r.groupId -ceq $gid -and
+            ![IO.File]::Exists("$root\jobs\$script:job\started.json")) 'Expired group entered the desktop.'
+        $test=[pscustomobject]@{Request=[pscustomobject]@{mode='run';managed=$true;requireAutoApproval=$true;groupId=$gid
+            groupDeadlineUtc=[DateTimeOffset]::UtcNow.AddSeconds(60).ToString('o')};Clock=[Diagnostics.Stopwatch]::StartNew()
+            Cancel="$root\no-cancel";Seconds=60;Result=@{}}
+        Initialize-RdpGroupDeadline $test
+        $test.GroupBudget.limit=0
+        $test.Clock.Restart()
+        Reject { Assert-RdpRunPending $test } '*group reached*'
+        $test.GroupBudget.limit=60
+        $test.Seconds=0
+        Reject { Assert-RdpRunPending $test } '*runtime limit*'
+    }
     Check 'runtime timeout then repeat same suite' {
         $clockSeconds = 1; $fixtureState = 'hang'
         New-Submission; $r = Run-Submitted 'timedOut'; Require ($r.exitCode -eq 124) 'Timeout code lost.'

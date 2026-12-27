@@ -29,11 +29,11 @@ try {
     $kit = "$root\portable\rdp-test-runner"
     $entry = "$kit\scripts\Invoke-RdpTest.ps1"
     $all = @(Get-ChildItem -LiteralPath "$root\portable" -Recurse -File -Force)
-    Require ($all.Count -eq 46) 'Unexpected kit size.'
+    Require ($all.Count -eq 49) 'Unexpected kit size.'
     foreach ($file in 'StartupObservation.cs','StartupManager.cs','StartupFilter.cs','Set-PicPickStartup.ps1',
         'Restore-PicPickStartup.cmd','PicPickStartup.cs','Get-StartupDiagnostics.ps1','Viewer.cs','Set-DesktopIdle.ps1',
         'Dispatch.cs','Launch.cs','Queue.ps1','Set-AutoApproval.ps1','Install-Runner.ps1','ExitReview.cs',
-        'ProcessActivity.cs','Observation.cs') {
+        'ProcessActivity.cs','Observation.cs','JobView.cs','ViewClient.cs','Group.ps1') {
         Require (Test-Path -LiteralPath "$kit\scripts\runner\$file" -PathType Leaf) "Missing runner file $file."
     }
     foreach ($script in 'Start-RdpMcp.ps1','McpServer.cs','McpTools.cs') {
@@ -65,6 +65,8 @@ exit 0
 '@)
     $here = [Diagnostics.Process]::GetCurrentProcess().SessionId
     $run = @('-Action','run','-Project','example','-Suite','smoke')
+    $group = @('-Action','group','-Project','example','-RequestId',('b'*32))
+    $batch = $group+@('-Suites','@probe,smoke,smoke','-BudgetSeconds','120')
     foreach ($tokens in @(
         ($run + @('-SessionId',"$here")),
         @('-Action','probe','-SessionId',"$here"),
@@ -83,6 +85,29 @@ exit 0
         @('-Action','observe','-JobId',('a'*32),'-SessionId','7'),
         @('-Action','observe','-JobId',('a'*32),'-WaitSeconds','10'),
         @('-Action','observe','-JobId',('a'*32),'-ExistingOnly'),
+        @('-Action','view'),
+        @('-Action','view','-JobId',('0'*32)),
+        @('-Action','view','-JobId',('a'*32),'-Screenshot'),
+        @('-Action','view','-JobId',('a'*32),'-SessionId','7'),
+        @('-Action','view','-JobId',('a'*32),'-WaitSeconds','10'),
+        ($batch + @('-SessionId','7')),
+        ($batch + @('-Mode','interactive')),
+        ($batch + @('-Suite','smoke')),
+        ($batch + @('-Manifest',"$runner\runner.json")),
+        ($batch + @('-RequireAutoApproval')),
+        ($group + @('-Suites','smoke,smoke')),
+        ($group + @('-BudgetSeconds','5')),
+        ($group + @('-BudgetSeconds','4','-Suites','smoke,smoke')),
+        ($group + @('-BudgetSeconds','1801','-Suites','smoke,smoke')),
+        ($group + @('-BudgetSeconds','120','-Suites','smoke')),
+        ($group + @('-BudgetSeconds','120','-Suites','a,b,c,d,e,f,g,h,i')),
+        ($group + @('-BudgetSeconds','120','-Suites','a,,b')),
+        ($group + @('-BudgetSeconds','120','-Suites','smoke,@probe')),
+        ($group + @('-BudgetSeconds','120','-Suites','@probe,..\smoke')),
+        ($group + @('-BudgetSeconds','120','-Suites','smoke,NUL')),
+        @('-Action','group','-Project','example','-Suites','smoke,smoke','-BudgetSeconds','5'),
+        ($run + @('-Suites','smoke,smoke')),
+        ($run + @('-BudgetSeconds','5')),
         @('-Action','wait'),
         @('-Action','wait','-JobId','..\other'),
         @('-Action','wait','-JobId',('A'*32)),
@@ -181,7 +206,20 @@ exit 0
     $observe=@('-Action','observe','-JobId',$id)
     $detail=Call-Entry $observe 1
     Require ($detail -like '*Update the runner to v0.3.11*') 'Missing observation support accepted.'
+    $view=@('-Action','view','-JobId',$id)
+    foreach ($request in $view,$batch) {
+        $detail=Call-Entry $request 1
+        Require ($detail -like '*Update the runner to v0.3.12*') 'Missing viewer or group support accepted.'
+    }
     New-RdpCoreBinary "$runner\RdpCore.dll"
+    $reply=Call-Entry $view 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "view $id") 'Viewer changed the job ID or leaked options.'
+    'PASS opening the viewer forwards only the original ID to a compatible runner'
+    foreach ($request in $batch,($group+@('-Suites','a,b','-BudgetSeconds','5')),($group+@('-Suites','a,b,c,d,e,f,g,h','-BudgetSeconds','1800'))) {
+        $reply=Call-Entry $request 0 | ConvertFrom-Json
+        Require (($reply.tokens -join ' ') -ceq "group --project example --suites $($request[7]) --budget-seconds $($request[9]) --request-id $($request[5])") 'Group identity, budget or suite order changed.'
+    }
+    'PASS groups retain repeated names, optional first probe, budget bounds and one request ID'
     $reply=Call-Entry $observe 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "observe $id") 'Default observation requested a screenshot.'
     $reply=Call-Entry ($observe+@('-Screenshot')) 0 | ConvertFrom-Json

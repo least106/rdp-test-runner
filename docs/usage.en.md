@@ -50,6 +50,30 @@ Prepare a dedicated snapshot containing the executable, dependencies and `deskto
 
 Write the declared report under `RDP_TEST_OUTPUT`. Tests also receive `RDP_TEST_JOB_ID` and `RDP_TEST_SESSION_ID`. Use the same registration command as above, with `$manifest` pointing to your manifest. To verify a new build, finish pending jobs, register a fresh snapshot using `-Replace`, then submit with `-Manifest $manifest` instead of `-Project desktop-sample`. This checks the entire snapshot including binaries and dependencies.
 
+## Compare runs
+
+Use PowerShell 7.6 or a newer 7.x release. Register and preapprove the unattended suites first. Replace the sample names below with your project and suites.
+
+~~~powershell
+$id = [guid]::NewGuid().ToString('N')
+& $entry -Action group -Project demo -Suites '@probe,prebuilt,ondemand' -BudgetSeconds 180 -RequestId $id
+& $entry -Action status -JobId $id
+~~~
+
+Keep the submitting process running. The group holds one queue position until it finishes. From a second terminal, query the group ID for progress and each `items[].id` for its own result and artifacts. Repeating the original ID and arguments returns the existing summary. After an interruption, check the original IDs before starting a new run.
+
+- List 2–8 entries separated by commas. Repeats are allowed. An optional leading `@probe` counts as one entry. Each suite must use the same snapshot and managed desktop. The runner rechecks authorization before dispatch. Legacy entry points and MCP cannot submit groups directly.
+- The 5–1800 second budget starts at admission and includes desktop setup and handoffs. Individual timeouts still apply. At the deadline the worker stops the active step and the group skips remaining steps. Cleanup and result reporting can take a few extra seconds.
+- A test failure allows the comparison to continue. The group returns the first failing test's exit code. An environment failure, authorization change, queue pause or timeout stops further dispatch. Unstarted items are marked `skipped`. Other jobs cannot interleave, though machine load and cache state can still change.
+
+## Watch a running job
+
+Run `& $entry -Action view -JobId $job.id` on demand. For a group use the active child ID. The viewer opens without activating on the submitting desktop. It displays the client area of the managed job's foreground window about once a second, or a waiting message if none qualifies. It forwards no input and saves no images. Close it with × at any time. It also closes when the job finishes. See [MCP](mcp.en.md) for access restrictions.
+
+## Check interactive exits
+
+Query the original job with `status` and read `exitReceipt`. Check `windowsRequest`, then each entry in `apps` by PID, creation time, state and `nextAction`. An `attempted` request reached the Windows API. This does not prove that a prompt appeared or was accepted. A value of `notAttempted` means no call was made. For `unknown` check the job again before taking action. Never replay a request on uncertainty. An indirectly launched app may appear with `inOffer=false`. The original offer cannot close it. Verify its instance and path before manual cleanup.
+
 ## Share one desktop across projects
 
 Use the same installation and Windows submitting account for all projects. The queue admits probes, runs, resumed tests, refreshes and integrated legacy dispatchers in FIFO order. Check `& $entry -Action queue` for position, project, suite and age. The first item may be waiting for an external lock. [Runner upgrades](installation.en.md#upgrade) wait in their own process. After legacy handoff the worker waits up to two seconds for transient file sharing conflicts on the same dispatch. The receipt records `sharedLockWaitMs` when contention occurs. A persistent conflict returns `busy`. Separate installations or accounts retain mutual exclusion without shared ordering.

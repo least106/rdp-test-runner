@@ -1,0 +1,187 @@
+#requires -Version 7.6
+# Real FIFO, dispatch, status and worker deadline. Every file and event is
+# private to the fixture. WTS, desktop creation and Task Scheduler are stubs.
+$ErrorActionPreference='Stop'
+$root=Split-Path $PSScriptRoot -Parent
+. "$root\Common.ps1"
+. "$root\Session.ps1"
+. "$root\WorkerSupport.ps1"
+$token=[guid]::NewGuid().ToString('N')
+$lab=Join-Path ([IO.Path]::GetTempPath()) "rdp-group-$token"
+$sid='S-1-5-21-100-200-300-400'
+$inbox="$lab\inbox\$sid"
+$config=[pscustomobject]@{stateRoot=$lab;targetSid=$sid;submitterSids=@($sid);sharedLockFile="$lab\shared.lock"}
+$identity=[pscustomobject]@{Session=1;UserSid=$sid;Elevated=$false}
+. "$root\Queue.ps1"
+Set-Item Function:Enter-RdpLocalTurn ([scriptblock]::Create(
+    (Get-Command Enter-RdpLocalTurn).Definition.Replace('Local\RdpTestRunner.QueueActive',"Local\$token.active")))
+. "$root\Group.ps1"
+
+function Assert-GroupTest($Value,$Message) { if (!$Value) { throw $Message } }
+function Assert-GroupRejected([scriptblock]$Call) {
+    try { $null=& $Call } catch { return }
+    throw 'An invalid group was accepted.'
+}
+function Enter-RdpLifecycle {
+    if ($fixture.locked) { throw 'Nested lifecycle gate.' }
+    $fixture.locked=$true
+    $true
+}
+function Exit-RdpLifecycle {
+    if (!$fixture.locked) { throw 'Gate released twice.' }
+    $fixture.locked=$false
+}
+function Get-IsolatedConsoleSessionId { 1 }
+function Get-IsolatedTestSessions {
+    [pscustomobject]@{Id=3;UserSid=$sid;Account='lab\test';UserName='test';Protocol=2;State=0;Error=''}
+}
+function Get-RdpSubmissionTarget($Config,$Identity,$Selection,$ExistingOnly,$ManagedOnly,$Lease) {
+    if (!$ManagedOnly -or $ExistingOnly -or $Selection.SessionId -ne -1 -or !$Lease) { throw 'Unsafe desktop selection.' }
+    $fixture.selections++
+    Get-IsolatedTestSessions
+}
+function Get-RdpHostPath { $lab }
+function Get-RdpLiveHost {
+    if ($fixture.which -eq 'external') { return }
+    $key=if ($fixture.which -eq 'replaced' -and $fixture.count) { 'f'*32 } else { $token }
+    [pscustomobject]@{session=3;token=$key}
+}
+function Resolve-RdpSuite {
+    $snapshot=if ($fixture.which -eq 'changed' -and $fixture.count) { 'next' } else { 'stable' }
+    [pscustomobject]@{Snapshot=$snapshot}
+}
+function Get-RdpRequirements {
+    [pscustomobject]@{requiresAdministrator=($fixture.which -eq 'admin');requiresInteraction=($fixture.which -eq 'manual')}
+}
+function Get-RdpAutoApproval {
+    if ($fixture.which -eq 'slow' -and $fixture.count) { Start-Sleep -Milliseconds 5100 }
+    $granted=$fixture.which -ne 'denied' -and !($fixture.which -eq 'revoked' -and $fixture.count)
+    [pscustomobject]@{approved=$granted;grantId=('a'*32)}
+}
+function Test-RdpTaskBusy {
+    if ($fixture.which -eq 'busy') {
+        if (!$fixture.busy) { $fixture.busy=[Diagnostics.Stopwatch]::StartNew() }
+        if ($fixture.busy.ElapsedMilliseconds -lt 300) { return $true }
+        if ($fixture.count -eq 1 -and !$fixture.retried) { $fixture.retried=$true; return $true }
+    }
+    $false
+}
+function Get-RdpTask {
+    $fake=[pscustomobject]@{}
+    $fake | Add-Member ScriptMethod RunEx {
+        param($key,$flags,$session,$user)
+        $r=Read-RdpJson "$inbox\$key.json"
+        $turns=@(Get-RdpTurns $config $identity $inbox)
+        $view=@(Get-RdpQueueView $inbox $turns)
+        if (!$fixture.locked -or $flags -ne 12 -or $session -ne 3 -or $user -ne $sid -or
+            $view.Count -ne 1 -or $view[0].mode -cne 'group' -or $view[0].id -cne $r.groupId -or
+            $r.ownerToken -cne $token -or $r.allowCurrent -or $r.interactive -or !$r.managed -or
+            $r.requireAutoApproval -ne ($r.mode -ceq 'run') -or $r.id -cne $key) { throw 'Unsafe dispatch.' }
+        $fixture.count++
+        $ctx=[pscustomobject]@{Request=$r;Result=@{}}
+        Initialize-RdpGroupDeadline $ctx
+        $now=[DateTimeOffset]::UtcNow.ToString('o')
+        $result=[ordered]@{id=$key;groupId=$ctx.Result.groupId;groupDeadlineUtc=$ctx.Result.groupDeadlineUtc
+            session=3;userSid=$sid;account='lab\test';submitterSid=$sid;mode=$r.mode;originSessionId=1
+            project=$r.project;suite=$r.suite;snapshot=$r.snapshot;approvalId=$r.approvalId;autoApproved=$r.requireAutoApproval
+            state='passed';exitCode=0;started=$now;finished=$now}
+        if ($fixture.count -eq 1) {
+            switch ($fixture.which) {
+                'assert' { $result.state='testFailed'; $result.exitCode=19 }
+                'probe' { $result.state='testFailed'; $result.exitCode=17 }
+                'fail' { $result.state='environmentFailed'; $result.exitCode=9 }
+                'cancel' { $result.state='cancelled'; $result.exitCode=125 }
+                'pause' { Write-RdpJson "$inbox\queue.pause.json" @{} }
+                'badBinding' { $result.groupId='f'*32 }
+                'badSession' { $result.session=4 }
+                'badGrant' { $result.autoApproved=$false }
+                'timeout' { $result.state='timedOut'; $result.exitCode=124; $result.reason='groupTimeout' }
+                'late' { $result.finished=([DateTimeOffset]$r.groupDeadlineUtc).AddMilliseconds(1).ToString('o') }
+            }
+        }
+        if ($fixture.which -eq 'exact' -and $fixture.count -eq 2) { $result.finished=$r.groupDeadlineUtc }
+        [void][IO.Directory]::CreateDirectory("$lab\jobs\$key")
+        Write-RdpJson "$lab\jobs\$key\result.json" $result
+        [pscustomobject]@{InstanceGuid=[guid]::NewGuid().ToString('D')}
+    }
+    $fake
+}
+
+function Invoke-GroupTest($Scenario,$Names='first,second',$Seconds=10) {
+    $fixture=@{which=$Scenario;count=0;busy=0;selections=0;locked=$false}
+    $id=[guid]::NewGuid().ToString('N')
+    try {
+        $g=Invoke-RdpGroup $config $identity $inbox example $Names $Seconds $id
+        Assert-GroupTest (!$fixture.locked -and ![IO.File]::Exists("$inbox\$id.turn.json") -and ![IO.File]::Exists("$inbox\$id.local")) 'Group ticket leaked.'
+        Assert-GroupTest ($fixture.count -eq @($g.items | Where-Object dispatched).Count -and $fixture.selections -le 1) 'Repeated dispatch or desktop selection.'
+        $count=$fixture.count
+        $again=Invoke-RdpGroup $config $identity $inbox example $Names $Seconds $id
+        Assert-GroupTest ($again.items[0].id -ceq $g.items[0].id -and $fixture.count -eq $count -and !$again.intent -and !$again.owner) 'Idempotent replay failed.'
+        Assert-GroupRejected { Invoke-RdpGroup $config $identity $inbox example 'changed,other' $Seconds $id }
+        $g
+    } finally { [IO.File]::Delete("$inbox\queue.pause.json") }
+}
+
+$stop=$refresh=$null
+try {
+    [void][IO.Directory]::CreateDirectory($inbox)
+    [void][IO.Directory]::CreateDirectory("$lab\jobs")
+    [IO.File]::WriteAllText($config.sharedLockFile,'')
+    $stop=[Threading.EventWaitHandle]::new($false,'ManualReset',"Local\RdpTestRunner.Stop.$token")
+    $refresh=[Threading.EventWaitHandle]::new($false,'ManualReset',"Local\RdpTestRunner.Refresh.$token")
+    $g=Invoke-GroupTest 'busy' '@probe,first,first'
+    Assert-GroupTest ($g.state -ceq 'passed' -and $g.exitCode -eq 0 -and $g.session -eq 3 -and $g.items.Count -eq 3 -and
+        $g.items[0].mode -ceq 'probe' -and !$g.items[0].autoApproved -and $g.items[1].autoApproved -and $g.items[2].autoApproved -and
+        $g.items[1].id -cne $g.items[2].id -and $refresh.WaitOne(0)) 'Managed probe and repeated suite failed.'
+    foreach ($child in $g.items) {
+        $request=Read-RdpJson "$inbox\$($child.id).json"
+        Assert-GroupTest ($request.groupDeadlineUtc -ceq $g.deadlineUtc -and $request.groupId -ceq $g.id -and
+            [IO.File]::Exists("$inbox\$($child.id).dispatch.json")) 'Group deadline or dispatch lost.'
+    }
+    Assert-GroupTest (([DateTimeOffset]$g.started-[DateTimeOffset]$g.queuedAt).TotalMilliseconds -ge 250 -and
+        ([DateTimeOffset]$g.deadlineUtc-[DateTimeOffset]$g.started).TotalSeconds -eq 10) 'Queue wait was charged to execution budget.'
+    'PASS one FIFO position, one managed session, independent receipts, budget after queueing and idempotent replay'
+    $g=Invoke-GroupTest 'assert'
+    Assert-GroupTest ($g.state -ceq 'testFailed' -and $g.exitCode -eq 19 -and $g.items[1].state -ceq 'passed') 'A/B comparison was lost.'
+    $g=Invoke-GroupTest 'exact'
+    Assert-GroupTest ($g.state -ceq 'passed') 'A result at the cutoff was lost.'
+    foreach ($scenario in 'probe','fail','cancel','pause','badBinding','badSession','badGrant','timeout','late','replaced','changed','revoked') {
+        $names=if ($scenario -eq 'probe') { '@probe,second' } else { 'first,second' }
+        $g=Invoke-GroupTest $scenario $names
+        Assert-GroupTest ($g.exitCode -ne 0 -and $g.items[0].dispatched -and $g.items[1].state -ceq 'skipped' -and !$g.items[1].dispatched) "Unsafe continuation after $scenario."
+        if ($scenario -eq 'badSession') { Assert-GroupTest ($g.items[0].state -ceq 'unknown') 'Unbound result was trusted.' }
+        if ($scenario -eq 'late') { Assert-GroupTest ($g.reason -ceq 'groupTimeout') 'Late result did not stop the group.' }
+    }
+    $path="$inbox\$($g.id).group.json"
+    $aborted=Read-RdpJson $path
+    $aborted.state='running'
+    $aborted.exitCode=$null
+    $aborted.owner.pid=0
+    $aborted.items[0].state='running'
+    $aborted.items[1].state='pending'
+    Write-RdpJson $path $aborted -Replace
+    $status=Get-RdpGroupStatus $config $identity $inbox $g.id
+    Assert-GroupTest ($status.reason -ceq 'coordinatorStopped' -and $status.items[0].state -ceq 'unknown' -and
+        $status.items[1].state -ceq 'skipped') 'Interrupted coordinator was treated as active.'
+    'PASS assertion failure preserves comparison, unsafe changes and interruption stop later children'
+    foreach ($scenario in 'denied','admin','manual','external') {
+        $g=Invoke-GroupTest $scenario
+        Assert-GroupTest ($g.state -ceq 'environmentFailed' -and !($g.items.dispatched -contains $true)) "Unsafe preflight for $scenario."
+    }
+    $id=[guid]::NewGuid().ToString('N')
+    foreach ($names in 'only','first,@probe','@probe,@probe','first,,second','first,-set','first, second','a,b,c,d,e,f,g,h,i') {
+        Assert-GroupRejected { Invoke-RdpGroup $config $identity $inbox example $names 15 $id }
+    }
+    foreach ($budget in 4,1801) { Assert-GroupRejected { Invoke-RdpGroup $config $identity $inbox example 'first,second' $budget $id } }
+    'PASS argument, consent and desktop restrictions'
+    $g=Invoke-GroupTest 'slow' 'first,second' 5
+    Assert-GroupTest ($g.state -ceq 'timedOut' -and $g.exitCode -eq 124 -and $g.items[1].state -ceq 'skipped' -and
+        ![IO.File]::Exists("$inbox\$($g.items[1].id).json")) 'Late grant check published after budget.'
+    'PASS budget enforced at dispatch boundary'
+} finally {
+    if ($refresh) { $refresh.Dispose() }
+    if ($stop) { $stop.Dispose() }
+    if ([IO.Path]::GetFullPath($lab) -ceq (Join-Path ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())) "rdp-group-$token")) {
+        Remove-Item -LiteralPath $lab -Recurse -Force
+    }
+}

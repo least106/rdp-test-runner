@@ -39,6 +39,25 @@ namespace RdpTest {
 
         IntPtr desktop, process;
         public bool Exited { get { return WaitForSingleObject(process, 0) == 0; } }
+        PrivateViewer() {}
+
+        // The on-demand preview lives on the calling desktop. Do not inherit
+        // the MCP client's stdout/stderr handles: it needs EOF as soon as the
+        // CLI has acknowledged the window, even if the preview stays open.
+        public static PrivateViewer OpenPreview(string directory, string jobId) {
+            Guid id;
+            if (!Guid.TryParseExact(jobId, "N", out id) || id == Guid.Empty || id.ToString("N") != jobId)
+                throw new ArgumentException("Invalid job ID.");
+            string shell = Path.Combine(Path.GetFullPath(directory), "RdpDesktop.exe");
+            if (!File.Exists(shell) || shell.Contains("\"")) throw new InvalidOperationException("Missing viewer.");
+            var command = new StringBuilder("\"" + shell + "\" --view " + jobId);
+            var startup = new Startup { Size=Marshal.SizeOf(typeof(Startup)), Flags=1, Show=4 }; // SW_SHOWNOACTIVATE
+            ProcessInfo info;
+            if (!CreateProcess(shell, command, IntPtr.Zero, IntPtr.Zero, false, 0x08000000, IntPtr.Zero,
+                directory, ref startup, out info)) throw new Win32Exception();
+            CloseHandle(info.Thread);
+            return new PrivateViewer { process=info.Process };
+        }
         static string Name(IntPtr desktop) {
             var value = new StringBuilder(256);
             int length;

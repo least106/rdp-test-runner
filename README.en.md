@@ -12,7 +12,7 @@ After registering a project, call `$rdp-test-runner` in Codex.
 
 On supported machines the runner can create a desktop on demand, reuse it across jobs and sign out after [a configurable idle period](docs/installation.en.md#idle-timeout) (60 seconds by default). You can also use an existing dedicated Remote Desktop (RDP) connection. The runner leaves that connection open.
 
-Tests from all projects and runner upgrades share one queue. If no suitable desktop is available, the runner stops and reports why.
+Tests from all projects and runner upgrades share one queue. [Group related tests](docs/usage.en.md#compare-runs) to run them back to back. [Open a read-only viewer](docs/usage.en.md#watch-a-running-job) to check progress. Closing it leaves the test running.
 
 ## Get started
 

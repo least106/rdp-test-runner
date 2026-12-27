@@ -226,7 +226,9 @@ function Get-RdpQueueView($Inbox,$Turns) {
         $state=$turn.queueTicket.State
         $wait = [Math]::Max(0,[int]([DateTimeOffset]::UtcNow - [DateTimeOffset]$turn.queuedAt).TotalSeconds)
         # Keep the on-disk refresh ticket readable by pre-upgrade dispatchers.
-        $mode=if (Test-RdpUpdateTurn $turn) { 'update' } else { $turn.kind }
+        $mode=if (Test-RdpUpdateTurn $turn) { 'update' }
+            elseif ($turn.kind -ceq 'refresh' -and $turn.suite -ceq 'group' -and [IO.File]::Exists("$Inbox\$id.group.json")) { 'group' }
+            else { $turn.kind }
         [pscustomobject]@{id=$id;position=$index;sequence=$turn.sequence;state=$state;mode=$mode
             project=$turn.project;suite=$turn.suite;queuedAt=$turn.queuedAt;ageSeconds=$wait;handoffUntil=$turn.handoffUntil}
     }
@@ -766,6 +768,11 @@ function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
     $timer.Restart()
     $receipt=$plan.Publish($Inbox,{
         param($stamp)
+        # Revalidation can include an expensive snapshot check. A group must
+        # still have time left at the durable dispatch boundary.
+        if ($request.groupDeadlineUtc -and [DateTimeOffset]::Parse($stamp) -ge [DateTimeOffset]::Parse($request.groupDeadlineUtc)) {
+            throw [TimeoutException]::new('Group budget expired before dispatch.')
+        }
         $request.requestedAt=$stamp
         Write-RdpJson "$Inbox\$id.json" $request
     },{

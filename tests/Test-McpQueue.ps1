@@ -12,6 +12,9 @@ function Assert-NoObservation($Server,[string]$Id) {
     Assert-McpQueue ($r.isError -and $r.content.Count -eq 1 -and $r.structuredContent.id -ceq $Id -and
         $r.structuredContent.observed -eq $false -and $r.structuredContent.reason -ceq 'notRunning' -and
         !$r.structuredContent.windows -and !$r.structuredContent.screenshot) 'An inactive job exposed an observation.'
+    $v=Invoke-McpTestTool $Server rdp_view @{jobId=$Id}
+    Assert-McpQueue ($v.isError -and $v.content.Count -eq 1 -and $v.structuredContent.id -ceq $Id -and
+        $v.structuredContent.viewing -eq $false -and $v.structuredContent.reason -ceq 'notRunning') 'An inactive job opened a viewer.'
 }
 $token=[guid]::NewGuid().ToString('N')
 $parent=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
@@ -140,7 +143,7 @@ function Get-RdpTask {
     'PASS client disconnect preserves the queue and dispatch rechecks the grant'
     Assert-NoObservation $two $id
     Assert-NoObservation $two $other
-    'PASS queued, completed and cancelled jobs cannot return a screenshot or affect dispatch'
+    'PASS queued, completed and cancelled jobs cannot return a screenshot, open a viewer or affect dispatch'
     Assert-McpQueue (([IO.File]::ReadAllLines("$lab\dispatch.log") -join ',') -ceq $id) 'Expected one dispatch for the original request only.'
     'PASS shared terminal result, retry after completion and exactly one dispatch'
 } finally {

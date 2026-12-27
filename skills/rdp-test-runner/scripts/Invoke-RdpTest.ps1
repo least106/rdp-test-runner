@@ -1,11 +1,13 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumeQueue','allowHandoff','run','resume','status','observe','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumeQueue','allowHandoff','run','group','resume','status','observe','view','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
     [string]$InstallRoot = $env:RDP_TEST_RUNNER_HOME,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Project,
     [ValidateNotNullOrEmpty()][string]$Manifest,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Suite,
+    [ValidateNotNullOrEmpty()][string]$Suites,
+    [ValidateRange(5,1800)][int]$BudgetSeconds,
     [ValidateSet('auto','interactive','assisted')][string]$Mode,
     [ValidateSet('blocking','background')][string]$Impact,
     [ValidateNotNullOrEmpty()][string]$NeededBy,
@@ -112,7 +114,28 @@ try {
     # Forward a closed argument list. Even a suite allowing the current RDP must use another session.
     $options = @($Action.ToLowerInvariant())
     if ($Action -eq 'refresh' -and !$Manifest) { throw 'Refresh requires -Manifest and -Suite for an approved project.' }
-    if ($Action -in 'run','inspect','refresh') {
+    if ($Action -eq 'group') {
+        foreach ($key in $PSBoundParameters.Keys) {
+            if ($key -notin 'Action','InstallRoot','Project','Suites','BudgetSeconds','RequestId') {
+                throw 'Group accepts only -Project, -Suites, -BudgetSeconds and -RequestId.'
+            }
+        }
+        if (!$Project -or $Project -match '\A(CON|AUX|PRN|NUL|COM[0-9]|LPT[0-9])\z' -or !$RequestId -or !$Suites -or !$BudgetSeconds) {
+            throw 'Group requires a registered -Project, -Suites, -BudgetSeconds and -RequestId.'
+        }
+        $names=$Suites.Split(',')
+        if ($names.Count -lt 2 -or $names.Count -gt 8) { throw 'Group requires 2 to 8 comma-separated entries.' }
+        for ($index=0; $index -lt $names.Count; $index++) {
+            if ($index -eq 0 -and $names[$index] -ceq '@probe') { continue }
+            if ($names[$index] -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z' -or
+                $names[$index] -match '\A(CON|AUX|PRN|NUL|COM[0-9]|LPT[0-9])\z') {
+                throw 'Specify registered suite names. Only the first entry may be @probe.'
+            }
+        }
+        $options += @('--project',$Project,'--suites',$Suites,'--budget-seconds',"$BudgetSeconds")
+    } elseif ($PSBoundParameters.ContainsKey('Suites') -or $PSBoundParameters.ContainsKey('BudgetSeconds')) {
+        throw '-Suites and -BudgetSeconds require -Action group.'
+    } elseif ($Action -in 'run','inspect','refresh') {
         if (!$Suite -or [bool]$Project -eq [bool]$Manifest) { throw 'Specify -Suite and exactly one of -Project or -Manifest.' }
         $selector = $Project
         if ($Manifest) {
@@ -123,10 +146,11 @@ try {
         $options += @('--project',$selector,'--suite',$Suite)
     } elseif ($Project -or $Manifest -or $Suite) { throw 'Project and suite options require inspect, refresh or run.' }
 
-    if ($Action -in 'status','observe','wait','cancel','stop','review','claim','delivered','resume','allowHandoff','prepareLaunch','launch') {
+    if ($Action -in 'status','observe','view','wait','cancel','stop','review','claim','delivered','resume','allowHandoff','prepareLaunch','launch') {
         if ($JobId -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Specify a canonical -JobId.' }
         $options += $JobId
-    } elseif ($JobId) { throw 'Job ID requires status, observe, wait, cancel, stop, review, claim, delivered, resume, launch, prepareLaunch or allowHandoff.' }
+    } elseif ($JobId) { throw 'Job ID requires status, observe, view, wait, cancel, stop, review, claim, delivered, resume, launch, prepareLaunch or allowHandoff.' }
+    if ($Action -eq 'view' -and $JobId -ceq ('0'*32)) { throw 'View requires a non-empty job ID.' }
     if ($Action -eq 'observe') {
         if ($JobId -ceq ('0'*32)) { throw 'Observe requires a non-empty job ID.' }
         if ($Screenshot) { $options += '--screenshot' }
@@ -165,8 +189,8 @@ try {
     } elseif ($Choice -or $OfferId) { throw 'Exit choices require -Action review.' }
     if ($Action -ne 'wait' -and $PSBoundParameters.ContainsKey('Until')) { throw '-Until requires -Action wait.' }
     if ($PSBoundParameters.ContainsKey('RequestId')) {
-        if ($Action -notin 'probe','run' -or $RequestId -cnotmatch '\A[0-9a-f]{32}\z' -or $RequestId -ceq [guid]::Empty.ToString('N')) {
-            throw '-RequestId requires a canonical non-empty GUID without dashes for probe or run.'
+        if ($Action -notin 'probe','run','group' -or $RequestId -cnotmatch '\A[0-9a-f]{32}\z' -or $RequestId -ceq [guid]::Empty.ToString('N')) {
+            throw '-RequestId requires a canonical non-empty GUID without dashes for probe, run or group.'
         }
         $options += @('--request-id',$RequestId)
     }
@@ -249,12 +273,16 @@ try {
     } elseif ($InstallRoot -notmatch '^[A-Za-z]:[\\/]' -or ![IO.File]::Exists((Join-Path $InstallRoot 'runner.json'))) {
         throw 'No configured local runner. Check -InstallRoot or RDP_TEST_RUNNER_HOME and references/setup.md.'
     }
-    if ($Action -eq 'observe') {
+    if ($Action -in 'observe','view','group') {
         $core = Join-Path $InstallRoot 'RdpCore.dll'
-        if (![IO.File]::Exists($core) -or [Reflection.AssemblyName]::GetAssemblyName($core).Version -lt [version]'0.3.11.0') {
-            throw 'Update the runner to v0.3.11 or later to observe a running job.'
+        $minimum=if ($Action -eq 'observe') { '0.3.11' } else { '0.3.12' }
+        if (![IO.File]::Exists($core) -or [Reflection.AssemblyName]::GetAssemblyName($core).Version -lt [version]"$minimum.0") {
+            throw "Update the runner to v$minimum or later for -Action $Action."
         }
-        # A hidden pwsh can default to an OEM code page. MCP reads the pipe as UTF-8.
+    }
+    # Hidden pwsh may default to an OEM code page. Window titles and exit
+    # receipts can contain localized names, even when no image is requested.
+    if ($Action -in 'observe','view','group','status','wait' -and $PSEdition -eq 'Core') {
         if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
     }
     # Never direct a chat-only workflow at an installation with a desktop preview.

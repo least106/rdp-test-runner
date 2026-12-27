@@ -39,6 +39,24 @@ $action=$args[0]
 [Console]::Error.WriteLine('private-debug')
 switch ($action) {
     projects { '[]'; exit 0 }
+    view {
+        $key=$args[1]
+        if (($args -join ' ') -cne "view $key") { exit 1 }
+        $code=0
+        $reply=@{id=$key;viewing=$true;session=4;project='demo';suite='smoke';alreadyOpen=$false
+            viewerPid=8554;screen='private-image';path='private-path'}
+        switch ($key[0].ToString()) {
+            '1' { $reply.id='b'*32 }
+            '2' { $reply.alreadyOpen=$true }
+            '3' { $reply.alreadyOpen='no' }
+            '4' { $reply.viewing=$false; $reply.reason='observationNotAllowed'; $code=4 }
+            '5' { $reply.viewing=$false; $reply.reason='private-failure'; $code=4 }
+            '6' { $reply.session=0 }
+            '7' { $reply.project='../outside' }
+        }
+        ConvertTo-Json -InputObject $reply -Compress
+        exit $code
+    }
     observe {
         $key=$args[1]
         $shot=($args -join ' ') -ceq "observe $key --screenshot"
@@ -93,7 +111,26 @@ switch ($action) {
         if ($key.StartsWith('d')) { 'x' * 1048577; exit 0 }
         if ($key.StartsWith('e')) { '{"state":"passed","id":"broken"}'; exit 0 }
         if ($key.StartsWith('f')) { exit 1 }
-        ConvertTo-Json -Compress -InputObject @{id=$key;state='testFailed';exitCode=19;reason='testFailed';error='private-detail'
+        $exits=@{stage='completed';windowsRequest='attempted';desktop='console';codexApproval='notObservable'
+            remaining=1;unknown=0;allExited=$false;observationIncomplete=$false;nextAction='manualReview'
+            offerId='private-offer';reason='private-failure';apps=@(
+                @{image='Primary.exe';pid=102;created='120';state='exited';inOffer=$true;nextAction='none';path='private-path'},
+                @{image='关联.exe';pid=103;created='121';state='present';inOffer=$false;nextAction='manualReview'}
+            )}
+        switch ($key[0].ToString()) {
+            '1' { $exits.apps[0].image='C:\private-secret.exe' }
+            '2' { $exits.apps[0].image='..\private-secret.exe' }
+            '3' { $exits.allExited=$true }
+            '4' { $exits.unknown=3 }
+            '5' { $exits.apps[1]=$exits.apps[0]; $exits.remaining=0 }
+            '6' { $exits.nextAction='private-command' }
+            '7' { $exits.windowsRequest='confirmed' }
+            '8' { $exits.reason='dispatchTimeout'; $exits.stage='expired'; $exits.windowsRequest='notAttempted'
+                $exits.observationIncomplete=$true; $exits.nextAction='checkStatus'
+                $exits.unknown=1; $exits.remaining=0; $exits.apps[1].state='unknown'; $exits.apps[1].nextAction='checkStatus' }
+        }
+        ConvertTo-Json -Compress -Depth 6 -InputObject @{id=$key;state='testFailed';exitCode=19;reason='testFailed';error='private-detail'
+            exitReceipt=$exits;mode='run';managed=$false;interactive=$true
             submitterSid='private-sid';jobDirectory='private-path';approvalId='private-grant';exitReview=@{offerId='private-offer'}
             estimate=@{confidence=@{level='low';reason='variableHistory';extra='private-content'}}}
         exit 19
@@ -119,17 +156,21 @@ switch ($action) {
     Send-McpTestMessage $server $init
     $reply = Read-McpTestReply $server
     Assert-Mcp ($reply.result.protocolVersion -ceq '2025-11-25') 'Failed version negotiation.'
-    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.11') 'Stale MCP package version.'
+    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.12') 'Stale MCP package version.'
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/list","id":1}' -32600
     Send-McpTestMessage $server @{jsonrpc='2.0';method='notifications/initialized'}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/list';id=2}
     $tools = (Read-McpTestReply $server).result.tools
-    Assert-Mcp ($tools.Count -eq 8 -and !($tools | Where-Object { $_.inputSchema.additionalProperties -ne $false }) -and
+    Assert-Mcp ($tools.Count -eq 9 -and !($tools | Where-Object { $_.inputSchema.additionalProperties -ne $false }) -and
         ($tools | Where-Object { $_.annotations.destructiveHint }).Count -eq 2) 'Check tool schemas.'
     $watch = $tools | Where-Object name -CEQ rdp_observe
     Assert-Mcp ($watch.annotations.readOnlyHint -and $watch.inputSchema.properties.screenshot.type -ceq 'boolean' -and
         $watch.inputSchema.properties.screenshot.default -is [bool] -and !$watch.inputSchema.properties.screenshot.default -and
         ($watch.inputSchema.required -join ' ') -ceq 'jobId') 'Unsafe observation schema.'
+    $viewer = $tools | Where-Object name -CEQ rdp_view
+    Assert-Mcp ($viewer.annotations.readOnlyHint -eq $false -and $viewer.annotations.idempotentHint -and
+        !$viewer.annotations.destructiveHint -and ($viewer.inputSchema.properties.PSObject.Properties.Name -join ' ') -ceq 'jobId' -and
+        ($viewer.inputSchema.required -join ' ') -ceq 'jobId') 'Unsafe viewer schema.'
     'PASS framing, malformed input recovery, lifecycle, version negotiation, names and hints'
 
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"invoke","id":4}' -32601
@@ -137,6 +178,7 @@ switch ($action) {
     $id='b'*32
     $submit=@{requestId=$id;project='demo';suite='smoke'}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/call';params=@{name='rdp_submit';arguments=$submit}}
+    Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/call';params=@{name='rdp_view';arguments=@{jobId=$id}}}
     Assert-Ping 'ignore notifications'
     foreach ($invalid in @(@{},@{jobId=$id},@{sessionId=1},@{installRoot='elsewhere'},@{mode='interactive'},
         @{project='..\demo'},@{suite='NUL'},@{requestId='0'*32},@{requestId='F'*32},@{impact='urgent'},
@@ -155,6 +197,11 @@ switch ($action) {
         @{jobId=$id;screenshot='false'},@{jobId=$id;screenshot=1},@{jobId=$id;screenshot=$null})) {
         $r=Invoke-McpTestTool $server rdp_observe $bad
         Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidArguments') 'Invalid observation accepted.'
+    }
+    foreach ($bad in @(@{},@{jobId='0'*32},@{jobId='A'*32},@{jobId=$id;session=7},@{jobId=$id;pid=1},
+        @{jobId=$id;screenshot=$true},@{jobId=$id;path='program.exe'},@{jobId=$id;command='run'})) {
+        $r=Invoke-McpTestTool $server rdp_view $bad
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidArguments') 'Invalid viewer request accepted.'
     }
     Assert-Mcp (!(Get-ChildItem -LiteralPath $lab -Filter '*.called')) 'CLI ran for an invalid call or notification.'
     'PASS no path, session, mode, ID, type or approval overrides and no submission via a notification'
@@ -179,6 +226,37 @@ switch ($action) {
         Assert-Mcp ($r.isError -and ($r|ConvertTo-Json -Depth 10) -notmatch 'private-') 'Invalid receipt or raw CLI error exposed.'
     }
     'PASS guarded runner arguments, redaction, arrays, nonzero job outcomes and receipt identity'
+
+    $exits=$content.exitReceipt
+    Assert-Mcp ($exits.windowsRequest -ceq 'attempted' -and $exits.stage -ceq 'completed' -and $exits.remaining -eq 1 -and
+        !$exits.allExited -and $exits.apps[0].inOffer -and $exits.apps[0].state -ceq 'exited' -and !$exits.apps[1].inOffer -and
+        $exits.apps[1].image -ceq '关联.exe' -and $exits.apps[1].nextAction -ceq 'manualReview') 'Lost per-instance exit evidence.'
+    $wait=Invoke-McpTestTool $server rdp_wait @{jobId=('8'*32)}
+    $timeout=$wait.structuredContent.exitReceipt
+    Assert-Mcp (!$wait.isError -and $timeout.windowsRequest -ceq 'notAttempted' -and $timeout.unknown -eq 1 -and
+        $timeout.observationIncomplete -and $timeout.reason -ceq 'dispatchTimeout' -and !$timeout.allExited -and
+        ($wait|ConvertTo-Json -Depth 10) -notmatch 'private-') 'Lost pre-Windows failure or exposed private evidence.'
+    foreach ($case in '1','2','3','4','5','6','7') {
+        $r=Invoke-McpTestTool $server rdp_status @{jobId=($case*32)}
+        Assert-Mcp (!$r.isError -and !$r.structuredContent.exitReceipt -and $r.structuredContent.exitCode -eq 19 -and
+            ($r|ConvertTo-Json -Depth 10) -notmatch 'private-') "Ambiguous cleanup receipt $case changed the result."
+    }
+    'PASS status and wait preserve test failure and distinguish Windows attempts, remaining apps and unknowns'
+
+    foreach ($case in 'b','2','4') {
+        $r=Invoke-McpTestTool $server rdp_view @{jobId=($case*32)}
+        $shown=$r.structuredContent
+        Assert-Mcp ($shown.id -ceq ($case*32) -and $r.content.Count -eq 1 -and $r.content[0].type -ceq 'text' -and
+            ($r|ConvertTo-Json -Depth 10) -notmatch 'private-|viewerPid') 'Viewer leaked private data.'
+        if ($case -eq '4') { Assert-Mcp ($r.isError -and !$shown.viewing -and $shown.reason -ceq 'observationNotAllowed') 'Lost viewer rejection.' }
+        else { Assert-Mcp (!$r.isError -and $shown.viewing -and $shown.alreadyOpen -eq ($case -eq '2') -and $shown.session -eq 4) 'Lost open or reuse receipt.' }
+    }
+    foreach ($case in '1','3','5','6','7') {
+        $r=Invoke-McpTestTool $server rdp_view @{jobId=($case*32)}
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidReceipt' -and
+            ($r|ConvertTo-Json -Depth 10) -notmatch 'private-') "Malformed viewer result $case accepted."
+    }
+    'PASS viewer only opens by explicit job ID and returns metadata without image content'
 
     foreach ($params in @(@{jobId=$id},@{jobId=$id;screenshot=$false})) {
         $meta = Invoke-McpTestTool $server rdp_observe $params

@@ -117,7 +117,66 @@ try {
     $s.exitReview=[pscustomobject]@{state='declined';reviewJobId=$offer}
     Add-RdpReviewDelivery $config $inbox $s
     Require ($null -eq $s.exitDelivery.windowsRequestAttempted) 'Guessed Windows state for an old receipt.'
+    Require ($s.exitReceipt.windowsRequest -ceq 'unknown') 'An old receipt cannot establish Windows delivery.'
     'PASS worker loss retains Windows attempt and older receipts preserve unknown state'
+
+    $s=Read-RdpJson $result
+    $original=$s.exitReview
+    $first=[pscustomobject]@{pid=33;image='Blank.exe';created=$original.created;state='exited'}
+    $second=[pscustomobject]@{pid=34;image='Companion.exe';created='134426074999756777';state='present'}
+    $s | Add-Member NoteProperty cleanup ([pscustomobject]@{apps=@($first,$second)})
+    $s.exitReview=[pscustomobject]@{state='exited';reviewJobId=$offer;uacRequested=$true}
+    Add-RdpReviewDelivery $config $inbox $s $original
+    $summary=$s.exitReceipt
+    Require ($summary.windowsRequest -ceq 'attempted' -and $summary.stage -ceq 'completed' -and
+        $summary.desktop -ceq 'rdp' -and $summary.remaining -eq 1 -and !$summary.allExited -and
+        $summary.apps.Count -eq 2 -and $summary.apps[0].inOffer -and $summary.apps[0].nextAction -ceq 'none' -and
+        !$summary.apps[1].inOffer -and $summary.apps[1].nextAction -ceq 'manualReview' -and
+        $summary.nextAction -ceq 'manualReview') 'An exited target hid a second application or granted it rights.'
+    $second.state='replaced'
+    Add-RdpReviewDelivery $config $inbox $s $original
+    Require ($s.exitReceipt.allExited -and $s.exitReceipt.nextAction -ceq 'none' -and
+        $s.exitReceipt.apps[1].state -ceq 'replaced') 'Reused PID counted as a live original process.'
+    'PASS completed consent and unlisted companion have separate outcomes and next actions'
+
+    $first.state='present'
+    $second.state='unknown'
+    $s.exitReview=[pscustomobject]@{state='expired';reason='dispatchTimeout';reviewJobId=$offer;uacRequested=$false}
+    $s | Add-Member NoteProperty reminderPending $true
+    Add-RdpReviewDelivery $config $inbox $s $original
+    $summary=$s.exitReceipt
+    Require ($summary.windowsRequest -ceq 'notAttempted' -and $summary.reason -ceq 'dispatchTimeout' -and
+        $summary.nextAction -ceq 'awaitReminder' -and $summary.apps[0].inOffer -and
+        $summary.apps[0].nextAction -ceq 'awaitReminder' -and $summary.apps[1].nextAction -ceq 'checkStatus' -and
+        $summary.unknown -eq 1 -and !$summary.allExited) 'Timeout lost the original offer or widened the reminder.'
+    $s.reminderPending=$false
+    $s.exitReview=[pscustomobject]@{state='unavailable';reason='workerLost';offerId=$offer;reviewJobId=$offer;uacRequested=$false}
+    Add-RdpReviewDelivery $config $inbox $s $original
+    Require ($s.exitReceipt.windowsRequest -ceq 'unknown') 'An original offer was treated as a worker receipt.'
+    $first.created=$second.created
+    $s.exitReview=[pscustomobject]@{state='requested';reviewJobId=$offer;uacRequested=$true}
+    Add-RdpReviewDelivery $config $inbox $s $original
+    Require ($s.exitReceipt.nextAction -ceq 'waitForReview' -and !$s.exitReceipt.apps[0].inOffer) 'PID reuse assigned a new process to the original offer.'
+    'PASS missing worker evidence remains unknown and timeouts preserve only the original targets'
+
+    $s.exitReview=$null
+    $s.PSObject.Properties.Remove('exitDelivery')
+    $s.cleanup.apps=@()
+    $s | Add-Member NoteProperty blockingApps @($first)
+    $s | Add-Member NoteProperty activity ([pscustomobject]@{externalProcesses=@($first,$second)})
+    Add-RdpReviewDelivery $config $inbox $s
+    $summary=$s.exitReceipt
+    Require ($summary.stage -ceq 'notOffered' -and $summary.apps.Count -eq 2 -and
+        $summary.remaining -eq 1 -and $summary.unknown -eq 1 -and !$summary.apps[0].inOffer) 'Guard-only application misclassified.'
+    $s | Add-Member NoteProperty cleanupError 'Private diagnostic'
+    $s.blockingApps=@()
+    $s.cleanup=$null
+    Add-RdpReviewDelivery $config $inbox $s
+    Require ($s.exitReceipt.observationIncomplete -and $s.exitReceipt.nextAction -ceq 'checkStatus' -and
+        $s.exitReceipt.unknown -eq 2 -and !$s.exitReceipt.allExited -and
+        ($s.exitReceipt|ConvertTo-Json -Depth 5) -notlike '*Private diagnostic*') 'Lost observations were trusted or raw errors copied.'
+    Require ((Get-FileHash $result).Hash -ceq $hash) 'Observation changed the original test result.'
+    'PASS guard-only, unknown and incomplete observations never imply successful cleanup'
 } finally {
     foreach ($client in $clients) { $client.ps.Dispose() }
     if ([IO.Path]::GetDirectoryName($lab) -eq $parent -and [IO.Path]::GetFileName($lab) -ceq $leaf -and

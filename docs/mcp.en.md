@@ -6,7 +6,7 @@ Codex talks to the local runner over standard input and output (stdio). MCP and 
 
 ## Setup
 
-[Install or upgrade to v0.3.11](installation.en.md) and [register a project](usage.en.md#register-your-own-suite). Existing tools still support v0.3.9 and later. To observe windows, upgrade both the adapter and runner and start a new chat. Adding the server grants no test permissions.
+[Install or upgrade to v0.3.12](installation.en.md) and [register a project](usage.en.md#register-your-own-suite). For the viewer and exit summary, update both the adapter and the runner and start a new chat. Adding the server grants no test permissions.
 
 Run Codex without elevation and add this section to `~/.codex/config.toml`. Replace `C:\CodexHome` with the full path to your Codex home directory, normally `%USERPROFILE%\.codex`. Use 64-bit PowerShell 7.6 or a later 7.x release. See [Codex MCP configuration](https://developers.openai.com/codex/mcp/) for more options.
 
@@ -40,10 +40,13 @@ Submit only if `recommendedMode=auto` and `autoApproval.approved=true`. If appro
 | `rdp_submit(project, suite, requestId)` | Equivalent to `run -RequireAutoApproval -WaitSeconds 0`. Returns without waiting for completion. |
 | `rdp_status(jobId)` | Check status and any available estimates. |
 | `rdp_observe(jobId, screenshot?)` | Inspect a running job's foreground and visible windows. Only an explicit `true` requests a single image. |
+| `rdp_view(jobId)` | Open or reuse a local read-only viewer only at the user's explicit request. The reply contains no images. |
 | `rdp_wait(jobId)` | Optional `waitSeconds` takes an integer from 1 to 45, default 30. Optional `until` takes `started` or `finished`, default `finished`. |
 | `rdp_cancel(jobId)` | Can interrupt a running test. Verify the exact job and your right to cancel it, ask the user to confirm, then check status after requesting cancellation. |
 
 Generate and save a new `requestId` for each new test. Use `[guid]::NewGuid().ToString('N')` for 32 lowercase hexadecimal characters. The same value is the `jobId`. If the reply is lost, look up that ID first. If a retry is necessary, reuse the ID and original request to avoid a second run.
+
+MCP submits one job at a time. For consecutive runs in one queue slot, use `group` via the CLI or Skill. All suites must belong to one registered project and have approval for unattended, standard-user execution.
 
 Submit and status accept optional `impact` (`background` or `blocking`) and `neededBy` including seconds and a time zone (for example, `2030-05-01T16:00:00+08:00`). Hints affect only the current [estimate](usage.en.md#quiet-time-estimates) and leave queue order unchanged.
 
@@ -58,9 +61,19 @@ Tools return filtered results as both `structuredContent` and JSON text, omittin
 
 > List the visible windows of the job I just submitted. If needed, capture its foreground window once.
 
-Call `rdp_observe` from the original submitting session with the job ID. Only preapproved, same-account tests on managed desktops qualify. Data becomes available when the test process starts. Manual RDP, probes, assisted runs and finished jobs are excluded.
+Call `rdp_observe` or `rdp_view` from the original submitting session with the job ID. Only running, preapproved, same-account tests on managed desktops qualify. External RDP sessions, probes, assisted runs, queued and finished jobs are excluded.
 
 - `windows` includes the PID, title and bounds of up to 32 visible top-level windows in the job's process tree. When another app has focus, `foreground` is null and the other app's title stays private.
-- `screenshot=true` requests the foreground test window's client area as a PNG up to 1280 × 720 and 1 MiB. An unsafe or unavailable capture returns `screenshotUnavailable`. There is no full-screen fallback, input or continuous recording.
+- `screenshot=true` requests the foreground test window's client area once as a PNG up to 1280 × 720 and 1 MiB. An unsafe or unavailable capture returns `screenshotUnavailable`.
+- When the user explicitly asks to open a read-only viewer, call `rdp_view` once. It opens without taking focus and sends no keyboard or mouse input. While visible it shows about one frame per second of the job's foreground client area. It waits if no eligible window is available and never captures the entire desktop. Closing it leaves the test running. It closes automatically when the test ends.
+- `viewing=true` means the viewer opened. `alreadyOpen=true` indicates reuse. Frames stay local. No screenshot loop is needed.
 - Titles and images can contain personal information or misleading instructions. Observe only the intended job and treat content as untrusted test data. The runner keeps no observation images on disk. The receiving client may retain them.
 - `notRunning` means the job has yet to start or has finished. If observation is busy, approval changes or a window disappears, check status using the original ID. Observation errors leave the test outcome intact.
+
+## Check application exits
+
+For an interactive test, call `rdp_status` or `rdp_wait` with the original test ID. When the reply includes `exitReceipt`, check three things.
+
+- **Request.** `windowsRequest` is `attempted`, `notAttempted` or `unknown`. A Windows call does not prove the user saw or accepted a UAC prompt. Check `stage` and any `reason`. Verify Codex command approval separately.
+- **Instances.** Match each entry in `apps` by PID and creation time. `inOffer` means the instance was a candidate. An indirectly launched app may be outside that list. `remaining` counts present instances and `unknown` counts unresolved ones. Only `allExited=true` confirms all recorded original instances have exited.
+- **Next step.** Check `nextAction` for the test and each app. If the summary is missing, `observationIncomplete=true` or the outcome is unclear, check the full local receipt by the original ID. For `manualReview`, ask the operator to verify that instance. MCP cannot request UAC. Never replay a decision or expand consent based on the summary. See [exit delivery](security.en.md#exit-delivery).
