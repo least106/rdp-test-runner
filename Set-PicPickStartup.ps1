@@ -48,7 +48,7 @@ function New-PicPickImage([string]$Root,[string]$Target,[string]$Exe) {
     }
     $template=[IO.File]::ReadAllText((Get-RdpLocalPath "$Root\PicPickStartup.cs"))
     $api=[IO.File]::ReadAllText((Get-RdpLocalPath "$Root\Session.cs"))
-    New-RdpFrameworkImage $Target @($api,$template.Replace('@@PICPICK_EXE@@',$Exe))
+    New-RdpFrameworkImage -RunnerImage $Target @($api,$template.Replace('@@PICPICK_EXE@@',$Exe))
 }
 function Invoke-PicPickChange($Key,[string]$Root,[string]$Sid,[string]$Mode) {
     $folder=Join-Path $Root 'picpick'

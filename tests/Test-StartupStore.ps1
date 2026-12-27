@@ -31,9 +31,21 @@ namespace RdpTest {
     class FakeSources : StartupSources {
         public string folder;
         public StartupState state=StartupState.Allowed;
+        public int swaps;
+        public Action<string,string> beforeSwap;
+        public Action afterSwap, onState;
         public Dictionary<string,string> values=new Dictionary<string,string>();
         public override string Folder { get {return folder;} }
-        public override StartupState State(string source,string name) { return state; }
+        public override StartupState State(string source,string name) {
+            if (onState!=null) onState();
+            return state;
+        }
+        public override void ReplaceShortcut(string temp,string path) {
+            swaps++;
+            if (beforeSwap!=null) beforeSwap(temp,path);
+            base.ReplaceShortcut(temp,path);
+            if (afterSwap!=null) afterSwap();
+        }
         public override Dictionary<string,string> Run() {return values;}
         public override void Inventory(List<StartupItem> rows) {rows.Add(StartupStore.Locked("driver","protected"));}
         public override void Change(string name,string expected,string command) {
@@ -44,6 +56,14 @@ namespace RdpTest {
 }
 class Checks {
     static void Need(bool ok,string message) {if (!ok) throw new Exception(message);}
+    static IOException Win32(int code) {return new IOException("simulated",unchecked((int)0x80070000)|code);}
+    static IOException ExpectIO(Action action,int code) {
+        try {action();} catch(IOException e) {
+            Need((e.GetBaseException().HResult&0xffff)==code,"Lost the original error");
+            return e;
+        }
+        throw new Exception("Expected a shortcut IO failure");
+    }
     static void Reject(Action action) {
         try {action();} catch {return;}
         throw new Exception("Expected refusal");
@@ -138,16 +158,113 @@ class Checks {
             var shortcut=pick("Sample.lnk");
             Need(shortcut.CanFilter && shortcut.Entry.Directory==temp.TrimEnd('\\'),"Unsupported plain link: "+shortcut.Reason);
             Need(StartupStore.ReadOnlyShortcut(path)==app,"Plain shortcut path");
+            Action clean=()=>Need(Directory.GetFiles(provider.folder).SequenceEqual(new[]{path}),"Unexpected temporary startup item");
+            string stage=null;
+            int busy=0;
+            provider.beforeSwap=delegate(string candidate,string destination) {
+                if (stage==null) stage=candidate;
+                Need(stage==candidate && Path.GetDirectoryName(candidate)==provider.folder && Path.GetExtension(candidate)==".tmp" &&
+                    destination==path && Directory.GetFiles(provider.folder,"*.lnk").Length==1,"Unsafe staging");
+                if (provider.swaps==1) throw Win32(1175);
+                if (provider.swaps==2) {
+                    // Real Windows sharing conflict, independent of the simulated 1175.
+                    using (File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Read)) {
+                        try {File.Replace(candidate,path,null);}
+                        catch(IOException e) {busy=e.HResult&0xffff;throw;}
+                        throw new Exception("Replace bypassed sharing protection");
+                    }
+                }
+                if (provider.swaps==3) throw Win32(33);
+            };
             store.Apply(shortcut);
+            provider.beforeSwap=null;
+            Need(provider.swaps>=4 && (busy==32 || busy==1175),"Sharing conflict not retried");
+            clean();
             var wrapped=pick("Sample.lnk");
             Need(wrapped.Enabled && wrapped.CanRestore && wrapped.Entry.Arguments=="-minimized","Shortcut not managed");
             Need(shell.CreateShortcut(path).WorkingDirectory==temp.TrimEnd('\\'),"Working directory changed");
             byte[] valid=File.ReadAllBytes(path);
+            provider.swaps=0;
+            provider.beforeSwap=delegate {throw Win32(1175);};
+            var failure=ExpectIO(()=>store.Restore(wrapped),1175);
+            Need(provider.swaps==6 && failure.Message.Contains("1175") && failure.Message.Contains("6") &&
+                File.ReadAllBytes(path).SequenceEqual(valid),"Missing retry limit or diagnostic");
+            clean();
+            provider.swaps=0;
+            provider.beforeSwap=delegate {throw Win32(1176);};
+            ExpectIO(()=>store.Restore(wrapped),1176);
+            Need(provider.swaps==1 && File.ReadAllBytes(path).SequenceEqual(valid),"Retried an ambiguous replacement");
+            clean();
+            provider.beforeSwap=null;
+            Console.WriteLine("PASS shortcut replacement retries only known transient conflicts, keeps the original and reports exhaustion");
             File.WriteAllBytes(path,before);
             Reject(()=>store.Restore(wrapped));
             File.WriteAllBytes(path,valid);
-            store.Restore(wrapped);
+            FileStream held=null;
+            provider.swaps=0;
+            provider.afterSwap=delegate {held=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.None);};
+            try {
+                ExpectIO(()=>store.Restore(wrapped),32);
+                Need(provider.swaps==1,"Read-back conflict replayed a committed restore");
+            } finally {if (held!=null) held.Dispose();provider.afterSwap=null;}
             Need(before.SequenceEqual(File.ReadAllBytes(path)),"Shortcut not fully restored");
+            clean();
+            Console.WriteLine("PASS post-commit verification failure never rewrites the restored shortcut");
+
+            provider.swaps=0;
+            provider.beforeSwap=delegate {
+                provider.onState=delegate {provider.onState=null;File.WriteAllBytes(path,valid);};
+                throw Win32(1175);
+            };
+            Reject(()=>store.Apply(shortcut));
+            Need(provider.swaps==1 && provider.onState==null && File.ReadAllBytes(path).SequenceEqual(valid),"Overwrote an external edit");
+            clean();
+            File.WriteAllBytes(path,before);
+            provider.swaps=0;
+            provider.beforeSwap=delegate {provider.state=StartupState.Disabled;throw Win32(1175);};
+            Reject(()=>store.Apply(shortcut));
+            Need(provider.swaps==1 && File.ReadAllBytes(path).SequenceEqual(before),"Disabled entry changed on retry");
+            provider.state=StartupState.Allowed;
+            clean();
+            provider.swaps=0;
+            provider.beforeSwap=delegate(string candidate,string destination) {
+                stage=candidate;
+                File.WriteAllText(stage,"external");
+                throw Win32(1175);
+            };
+            Reject(()=>store.Apply(shortcut));
+            Need(provider.swaps==1 && File.ReadAllBytes(path).SequenceEqual(before) && File.ReadAllText(stage)=="external",
+                "Published or removed another writer's temporary file");
+            File.Delete(stage);
+            clean();
+            provider.swaps=0;
+            held=null;
+            provider.beforeSwap=delegate(string candidate,string destination) {
+                stage=candidate;
+                held=File.Open(stage,FileMode.Open,FileAccess.Read,FileShare.None);
+                throw Win32(1176);
+            };
+            try {
+                store.Apply(shortcut);
+                throw new Exception("Expected a failed replacement");
+            } catch(IOException error) {
+                var details=error.InnerException as AggregateException;
+                Need(details!=null && details.InnerExceptions.Count==2 &&
+                    (details.InnerExceptions[0].HResult&0xffff)==1176 && (details.InnerExceptions[1].HResult&0xffff)==32 &&
+                    error.Message.Contains(Path.GetFileName(stage)) && provider.swaps==1,"Cleanup masked the original failure");
+            } finally {if (held!=null) held.Dispose();}
+            Need(File.Exists(stage) && File.ReadAllBytes(path).SequenceEqual(before),"Removed an unverified temporary file");
+            File.Delete(stage);
+            clean();
+            provider.beforeSwap=null;
+            string oldFolder=provider.folder;
+            provider.folder=Directory.CreateDirectory(Path.Combine(temp,"other")).FullName;
+            var other=Path.Combine(provider.folder,"Sample.lnk");
+            File.Copy(path,other);
+            Reject(()=>store.Apply(shortcut));
+            Need(before.SequenceEqual(File.ReadAllBytes(other)),"Applied selection to a new startup folder");
+            provider.folder=oldFolder;
+            Console.WriteLine("PASS external edits, disabled state, temporary substitution and redirected startup folder halt replacement");
             store.Apply(pick("Sample.lnk"));
             store.Restore(pick("Sample.lnk"));
             Need(before.SequenceEqual(File.ReadAllBytes(path)),"Second restore");

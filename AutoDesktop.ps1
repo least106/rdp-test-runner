@@ -9,9 +9,14 @@ function Get-RdpFrameworkDirectory {
 
 function New-RdpFrameworkImage {
     param([string]$Destination,[string[]]$Sources,
-          [ValidateSet('winexe','exe','library')][string]$Target='winexe',[switch]$Automation,[switch]$ComBinding)
+          [ValidateSet('winexe','exe','library')][string]$Target='winexe',[switch]$Automation,[switch]$ComBinding,[switch]$RunnerImage)
     $targetPath = [IO.Path]::GetFullPath($Destination)
     if ([IO.File]::Exists($targetPath)) { throw "Refusing to overwrite $targetPath" }
+    if ($RunnerImage) {
+        . "$PSScriptRoot\Session.ps1"
+        $stamp='[assembly:System.Reflection.AssemblyVersion("{0}")]' -f (Get-RdpRunnerVersion)
+        $Sources=@($stamp)+$Sources
+    }
     $runtime = Get-RdpFrameworkDirectory
     $compiler = Join-Path $runtime 'csc.exe'
     if (![IO.File]::Exists($compiler)) { throw "Windows .NET Framework compiler missing: $compiler" }
@@ -53,12 +58,12 @@ function New-RdpFrameworkImage {
 function New-RdpStartupTools([string]$Destination) {
     $shared=[IO.File]::ReadAllText("$PSScriptRoot\StartupFilter.cs")
     $identity=[IO.File]::ReadAllText("$PSScriptRoot\PicPickStartup.cs")
-    New-RdpFrameworkImage "$Destination\StartupFilter.exe" @(
+    New-RdpFrameworkImage -RunnerImage "$Destination\StartupFilter.exe" @(
         [IO.File]::ReadAllText("$PSScriptRoot\Session.cs")
         ("#define GENERIC"+[Environment]::NewLine+$identity)
         $shared
     )
-    New-RdpFrameworkImage "$Destination\StartupManager.exe" @(
+    New-RdpFrameworkImage -RunnerImage "$Destination\StartupManager.exe" @(
         ("#define STARTUP_MANAGER"+[Environment]::NewLine+$shared)
         [IO.File]::ReadAllText("$PSScriptRoot\StartupStore.cs")
         ("#define OBSERVER_UI"+[Environment]::NewLine+[IO.File]::ReadAllText("$PSScriptRoot\StartupObservation.cs"))
@@ -69,13 +74,12 @@ function New-RdpStartupTools([string]$Destination) {
 
 function New-RdpCoreBinary([string]$Destination) {
     . "$PSScriptRoot\Session.ps1"
-    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.19.0")]'
     # Both dispatch and the worker inspect the executable. Compile this once,
     # outside the queue lock, rather than invoking Add-Type for each job.
     $extra = foreach ($file in 'DesktopHost.cs','JobProcess.cs','Observation.cs') {
         [IO.File]::ReadAllText("$PSScriptRoot\$file")
     }
-    New-RdpFrameworkImage -Destination $Destination -Sources (@($stamp) + @(Get-RdpCoreSources) + @($extra)) -Target library
+    New-RdpFrameworkImage -RunnerImage -Destination $Destination -Sources (@(Get-RdpCoreSources) + @($extra)) -Target library
 }
 
 function New-RdpDesktopBinary([string]$Destination,[switch]$ExitReview,[string]$LaunchPlan) {
@@ -88,7 +92,7 @@ function New-RdpDesktopBinary([string]$Destination,[switch]$ExitReview,[string]$
     if (!$ExitReview -and !$LaunchPlan) {
         $sources += "#define VIEW_CLIENT"+[Environment]::NewLine+[IO.File]::ReadAllText("$PSScriptRoot\Observation.cs")
     }
-    New-RdpFrameworkImage $Destination $sources -Automation:([bool]$LaunchPlan)
+    New-RdpFrameworkImage -RunnerImage $Destination $sources -Automation:([bool]$LaunchPlan)
 }
 
 function Get-RdpCoreReferences {

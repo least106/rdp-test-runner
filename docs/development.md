@@ -43,37 +43,41 @@ CLI 在返回队列视图或未完成任务状态时计算估算。先在锁内�
 
 `Test-Estimates.ps1` 用临时收件箱覆盖快照变化、正在执行的任务、排队累加、交接保护和不可信回执。`Test-LegacyTiming.ps1` 检查旧入口的计时边界。`Test-Core.ps1` 验证统计计算。
 
-## 打包
-
-在源码根目录运行 `.\Install-Skill.ps1 -PackagePath .\rdp-test-runner.zip` 构建便携包。打包只收录指定的运行脚本、说明和许可证。
-
 ## 离线回归
 
-[本地 MCP](mcp.md) 仅用 64 位 PowerShell 7.6 及以上的 7.x 版本验证。在普通权限 PowerShell 7 中分别运行 `& "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -File .\tests\Test-Mcp.ps1` 和 `& "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -File .\tests\Test-McpQueue.ps1`。前者从临时 ZIP 启动服务并用模拟 CLI 验证协议边界。后者运行两个独立客户端，使用真实 CLI、临时项目和模拟调度器核对授权、去重、取消和交接。两者均不接触真实测试桌面。
-
-入口在启动时从源码加载适配器。`serverInfo.version` 表示适配器自身的接口版本。每个连接最多同时进行 4 次工具调用，其中等待最多占 2 次，状态与取消保留 1 个位置。输入每行最多 64 KiB，单次 CLI 回执上限为 1,048,576 个 UTF-16 代码单元。标准输出只传递 JSON-RPC，CLI 的标准错误与项目原始输出不会回传。适配器不保存任务状态。
-
-在仓库根目录使用为所有用户安装的 64 位 PowerShell 7.6+，每个脚本在独立的普通权限进程内执行。脚本审核和主桌面测试明确绑定此解释器。`Test-ConsoleTest.ps1` 使用模拟会话和静默程序核对转移与取消，不操作工作桌面。
+在仓库根目录使用普通权限的 64 位 PowerShell 7.6+（7.x）。每组使用独立进程，默认同时运行两组，用 `-Parallelism` 设置 1 到 6 组。失败不自动重试，每次运行的日志和 `summary.json` 位于 `.deps/offline/<ID>/`。
 
 ~~~powershell
-$shell = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
-foreach ($name in 'Core','ConsoleTest','Estimates','LegacyTiming','Queue','Worker','Launch','ExitReview','ReviewDelivery','ReviewRecovery','JobProcess','Upgrade','QueuedUpgrade','Skill',
-    'Registration','Assistance','AutoApproval','AutoDesktop','DesktopHost','StatusRecovery','ConsoleStartup',
-    'PicPickStartup','StartupDiagnostics','StartupPolicy','StartupStore','StartupManagerUI','StartupObservation') {
-    & $shell -NoProfile -NonInteractive -File ".\tests\Test-$name.ps1"
-    if ($LASTEXITCODE) { throw "Failed $name" }
-}
+.\tests\Invoke-OfflineTests.ps1 -List
+.\tests\Invoke-OfflineTests.ps1
+.\tests\Invoke-OfflineTests.ps1 -Suite Mcp,McpQueue,Group
 ~~~
 
-`Test-ReviewRecovery.ps1` 在临时目录并发运行两个独立 CLI 客户端，核对领取、送达、中断接管及超时后的新选择。模拟调度器拦截派发，不连接真实桌面或请求 UAC。
+新增 `Test-*.ps1` 时先在入口里归类，否则检查会报错。`InputIsolation`、`Recovery`、`DesktopLoss` 需要专用桌面，只能单独运行。`ConsoleTest` 使用模拟会话和静默程序。
 
-在 PowerShell 7.6 及以上的 7.x 版本运行 `tests/Test-Observation.ps1`、`tests/Test-WindowCapture.ps1` 和 `tests/Test-JobView.ps1`，检查临时管道、授权撤销、进程归属、图像边界和无激活窗口。`tests/Test-Group.ps1` 验证同组串行派发、授权变更和时限。真实验收在受管测试桌面进行，检查按需显示、关闭查看器、任务结束后拒绝查看、独立回执和组外交接。
+| 关注点 | 推荐组 |
+| --- | --- |
+| [MCP](mcp.md) 请求、回执和多客户端交接 | `Mcp` 用临时便携包和模拟 CLI 验证协议。`McpQueue` 使用真实 CLI 和模拟调度器 |
+| 交接和退出提醒 | `ReviewDelivery`、`ReviewRecovery`、`Worker`、`JobProcess` |
+| 分组、快照绑定与旧入口 | `Group`、`LegacyGroup`、`ComparisonAdapter`、`ComparisonApproval` |
+| 观察与按需显示 | `Observation`、`WindowCapture`、`JobView` |
+| 安装与升级 | `Skill`、`Upgrade`、`QueuedUpgrade`、`UpgradeHistory` |
 
-用 64 位 PowerShell 7.6 或更新的 7.x 运行以下旧入口回归。
+## 打包和升级历史
 
-- `tests/Test-LegacyGroup.ps1` 验证交接、预算、独立回执及派发前撤销或更换授权。
-- `tests/Test-ComparisonAdapter.ps1` 在临时目录模拟计划任务，核对安装、失败回滚、快照绑定和保留外部改动。
-- `tests/Test-ComparisonApproval.ps1` 验证本机授权、撤销、并发写入及权限范围。
+`Session.ps1` 的 `Get-RdpRunnerVersion` 统一提供编译和加载所用的程序集版本。`McpServer.cs` 的 `serverInfo.version` 与发行版本同步，由 `Mcp` 回归检查。各功能对旧执行器的最低版本要求独立维护。
+
+在仓库根目录运行 `.\Install-Skill.ps1 -PackagePath .\rdp-test-runner.zip`。包内的 `UpgradeHistory.json`、`UpgradeHistory.ps1` 和更新脚本配套分发，无需放到执行器安装目录。升级器核对规范化后的源码摘要，旧程序集按版本检查。编译完成后按原始字节核对备份，发现本机文件变化就停止替换。
+
+发布前从已核实的上一版正式 ZIP 补齐变更文件的摘要。先预览，核对列表后才加 `-Write`，再次预览应显示 `changed=0`。摘要须来自独立可信的发布记录。工具不执行旧代码，不从本机安装目录采集摘要。增删文件时先人工检查 `Get-RdpRunnerFiles` 和历史清单，只有旧版确实缺少的文件才允许 `null`。新文件先手工登记为 `[null]`。
+
+~~~powershell
+.\tools\Update-UpgradeHistory.ps1 -PreviousPackage $previousZip -Sha256 $publishedHash
+~~~
+
+## 排查调度
+
+MCP 每个连接最多同时处理 4 次工具调用，等待最多占 2 个位置，状态与取消保留 1 个位置。输入每行最多 64 KiB，单次 CLI 回执上限为 1,048,576 个 UTF-16 代码单元。标准输出只传递 JSON-RPC，不转发 CLI 标准错误或项目原始输出。适配器不保存任务状态。
 
 真实验收按[连续对照说明](usage.md#framerai-reimportmonitor)核对三项共用同一组 ID、队列序号和受管会话，子任务 ID 各异。通过 MCP 提交时，先验证未授权拒绝，再用已获授权的一对快照提交，换客户端按原 ID 等待。回执应与原任务逐项一致。超时后等待旧任务和共享锁释放，禁止重放仍在执行的子项。
 

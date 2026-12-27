@@ -20,7 +20,7 @@ namespace RdpTest {
         public string Activity=null, Memory=null;
         public bool Enabled, CanFilter, CanRestore, Disabled;
         internal StartupRecord Entry;
-        internal string Current, RecordId;
+        internal string Current, RecordId, ShortcutPath;
         internal bool Legacy, Unresolved;
     }
 
@@ -58,6 +58,9 @@ namespace RdpTest {
         }
         public virtual StartupState State(string source,string name) {
             return ReadState(Registry.CurrentUser,source,name);
+        }
+        public virtual void ReplaceShortcut(string temp,string path) {
+            File.Replace(temp,path,null);
         }
         public virtual void Change(string name,string expected,string command) {
             using (var key=Registry.CurrentUser.OpenSubKey(StartupRecord.RunKey,true)) {
@@ -270,7 +273,7 @@ namespace RdpTest {
                     e.Image=Direct(e.Command,out args);
                     e.Arguments=args;
                 } else {
-                    string file=LinkPath(name);
+                    string file=row.ShortcutPath=LinkPath(name);
                     byte[] raw=StartupRecord.Read(file);
                     row.Current=StartupRecord.Digest(raw);
                     InspectLink(file,raw,e);
@@ -358,15 +361,59 @@ namespace RdpTest {
             return bytes;
         }
         void ReplaceLink(StartupItem row,byte[] replacement) {
-            string path=LinkPath(row.Name);
-            // The temp has no executable extension. Never place a second .lnk in Startup.
-            string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+            string path=row.ShortcutPath;
+            if (LinkPath(row.Name)!=path) throw Changed();
+            // Create only our own non-executable sibling. Never copy over a live
+            // shortcut or delete the destination as a fallback for ReplaceFile.
+            string temp=Path.Combine(Path.GetDirectoryName(path),Guid.NewGuid().ToString("N")+".tmp");
+            bool created=false, committed=false;
             try {
-                Save(temp,replacement);
-                if (StartupRecord.Digest(StartupRecord.Read(path))!=row.Current) throw Changed();
-                File.Replace(temp,path,null);
-                if (!StartupRecord.Read(path).SequenceEqual(replacement)) throw Changed();
-            } finally { if (File.Exists(temp)) File.Delete(temp); }
+                using (var output=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+                    created=true;
+                    output.Write(replacement,0,replacement.Length);
+                    output.Flush(true);
+                }
+                for (int attempt=1;;attempt++) {
+                    try {
+                        if (LinkPath(row.Name)!=path) throw Changed();
+                        if (!committed) {
+                            if ((!row.Enabled && entries.State(row.Source,row.Name)!=StartupState.Allowed) ||
+                                !StartupRecord.Read(temp).SequenceEqual(replacement) || !StartupRecord.Local(path)) throw Changed();
+                            // Allow the rename, but prevent in-place edits between
+                            // comparing the reviewed bytes and replacing the link.
+                            using (File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete)) {
+                                if (StartupRecord.Digest(StartupRecord.Read(path))!=row.Current) throw Changed();
+                                entries.ReplaceShortcut(temp,path);
+                                committed=true;
+                            }
+                        }
+                        // A busy read-back must never trigger a second replacement.
+                        if (!StartupRecord.Read(path).SequenceEqual(replacement)) throw Changed();
+                        return;
+                    } catch (IOException error) {
+                        int code=error.HResult & 0xffff;
+                        if (((uint)error.HResult >> 16)!=0x8007 || (code!=32 && code!=33 && code!=1175)) throw;
+                        if (attempt>=6) {
+                            string stage=committed ? Text("核对快捷方式","Shortcut verification") : Text("替换快捷方式","Shortcut replacement");
+                            throw new IOException(stage+String.Format(Text("失败（Win32 {0}，共 {1} 次）。请刷新后核对。",
+                                " failed (Win32 {0}, {1} attempts). Refresh and review."),code,attempt),error);
+                        }
+                        Thread.Sleep(20*attempt);
+                    }
+                }
+            } catch (Exception error) {
+                // Another program may have replaced the staged file. Do not
+                // remove its data, even if it reused our temporary name.
+                if (!created || committed || !File.Exists(temp)) throw;
+                try {
+                    if (!StartupRecord.Read(temp).SequenceEqual(replacement)) throw Changed();
+                    File.Delete(temp);
+                } catch (Exception cleanup) {
+                    throw new IOException(error.Message+" "+Text("请检查临时文件 ","Review the temporary file ")+
+                        Path.GetFileName(temp),new AggregateException(error,cleanup));
+                }
+                throw;
+            }
         }
         StartupItem Recheck(StartupItem previous) {
             string command=null;
@@ -374,7 +421,7 @@ namespace RdpTest {
                 if (!entries.Run().TryGetValue(previous.Name,out command)) throw Changed();
             } else if (previous.Source!="Startup") throw Changed();
             var row=Inspect(previous.Source,previous.Name,command);
-            if (row.Id!=previous.Id || row.Current!=previous.Current || row.Enabled!=previous.Enabled ||
+            if (row.Id!=previous.Id || row.Current!=previous.Current || row.ShortcutPath!=previous.ShortcutPath || row.Enabled!=previous.Enabled ||
                 row.Legacy!=previous.Legacy || row.Path!=previous.Path || row.RecordId!=previous.RecordId) throw Changed();
             return row;
         }

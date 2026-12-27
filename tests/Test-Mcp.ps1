@@ -3,6 +3,7 @@
 $ErrorActionPreference = 'Stop'
 $source = Split-Path $PSScriptRoot -Parent
 . "$source\Common.ps1"
+. "$source\Session.ps1"
 . "$source\AutoDesktop.ps1"
 . "$PSScriptRoot\McpTestClient.ps1"
 
@@ -12,6 +13,7 @@ function Get-GroupId([string]$Case) { 'cd' + $Case + ('a' * 28) }
 function Get-RunId([string]$Case) { 'cb' + $Case + ('a' * 28) }
 function Get-StageId([string]$Case) { 'ca' + $Case + ('a' * 28) }
 function Get-ExternalId([string]$Case) { 'cc' + $Case + ('b' * 28) }
+function Get-ManagedId([string]$Case) { 'dc' + $Case + ('a' * 28) }
 function Assert-ComparisonPrivacy($Reply) {
     Assert-Mcp (($Reply | ConvertTo-Json -Depth 12) -notmatch 'private-|manifestHash|originSessionId|"snapshot"|4{32}|5{32}') 'Leaked comparison inputs or private runner data.'
 }
@@ -165,6 +167,10 @@ function Write-Group($Key, $Budget) {
         '22' { $items[2].id=$null }
         '23' { $g.budgetSeconds++ }
         '24' { $items[1].processExitCode=19 }
+        '25' { $g.state='testFailed'; $g.exitCode=19 }
+        '26' { $items[1].state=$g.state='testFailed'; $items[1].exitCode=19 }
+        '27' { $g.state='queued'; $g.exitCode=$null }
+        '28' { $items[1].state=$g.state='testFailed'; $items[1].exitCode=$g.exitCode=19; $items[1].autoApproved=$false }
     }
     ConvertTo-Json -InputObject $g -Depth 6 -Compress
     exit ([int]$g.exitCode)
@@ -227,9 +233,34 @@ function Write-Comparison($Key, $Budget) {
         '24' { $items[1].workerPowerShell='private-version' }
         '25' { $items[0].session=2 }
         '26' { $items[1].snapshot='6'*32 }
+        '27' { $items[1].state=$g.state='testFailed'; $g.exitCode=19 }
+        '28' { $g.state='running'; $g.exitCode=0 }
     }
     ConvertTo-Json -InputObject $g -Depth 6 -Compress
     exit ([int]$g.exitCode)
+}
+function Write-Managed($Key) {
+    $receipt=@{id=$Key;state='passed';mode='run';exitCode=0;session=4;project='demo';suite='smoke'
+        snapshot='a'*64;managed=$true;interactive=$false;autoApproved=$true;grantId='private-grant'}
+    switch ($Key.Substring(2,2)) {
+        '01' { $receipt.state='testFailed'; $receipt.exitCode=19 }
+        # No worker report exists at this point. Do not synthesize any binding.
+        '02' { $receipt=@{id=$Key;state='queued';exitCode=$null} }
+        '03' { $receipt.state='running'; $receipt.exitCode=$null }
+        '10' { $receipt.Remove('project') }
+        '11' { $receipt.Remove('suite') }
+        '12' { $receipt.session=0 }
+        '13' { $receipt.snapshot='private-path' }
+        '14' { $receipt.state='testFailed'; $receipt.exitCode=19; $receipt.managed=$false }
+        '15' { $receipt.state='testFailed'; $receipt.exitCode=19; $receipt.autoApproved=$false }
+        '16' { $receipt.mode='probe' }
+        '17' { $receipt.interactive=$true }
+        '18' { $receipt.state='testFailed' }
+        '19' { $receipt.state='running' }
+        '20' { $receipt.state='running'; $receipt.exitCode=$null; $receipt.autoApproved=$false }
+    }
+    ConvertTo-Json -InputObject $receipt -Compress
+    exit ([int]$receipt.exitCode)
 }
 function Write-External($Action,$Key,$Session) {
     $case=if ($Key) { $Key.Substring(2,2) } else { '00' }
@@ -327,7 +358,16 @@ switch ($action) {
         if (($args -join ' ') -cne "submitexternal --project demo --suite manual --session 4 --snapshot $('a'*64) --request-id $key") { exit 1 }
         Write-External $action $key 4
     }
-    projects { '[]'; exit 0 }
+    projects {
+        if ([IO.File]::Exists("$PSScriptRoot\bad-snapshot")) {
+            '[{"project":"demo","suites":["smoke"],"snapshot":"private-path"}]'
+        } else { '[]' }
+        exit 0
+    }
+    inspect {
+        ConvertTo-Json -InputObject @{project='demo';suite=$args[4];snapshot='private-path';recommendedMode='auto'} -Compress
+        exit 0
+    }
     view {
         $key=$args[1]
         if (($args -join ' ') -cne "view $key") { exit 1 }
@@ -383,6 +423,7 @@ switch ($action) {
     run {
         $key=$args[10]
         if (($args -join ' ') -cne "run --project demo --suite smoke --impact blocking --needed-by 2030-01-02T12:00:00Z --request-id $key --approval auto --desktop managed --wait 0") { exit 1 }
+        if ($key.StartsWith('dc')) { Write-Managed $key }
         if ($key.StartsWith('c')) {
             ConvertTo-Json -Compress -InputObject @{id=$key;state='passed';exitCode=0;autoApproved=$false;managed=$false}
             exit 0
@@ -413,6 +454,7 @@ switch ($action) {
     }
     status {
         $key=$args[1]
+        if ($key.StartsWith('dc')) { Write-Managed $key }
         if ($key.StartsWith('ca')) { Write-Group $key 120 }
         if ($key.StartsWith('cb')) { Write-Group $key 120 }
         if ($key -cmatch '^cc[0-9]{2}b{28}$') { Write-External $action $key 4 }
@@ -500,7 +542,8 @@ switch ($action) {
     Send-McpTestMessage $server $init
     $reply = Read-McpTestReply $server
     Assert-Mcp ($reply.result.protocolVersion -ceq '2025-11-25') 'Failed version negotiation.'
-    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.19') 'Stale MCP package version.'
+    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and
+        $reply.result.serverInfo.version -ceq (Get-RdpRunnerVersion).ToString(3)) 'Stale MCP package version.'
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/list","id":1}' -32600
     Send-McpTestMessage $server @{jsonrpc='2.0';method='notifications/initialized'}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/list';id=2}
@@ -677,6 +720,31 @@ switch ($action) {
     Assert-Mcp (!(Get-ChildItem -LiteralPath $lab -Filter '*.called')) 'CLI ran for an invalid call or notification.'
     'PASS no path, session, mode, ID, type or approval overrides and no submission via a notification'
 
+    $guarded=$submit+@{impact='blocking';neededBy='2030-01-02T12:00:00Z'}
+    foreach ($num in @(0..3)+@(10..20)) {
+        $guarded.requestId=Get-ManagedId ('{0:D2}' -f $num)
+        $r=Invoke-McpTestTool $server rdp_submit $guarded
+        $v=$r.structuredContent
+        Assert-Mcp (($r|ConvertTo-Json -Depth 10) -notmatch 'private-') "Managed receipt $num leaked a private field."
+        if ($num -le 3) {
+            Assert-Mcp (!$r.isError -and $v.id -ceq $guarded.requestId -and
+                $v.state -ceq ('passed','testFailed','queued','running')[$num]) "Managed receipt lost its state $num."
+            if ($num -eq 2) { Assert-Mcp (!$v.project -and !$v.managed -and !$v.session) 'A queued job acquired synthetic evidence.' }
+        } else {
+            Assert-Mcp ($r.isError -and $v.reason -ceq 'invalidReceipt') "Invalid managed receipt $num accepted."
+        }
+    }
+    [IO.File]::WriteAllText("$lab\bad-snapshot",'yes')
+    foreach ($r in @((Invoke-McpTestTool $server rdp_projects),
+        (Invoke-McpTestTool $server rdp_inspect @{project='demo';suite='smoke'}),
+        (Invoke-McpTestTool $server rdp_status @{jobId=(Get-ManagedId '13')}),
+        (Invoke-McpTestTool $server rdp_wait @{jobId=(Get-ManagedId '18')}))) {
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidReceipt' -and
+            ($r|ConvertTo-Json -Depth 10) -notmatch 'private-') 'Invalid snapshot or inconsistent outcome exposed.'
+    }
+    [IO.File]::Delete("$lab\bad-snapshot")
+    'PASS managed replay identity, snapshot filtering and consistent terminal states'
+
     $r=Invoke-McpTestTool $server rdp_sessions
     Assert-Mcp (!$r.isError -and $r.structuredContent.sessions.Count -eq 1 -and
         $r.structuredContent.sessions[0].sessionId -eq 4 -and ($r|ConvertTo-Json -Depth 12) -notmatch 'private-') 'Session filtering failed.'
@@ -834,7 +902,7 @@ switch ($action) {
     $r=Invoke-McpTestTool $server rdp_wait @{jobId=(Get-GroupId '02')}
     Assert-Mcp (!$r.isError -and $r.structuredContent.state -ceq 'testFailed' -and
         $r.structuredContent.items[1].processExitCode -eq 19 -and $r.structuredContent.items[2].state -ceq 'passed') 'Lost later receipt after a failure.'
-    foreach ($case in @('03','04','05')+(10..24)) {
+    foreach ($case in @('03','04','05')+(10..28)) {
         $group.requestId=Get-GroupId $case
         $r=Invoke-McpTestTool $server rdp_group $group
         $reason=switch ($case) { '03' {'approvalRequired'} '04' {'requestConflict'} default {'invalidReceipt'} }
@@ -902,7 +970,7 @@ switch ($action) {
     Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'coordinatorStopped' -and
         ($r.structuredContent.items.state -join ' ') -ceq 'passed unknown skipped') 'Lost interrupted coordinator or ambiguous child receipt.'
     Assert-ComparisonPrivacy $r
-    foreach ($case in @(6)+(10..26)) {
+    foreach ($case in @(6)+(10..28)) {
         $request.requestId=Get-ComparisonId $case.ToString('D2')
         $r=Invoke-McpTestTool $server rdp_compare $request
         Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidReceipt') "Malformed comparison $case accepted."

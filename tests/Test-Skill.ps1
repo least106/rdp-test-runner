@@ -29,20 +29,18 @@ try {
     $kit = "$root\portable\rdp-test-runner"
     $entry = "$kit\scripts\Invoke-RdpTest.ps1"
     $all = @(Get-ChildItem -LiteralPath "$root\portable" -Recurse -File -Force)
-    Require ($all.Count -eq 52 -and (Test-Path "$kit\scripts\runner\External.ps1") -and
-        (Test-Path "$kit\scripts\runner\Invoke-ConsoleTest.ps1")) 'Unexpected kit size.'
-    foreach ($file in 'StartupObservation.cs','StartupManager.cs','StartupFilter.cs','Set-PicPickStartup.ps1',
-        'Restore-PicPickStartup.cmd','PicPickStartup.cs','Get-StartupDiagnostics.ps1','Viewer.cs','Set-DesktopIdle.ps1',
-        'Dispatch.cs','Launch.cs','Queue.ps1','Set-AutoApproval.ps1','Install-Runner.ps1','ExitReview.cs',
-        'ProcessActivity.cs','Observation.cs','JobView.cs','ViewClient.cs','Group.ps1','LegacyGroup.ps1') {
-        Require (Test-Path -LiteralPath "$kit\scripts\runner\$file" -PathType Leaf) "Missing runner file $file."
+    $expected=@('LICENSE','SKILL.md','agents\openai.yaml','references\setup.md','scripts\Invoke-RdpTest.ps1',
+        'scripts\Start-RdpMcp.ps1','scripts\McpServer.cs','scripts\McpTools.cs')
+    foreach ($path in @('Install-Runner.ps1','Update-Runner.ps1','UpgradeHistory.ps1','UpgradeHistory.json') + @(Get-RdpRunnerFiles)) {
+        $expected+="scripts\runner\$path"
     }
-    foreach ($script in 'Start-RdpMcp.ps1','McpServer.cs','McpTools.cs') {
-        Require (Test-Path -LiteralPath "$kit\scripts\$script" -PathType Leaf) "Missing MCP file $script."
+    foreach ($tree in $kit,$installed) {
+        $actual=@(Get-ChildItem -LiteralPath $tree -File -Recurse -Force | ForEach-Object { $_.FullName.Substring($tree.Length+1) })
+        Require (!(Compare-Object $expected $actual -CaseSensitive)) 'Unexpected or missing kit entries.'
     }
     foreach ($file in $all) {
         $relative = $file.FullName.Substring($kit.Length + 1)
-        Require (($relative -cin 'LICENSE','scripts\runner\Restore-ConsoleStartup.cmd','scripts\runner\Restore-PicPickStartup.cmd','scripts\runner\Restore-Startup.cmd' -or $file.Extension -in '.md','.yaml','.ps1','.cs') -and
+        Require (($relative -cin 'LICENSE','scripts\runner\UpgradeHistory.json','scripts\runner\Restore-ConsoleStartup.cmd','scripts\runner\Restore-PicPickStartup.cmd','scripts\runner\Restore-Startup.cmd' -or $file.Extension -in '.md','.yaml','.ps1','.cs') -and
             (Get-FileHash -LiteralPath $file.FullName).Hash -eq (Get-FileHash -LiteralPath "$installed\$relative").Hash) "Unexpected file: $relative"
     }
     Require ((Get-FileHash -LiteralPath "$kit\LICENSE").Hash -ceq (Get-FileHash -LiteralPath "$source\LICENSE").Hash) 'License missing or changed.'

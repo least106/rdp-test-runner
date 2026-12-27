@@ -1,4 +1,6 @@
 # Shared WTS bindings. Only the installer builds and deploys the core library.
+function Get-RdpRunnerVersion { [version]'0.3.20.0' }
+
 function Get-IsolatedTestSessionSource {
     [IO.File]::ReadAllText("$PSScriptRoot\Session.cs")
 }
@@ -16,7 +18,7 @@ function Initialize-IsolatedTestSessionApi {
         $clock=[Diagnostics.Stopwatch]::StartNew()
         while ($true) {
             if ([IO.File]::GetAttributes($dll) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked RdpCore.dll.' }
-            if ([Reflection.AssemblyName]::GetAssemblyName($dll).Version -eq [version]'0.3.19.0') { break }
+            if ([Reflection.AssemblyName]::GetAssemblyName($dll).Version -eq (Get-RdpRunnerVersion)) { break }
             if ($clock.ElapsedMilliseconds -ge 1500) { throw 'Unexpected RdpCore.dll. Check the installed runner.' }
             Start-Sleep -Milliseconds 50
         }

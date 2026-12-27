@@ -32,8 +32,7 @@ function Wait-Orphan($Job, [string] $Name) {
     $ready = Join-Path $run "$Name/child.ready"
     # A console host can share the job with the fixture. Count the entire tree.
     Wait-Until {
-        [IO.File]::Exists($ready) -and $Job.ActiveProcesses -gt 0 -and
-            $null -eq (Get-Process -Id $Job.RootProcessId -ErrorAction SilentlyContinue)
+        [IO.File]::Exists($ready) -and $Job.get_ActiveProcesses() -gt 0 -and $Job.get_RootExited()
     } "No surviving child in $Name"
     Assert-Condition ($Job.ExitCode -eq 37) "Root has not exited first in $Name"
     [Diagnostics.Process]::GetProcessById([int][IO.File]::ReadAllText($ready))
@@ -59,7 +58,9 @@ try {
 $liveRoot = Start-Fixture 'live-root' @('child')
 try {
     Wait-Until { [IO.File]::Exists((Join-Path $run 'live-root/child.ready')) } 'Root failed to start'
+    Assert-Condition (!$liveRoot.get_RootExited()) 'Root reported an exit before cancellation'
     $liveRoot.TerminateAndWait(125)
+    Assert-Condition ($liveRoot.get_RootExited()) 'Terminated root handle not signalled'
     Assert-Condition ($liveRoot.get_ActiveProcesses() -eq 0) 'Terminated root still appears active'
     Assert-Condition ($liveRoot.get_ExitCode() -eq 125) 'Terminated root exit code unavailable after drain'
 } finally { $liveRoot.Dispose() }

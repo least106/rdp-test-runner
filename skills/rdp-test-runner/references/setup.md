@@ -80,22 +80,23 @@ Set-Location (Join-Path $env:LOCALAPPDATA 'RdpTestRunner')
 
 ### 升级执行器
 
-从新版安装包执行更新。使用同一安装和提交账号的 v0.3.x 会自动排队，其他项目可以继续提交。原有 v0.1.0 和 v0.2.0 至 v0.2.21 安装仍须在空闲时升级。仅支持未定制的运行文件。将校验过的压缩包解压到新目录，在其中的 `rdp-test-runner` 目录打开 PowerShell 7。自定义安装请修改 `$runner`。
+从新版安装包执行更新。使用同一安装和提交账号的 v0.3.x 会自动排队，其他项目可以继续提交。原有 v0.1.0 和 v0.2.0 至 v0.2.21 安装仍须在空闲时升级。仅支持未定制的运行文件。将校验过的压缩包解压到新目录，在其中的 `rdp-test-runner` 目录打开 PowerShell 7。自定义安装请修改 `$runner`。保留 `Update-Runner.ps1` 同目录的 `UpgradeHistory.ps1` 和 `UpgradeHistory.json`，升级时需要它核对旧版源码。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 & .\scripts\runner\Update-Runner.ps1 -InstallRoot $runner
 if (!$?) { throw 'Runner upgrade failed' }
+$expected = & { . .\scripts\runner\Session.ps1; Get-RdpRunnerVersion }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.19.0') { throw "Unexpected version of $name" }
+    if ($version -ne $expected) { throw "Unexpected version of $name" }
 }
 & .\scripts\Invoke-RdpTest.ps1 -Action desktop -InstallRoot $runner
 ~~~
 
 保留更新进程直到结束。队列默认最多等 7200 秒，`-QueueTimeoutSeconds` 可缩短等待，`-NoWait` 仅在空闲时更新。更新不会注销手动连接。自动桌面若仍有任务等着复用，会让这些任务先执行，再等桌面按原策略释放。排队期间旧版可能显示 `refresh`，新版显示 `update`。不要为加速升级而恢复已暂停的队列。
 
-更新 ID 和本地路径会写到终端。`state\updates\<ID>\result.json` 记录结果，`backup` 目录保存替换前的程序文件，`backup.json` 记录原始哈希。更新不改写项目、授权、测试结果或登录配置。新进程会加载执行器完成离线自检，无需连接 RDP。相同版本只自检。
+更新 ID 和本地路径会写到终端。`state\updates\<ID>\result.json` 记录结果，`backup` 目录保存替换前的程序文件，`backup.json` 记录原始哈希。更新不改写项目、授权、测试结果或登录配置。新进程会加载执行器完成离线自检，无需连接 RDP。源码和程序集版本均匹配时只自检。
 
 确认 `updated` 或 `unchanged` 且 `selfCheck=true` 后，将旧 Skill 备份到技能目录之外，再把新版放到原位置，启动新对话。`rolledBack` 表示已恢复原文件。若显示 `rollbackFailed`，保留备份与暂停状态，核对 `failedFiles` 后再处理。进程被强制终止或断电时请先检查回执和备份。
 

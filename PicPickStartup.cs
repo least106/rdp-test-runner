@@ -9,9 +9,6 @@ using System.Runtime.Serialization.Json;
 using System.Security.Principal;
 using System.Threading;
 
-#if !GENERIC
-[assembly: System.Reflection.AssemblyVersion("0.3.19.0")]
-#endif
 
 namespace RdpTest {
     [DataContract]

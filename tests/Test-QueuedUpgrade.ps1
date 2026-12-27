@@ -146,12 +146,66 @@ try {
     Remove-LocalTicket $last
     'PASS update respects FIFO, pause and the file lock, verifies a backup and hands off to the next project'
 
-    # Inject a failing child self-check in an isolated copy of the installer.
+    # Only mutate a private copy of the package and the temporary installation.
     $copy="$lab\package"
     [void][IO.Directory]::CreateDirectory("$copy\probe")
     foreach ($name in $files) { [IO.File]::Copy("$source\$name","$copy\$name") }
     $script=[IO.File]::ReadAllText("$source\Update-Runner.ps1")
-    [IO.File]::WriteAllText("$copy\Update-Runner.ps1",$script.Replace('rdp-test.ps1" selfcheck','rdp-test.ps1" selfcheck extra'))
+    [IO.File]::Copy("$source\UpgradeHistory.ps1","$copy\UpgradeHistory.ps1")
+    $installer="$copy\Update-Runner.ps1"
+    [IO.File]::WriteAllText($installer,$script)
+    $history=[IO.File]::ReadAllText("$source\UpgradeHistory.json")
+    $index="$copy\UpgradeHistory.json"
+    $key='"Worker.ps1":'
+    foreach ($bad in @(
+        $history.Replace($key,'"..\\escape":')
+        $history.Replace($key,'"Worker.ps1":[null],'+$key)
+        $history.Replace($key,'"extra":')
+        $history.Replace($key+' [',$key+' ["bad",')
+        $history.Replace($key+' [',$key+' [null,null,')
+    )) {
+        [IO.File]::WriteAllText($index,$bad)
+        $item=Start-FixtureUpdate $copy
+        Receive-Update $item -Failure
+        Require ($item.failure -like '*upgrade history*' -and !(Test-Path "$inbox\*.turn.json")) "Bad history was accepted: $($item.failure)"
+    }
+    [IO.File]::WriteAllText($index,$history)
+    $first=New-LocalTicket before
+    $item=Start-FixtureUpdate $copy
+    $id=Get-TurnId $item
+    [IO.File]::AppendAllText($index,' ')
+    Remove-LocalTicket $first
+    Receive-Update $item -Failure
+    Require ($item.failure -like '*Package changed while queued: UpgradeHistory.json*' -and
+        !(Test-Path "$inbox\$id.turn.json")) "Queue accepted a different history: $($item.failure)"
+    'PASS invalid or replaced upgrade history cannot authorize an update'
+
+    # Model a local edit after preflight. This file was absent when compilation began.
+    [IO.File]::WriteAllText($index,$history)
+    [IO.File]::Delete("$lab\ExitChoices.ps1")
+    $inject='[IO.File]::WriteAllText("$root\ExitChoices.ps1","local edit")'
+    [IO.File]::WriteAllText($installer,$script.Replace('$hashes=Save-UpdateBackup',$inject+'; $hashes=Save-UpdateBackup'))
+    $item=Start-FixtureUpdate $copy
+    Receive-Update $item -Failure
+    Require ($item.failure -like '*Changed during upgrade: ExitChoices.ps1*' -and
+        [IO.File]::ReadAllText("$lab\ExitChoices.ps1") -ceq 'local edit') "Update overwrote a local change: $($item.failure)"
+    'PASS a file created during compilation is preserved and the update stops'
+
+    # Reproduce ERROR_UNABLE_TO_REMOVE_REPLACED once in each direction.
+    # The synthetic self-check failure still has to restore the original bytes.
+    $conflict=@'
+            if ($Name -eq 'RdpCore.dll') {
+                $phase=if ($installed.Contains($Name)) { 'restore' } else { 'activate' }
+                $marker="$root\$phase.busy"
+                if (![IO.File]::Exists($marker)) {
+                    [IO.File]::WriteAllText($marker,'1175')
+                    throw [IO.IOException]::new('Simulated sharing conflict',0x80070497)
+                }
+            }
+'@
+    $replace='            [IO.File]::Replace($from,$to,'
+    $modified=$script.Replace($replace,$conflict+[Environment]::NewLine+$replace)
+    [IO.File]::WriteAllText($installer,$modified.Replace('rdp-test.ps1" selfcheck','rdp-test.ps1" selfcheck extra'))
     [IO.File]::Delete("$lab\ExitChoices.ps1")
     $originals=@{}
     foreach ($name in $files+@('runner.json','RdpDesktop.exe','RdpCleanup.exe','RdpCore.dll','StartupManager.exe','StartupFilter.exe')) {
@@ -166,6 +220,8 @@ try {
     foreach ($name in $originals.Keys) {
         Require ((Get-FileHash "$lab\$name").Hash -ceq $originals[$name]) "Rollback changed $name"
     }
+    Require ((Test-Path "$lab\activate.busy") -and (Test-Path "$lab\restore.busy")) 'Missing replacement conflicts.'
+    'PASS transient replacement errors are retried during activation and recovery'
     $again=Receive-Update (Start-FixtureUpdate)
     $noop=Receive-Update (Start-FixtureUpdate)
     Require ($again.selfCheck -and $noop.selfCheck -and $noop.state -ceq 'unchanged' -and !$noop.backup) 'Re-run was not idempotent.'

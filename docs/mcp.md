@@ -6,7 +6,7 @@ Codex 通过标准输入输出（stdio）调用本机执行器，与命令行共
 
 ## 接入
 
-先将 Skill 和执行器都[升级到 v0.3.19](installation.md)，再开启新对话。普通项目需先[登记用例](usage.md#登记项目)。配置 MCP 不会自动授权。
+先用[同一发行包升级 Skill 和执行器](installation.md)，再开启新对话。普通项目需先[登记用例](usage.md#登记项目)。配置 MCP 不会自动授权。
 
 用普通权限启动 Codex，在 `~/.codex/config.toml` 添加以下配置。先把示例中的 `C:\CodexHome` 换成实际的 Codex 主目录，默认是 `%USERPROFILE%\.codex`。填写完整的绝对路径，使用 64 位 PowerShell 7.6 或更高的 7.x 版本。配置选项见 [Codex MCP 文档](https://developers.openai.com/codex/mcp/)。
 

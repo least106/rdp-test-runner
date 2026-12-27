@@ -14,7 +14,7 @@ foreach ($path in 'SKILL.md','agents\openai.yaml','references\setup.md','scripts
     $files[$path] = (Get-Item -LiteralPath "$PSScriptRoot\skills\$name\$path").FullName
 }
 . "$PSScriptRoot\Common.ps1"
-foreach ($path in @('Install-Runner.ps1','Update-Runner.ps1') + @(Get-RdpRunnerFiles)) {
+foreach ($path in @('Install-Runner.ps1','Update-Runner.ps1','UpgradeHistory.ps1','UpgradeHistory.json') + @(Get-RdpRunnerFiles)) {
     $files["scripts\runner\$path"] = (Get-Item -LiteralPath "$PSScriptRoot\$path").FullName
 }
 

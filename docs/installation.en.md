@@ -85,21 +85,22 @@ Use `& "$runner\Get-StartupDiagnostics.ps1" -Name picpick,explorer -Json` for re
 
 ## Upgrade
 
-Run the updater from a verified release extracted into a new folder. On a stock v0.3.x installation the update joins the queue for the same Windows submitter. Other projects can keep submitting jobs. Stock v0.1.0 and v0.2.0 through v0.2.21 still require an idle runner. Open PowerShell 7 inside the new `rdp-test-runner` folder and adjust `$runner` for custom installations.
+Run the updater from a verified release extracted into a new folder. On a stock v0.3.x installation the update joins the queue for the same Windows submitter. Other projects can keep submitting jobs. Stock v0.1.0 and v0.2.0 through v0.2.21 still require an idle runner. Open PowerShell 7 inside the new `rdp-test-runner` folder and adjust `$runner` for custom installations. Keep `UpgradeHistory.ps1` and `UpgradeHistory.json` beside `Update-Runner.ps1` so the updater can verify older sources.
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 & .\scripts\runner\Update-Runner.ps1 -InstallRoot $runner
 if (!$?) { throw 'Runner upgrade failed' }
+$expected = & { . .\scripts\runner\Session.ps1; Get-RdpRunnerVersion }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.19.0') { throw "Unexpected version of $name" }
+    if ($version -ne $expected) { throw "Unexpected version of $name" }
 }
 ~~~
 
 Keep the updater open. It waits up to 7200 seconds. Use `-QueueTimeoutSeconds` for a shorter deadline or `-NoWait` for an idle-only upgrade. Manual RDP connections stay open. If other tests need the current managed desktop, they run first so the viewer can close under its normal idle policy. Older clients may show `refresh` in the queue. Updated clients show `update`.
 
-The terminal prints the update ID. See `state\updates\<ID>\result.json` for the result, `backup` for previous files and `backup.json` for hashes. A fresh process checks the installed CLI and core offline. Updating the same version runs only the checks. The default upgrade preserves your scheduled task, registrations, approvals and results.
+The terminal prints the update ID. See `state\updates\<ID>\result.json` for the result, `backup` for previous files and `backup.json` for hashes. A fresh process checks the installed CLI and core offline. When both sources and assembly versions match, only the checks run. The default upgrade preserves your scheduled task, registrations, approvals and results.
 
 After `updated` or `unchanged` with `selfCheck=true`, back up your old Skill outside the skills directory, replace it with the extracted folder and open a new chat. `rolledBack` means the original files were restored. On `rollbackFailed`, preserve the backup and pause, then inspect `failedFiles`. After a forced interruption or power loss, check the receipt and backup before proceeding.
 

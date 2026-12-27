@@ -43,14 +43,13 @@ function Get-IsolatedTestSessions {
         $wait = [Diagnostics.Stopwatch]::StartNew()
         while (![IO.File]::Exists($done) -and $wait.ElapsedMilliseconds -lt 6000) { Start-Sleep -Milliseconds 20 }
         Require ([IO.File]::Exists($done)) 'Child did not finish during the WTS lookup.'
-        # A marker precedes PowerShell teardown. Under load that can take
-        # longer than a fixed sleep, so observe the actual child handle.
+        # A PID can vanish from Get-Process before the process handle signals.
+        # Use the JobProcess held by Invoke-RdpJobProcess during this lookup.
         $activity=Read-RdpJson "$root\jobs\$script:job\activity.json"
-        $child=Get-Process -Id $activity.rootPid -ErrorAction SilentlyContinue
-        if ($child) {
-            try { Require ($child.WaitForExit(5000)) 'Fixture process did not exit.' }
-            finally { $child.Dispose() }
-        }
+        Require ($process -is [RdpTest.JobProcess] -and $process.RootProcessId -eq $activity.rootPid) 'Missing fixture handle.'
+        $wait.Restart()
+        while (!$process.get_RootExited() -and $wait.ElapsedMilliseconds -lt 5000) { Start-Sleep -Milliseconds 20 }
+        Require ($process.get_RootExited()) 'Fixture process did not exit.'
     }
     $state = if ($script:job -and [IO.File]::Exists("$root\jobs\$script:job\output\disconnect")) { 4 } else { 0 }
     @(Row -Id 1 -Protocol 0; Row -State $state)
@@ -706,7 +705,8 @@ exit 0
         $fixtureState = 'cancel'
         New-Submission; $r = Run-Submitted 'cancelled'
         Require ($r.exitCode -eq 125 -and $r.processExitCode -eq 125 -and $r.artifacts[0].present) "Running cancellation evidence lost: $($r | ConvertTo-Json -Compress)"
-        Require ($r.activity.exitSource -eq 'runnerTerminationRequested' -and $r.activity.treeTerminationReason -eq 'userCancelled') 'Runner cancellation not recorded.'
+        Require ($r.activity.rootTerminationRequested -and $r.activity.exitSource -eq 'runnerTerminationRequested' -and
+            $r.activity.treeTerminationReason -eq 'userCancelled') 'Runner cancellation not recorded.'
         $fixtureState = 'disconnect'
         New-Submission; $r = Run-Submitted 'environmentFailed'
         Require ($r.error -like '*No eligible*' -and $r.processExitCode -eq 1 -and $r.artifacts[0].present) 'Lost desktop was ignored.'
@@ -720,6 +720,7 @@ exit 0
         $fixtureState = 'late'; $clockSeconds = 2
         New-Submission; $r = Run-Submitted 'timedOut'
         Require ($r.reason -eq 'runtimeTimeout' -and $r.exitCode -eq 124 -and $r.processExitCode -eq 0) 'Lost timeout or child exit code.'
+        Require ($r.activity.exitSource -eq 'processExit' -and !$r.activity.rootTerminationRequested) 'Already exited app attributed to timeout.'
     }
     Check 'group deadline survives a suite timer reset and does not relax a shorter suite limit' {
         $gid=[guid]::NewGuid().ToString('N')
@@ -811,6 +812,9 @@ exit 0
     Check 'runtime timeout then repeat same suite' {
         $clockSeconds = 1; $fixtureState = 'hang'
         New-Submission; $r = Run-Submitted 'timedOut'; Require ($r.exitCode -eq 124) 'Timeout code lost.'
+        Require ($r.processExitCode -eq 124 -and $r.activity.rootTerminationRequested -and
+            $r.activity.exitSource -eq 'runnerTerminationRequested' -and
+            $r.activity.treeTerminationReason -eq 'runtimeTimeout') 'Runner timeout not recorded.'
         $clockSeconds = 12; $fixtureState = 'ok'
         New-Submission; $r = Run-Submitted 'passed'; Require ($r.artifacts[0].present) 'Retry lacked new evidence.'
     }
