@@ -48,19 +48,7 @@ function Test-RdpQueuePaused([string]$Inbox) {
 
 function Get-RdpGuardState($App,[int]$Session) {
     Initialize-RdpActivity
-    $state=Get-RdpAppState $App $Session
-    if ($state -ne 'unknown' -or [int]$App.pid -le 4) { return $state }
-    # A different session may be denied a process handle even after exit.
-    # Check the local live process list independently. Only a missing PID or
-    # an identity mismatch clears this hold. This grants no exit permission.
-    try { $p=[Diagnostics.Process]::GetProcessById([int]$App.pid) }
-    catch [ArgumentException] { return 'exited' }
-    try {
-        if ($p.SessionId -ne $Session) { return 'replaced' }
-        if ($p.StartTime.ToFileTimeUtc().ToString() -cne $App.created) { return 'replaced' }
-        return 'present'
-    } catch { return 'unknown' }
-    finally { $p.Dispose() }
+    Get-RdpObservedAppState $App $Session
 }
 
 function Get-RdpHandoffBlockers($Job) {
@@ -288,6 +276,7 @@ function Invoke-RdpQueuePump($Config,$Identity,$Inbox,$Task,$Join) {
                 $Join.joined=$true
                 $Join.sequence=$row.sequence
                 $Join.queuedAt=$row.queuedAt
+                if ($Join.onJoined) { & $Join.onJoined $row }
                 $queue=@(Get-RdpTurns $Config $Identity $Inbox)
                 if ($queue.Count -gt 1) { [Console]::Error.WriteLine("Queued $($row.id) at position $($queue.Count)") }
             }
@@ -331,7 +320,7 @@ function Invoke-RdpQueuePump($Config,$Identity,$Inbox,$Task,$Join) {
 }
 
 function Enter-RdpLocalTurn($Config,$Identity,[string]$Id,[string]$Kind,[string]$Project,[string]$Suite,[string]$TaskName,
-        [string]$UpdateRoot,[ValidateRange(1,7200)][int]$TimeoutSeconds=7200) {
+        [string]$UpdateRoot,[ValidateRange(1,7200)][int]$TimeoutSeconds=7200,[scriptblock]$OnJoined) {
     if (![RdpTest.QueueStore]::ValidId($Id) -or $Kind -cnotin 'legacy','refresh' -or
         $Config.submitterSids -notcontains $Identity.UserSid -or $Identity.Elevated) { throw 'Invalid local queue participant.' }
     # Only the synchronous, same-process adapter can lend its active ticket.
@@ -340,7 +329,7 @@ function Enter-RdpLocalTurn($Config,$Identity,[string]$Id,[string]$Kind,[string]
         return Enter-RdpLegacyItem $RdpLegacyBatch $Config $Identity $Id $Project $Suite $TaskName
     }
     $inbox=Join-Path $Config.stateRoot "inbox\$($Identity.UserSid)"
-    $join=@{id=$Id;kind=$Kind;project=$Project;suite=$Suite;taskName=$TaskName;joined=$false}
+    $join=@{id=$Id;kind=$Kind;project=$Project;suite=$Suite;taskName=$TaskName;joined=$false;onJoined=$OnJoined}
     if ($UpdateRoot) {
         if (!(Test-RdpUpdateTurn $join) -or $TaskName -or $Config.stateRoot -ine (Join-Path $UpdateRoot 'state')) {
             throw 'Invalid update reservation.'

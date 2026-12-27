@@ -52,6 +52,7 @@ function Get-RdpLiveHost {
 }
 function Resolve-RdpSuite {
     $snapshot=if ($fixture.which -eq 'changed' -and $fixture.count) { 'next' } else { 'stable' }
+    if ($fixture.drift -or ($fixture.which -eq 'mixed' -and $args[2] -eq 'second')) { $snapshot='other' }
     [pscustomobject]@{Snapshot=$snapshot}
 }
 function Get-RdpRequirements {
@@ -60,7 +61,7 @@ function Get-RdpRequirements {
 function Get-RdpAutoApproval {
     if ($fixture.which -eq 'slow' -and $fixture.count) { Start-Sleep -Milliseconds 5100 }
     $granted=$fixture.which -ne 'denied' -and !($fixture.which -eq 'revoked' -and $fixture.count)
-    [pscustomobject]@{approved=$granted;grantId=('a'*32)}
+    [pscustomobject]@{approved=$granted;grantId=if ($fixture.newGrant) { 'b'*32 } else { 'a'*32 }}
 }
 function Test-RdpTaskBusy {
     if ($fixture.which -eq 'busy') {
@@ -126,6 +127,16 @@ function Invoke-GroupTest($Scenario,$Names='first,second',$Seconds=10) {
     } finally { [IO.File]::Delete("$inbox\queue.pause.json") }
 }
 
+function Start-RdpGroupCoordinator($Config,$Identity,$Inbox,$Id,$Intent,$Worker,[string[]]$Inputs) {
+    Assert-GroupTest ($Worker -ceq 'group-worker' -and $Inputs.Count -eq 5 -and $Inputs[3] -ceq $Id -and
+        $Inputs[4] -cmatch '\A[A-F0-9]{64}\z' -and !$fixture.locked) 'Wrong worker binding.'
+    $fixture.starts++
+    $fixture.drift=$fixture.which -eq 'snapshotDrift'
+    $fixture.newGrant=$fixture.which -eq 'grantDrift'
+    $null=Invoke-RdpGroup $Config $Identity $Inbox $Inputs[0] $Inputs[1] $Inputs[2] $Id -ExpectedBinding $Inputs[4]
+    Get-RdpGroupStatus $Config $Identity $Inbox $Id $Intent
+}
+
 $stop=$refresh=$null
 try {
     [void][IO.Directory]::CreateDirectory($inbox)
@@ -186,6 +197,42 @@ try {
     }
     foreach ($budget in 4,1801) { Assert-GroupRejected { Invoke-RdpGroup $config $identity $inbox example 'first,second' $budget $id } }
     'PASS argument, consent and desktop restrictions'
+    $names='@probe,first,second,first'
+    $fixture=@{count=0;starts=0}
+    $g=Invoke-RdpGroup $config $identity $inbox example $names 30 $id -Background
+    $again=Invoke-RdpGroup $config $identity $inbox example $names 30 $id -Background
+    Assert-GroupTest ($g.sequence -gt 0 -and $g.managed -and $g.autoApproved -and $g.snapshot -ceq 'stable' -and
+        $g.state -ceq 'passed' -and $fixture.starts -eq 1 -and $fixture.count -eq 4 -and $fixture.selections -eq 1 -and
+        ($again.items.id -join ',') -ceq ($g.items.id -join ',') -and @($g.items.id|Sort-Object -Unique).Count -eq 4) 'Async replay changed the group.'
+    Assert-GroupRejected { Invoke-RdpGroup $config $identity $inbox example $names 31 $id -Background }
+    Assert-GroupRejected { Invoke-RdpGroup $config $identity $inbox example 'first,second' 30 $id -Background }
+    Assert-GroupRejected { Invoke-RdpGroup $config $identity $inbox example $names 30 $id }
+    foreach ($which in 'denied','mixed','manual','admin','grantDrift','snapshotDrift') {
+        $id=[guid]::NewGuid().ToString('N')
+        $fixture=@{which=$which;count=0;starts=0}
+        Assert-GroupRejected { Invoke-RdpGroup $config $identity $inbox example $names 30 $id -Background }
+        Assert-GroupTest (!$fixture.count -and !$fixture.selections -and ![IO.File]::Exists("$inbox\$id.group.json") -and
+            $fixture.starts -eq [int]($which.EndsWith('Drift'))) "Unexpected admission for $which."
+    }
+    'PASS async worker binds the same snapshot and grants before joining and replays only the original group'
+    $path="$inbox\$($g.id).group.json"
+    $original=Read-RdpJson $path
+    foreach ($access in 'read','replace') {
+        $reader=[PowerShell]::Create()
+        $gate=[Threading.ManualResetEventSlim]::new()
+        $file=[IO.File]::Open($path,'Open','Read','None')
+        try {
+            $null=$reader.AddScript('param($gate,$file) $gate.Set(); Start-Sleep -Milliseconds 120; $file.Dispose()').AddArgument($gate).AddArgument($file)
+            $release=$reader.BeginInvoke()
+            Assert-GroupTest ($gate.Wait(5000)) 'Test reader failed to start.'
+            if ($access -eq 'replace') { Write-RdpJson $path $original -Replace }
+            $after=Get-RdpGroupStatus $config $identity $inbox $g.id
+            $null=$reader.EndInvoke($release)
+            Assert-GroupTest ($after.sequence -eq $g.sequence -and $after.state -ceq 'passed' -and
+                ($after.items.id -join ',') -ceq ($g.items.id -join ',')) 'Sharing violation lost the recorded group.'
+        } finally { $file.Dispose(); $reader.Dispose(); $gate.Dispose() }
+    }
+    'PASS transient exclusive open cannot hide the final receipt or trigger another dispatch'
     $g=Invoke-GroupTest 'slow' 'first,second' 5
     Assert-GroupTest ($g.state -ceq 'timedOut' -and $g.exitCode -eq 124 -and $g.items[1].state -ceq 'skipped' -and
         ![IO.File]::Exists("$inbox\$($g.items[1].id).json")) 'Late grant check published after budget.'

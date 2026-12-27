@@ -25,6 +25,7 @@ internal sealed class McpTools(string shell, string entry, string root)
         ["rdp_projects"] = new("projects", "List registered projects, snapshots and suites for this account.", [], []),
         ["rdp_inspect"] = new("inspect", "Check the current snapshot, requirements and existing auto-approval before submitting.", ["project","suite"], []),
         ["rdp_queue"] = new("queue", "Read FIFO positions, handoff blocks and timing estimates without changing order.", [], []),
+        ["rdp_group"] = new("submitGroup", "Submit an ordered group of already approved suites on one project snapshot and managed desktop. Uses a single FIFO slot. Save a fresh requestId first, then read per-item results with rdp_status or rdp_wait on that ID. Never change entry or grant access if refused.", ["project","suites","budgetSeconds","requestId"], []),
         ["rdp_compare"] = new("compare", "Only on explicit request, submit an already approved FrameRai ReimportMonitor pair. One managed FIFO slot runs probe, prebuilt and on-demand in order. Save requestId first and use rdp_status or rdp_wait on that ID. Never grant access or switch to a different entry if refused.", ["prebuiltSnapshot","onDemandSnapshot","budgetSeconds","requestId"], []),
         ["rdp_submit"] = new("run", "Submit an already approved suite on a managed isolated desktop. Save a fresh requestId first. If interrupted, query that ID or reuse it for the identical submission. Never retry without approval.", ["project","suite","requestId"], ["impact","neededBy"]),
         ["rdp_status"] = new("status", "Read the original job by ID. Only passed with exitCode 0 is a successful test. A desktopBlocker describes the conflict at dispatch. Never disconnect or take over that session. An exitReceipt reports a Windows request attempt separately from actual exits. An app in the offer is not proof of consent.", ["jobId"], ["impact","neededBy"]),
@@ -40,9 +41,11 @@ internal sealed class McpTools(string shell, string entry, string root)
 
     public static bool Known(string name) => Catalog.ContainsKey(name);
 
-    static object Field(string key) => key switch
+    static object Field(string key, string action) => key switch
     {
         "project" or "suite" => new { type = "string", pattern = NamePattern },
+        "suites" => new { type = "array", minItems = 2, maxItems = 8, items = new { type = "string", pattern = "^(@probe|[A-Za-z0-9][A-Za-z0-9_-]{0,63})$" }, description = "Ordered suite names. Repetitions are allowed. Only the first item may be @probe." },
+        "budgetSeconds" when action == "submitGroup" => new { type = "integer", minimum = 5, maximum = 1800, description = "Shared time budget after admission for all items including the optional probe." },
         "jobId" or "requestId" => new { type = "string", pattern = IdPattern, description = "Nonzero lowercase GUID without dashes. Independent of the JSON-RPC message ID." },
         "prebuiltSnapshot" or "onDemandSnapshot" => new { type = "string", pattern = IdPattern, description = "Approved snapshot ID. The two IDs must be different and nonzero." },
         "budgetSeconds" => new { type = "integer", minimum = 30, maximum = 1800, description = "Shared budget after admission, within the locally approved maximum. Running legacy work may finish later." },
@@ -57,20 +60,28 @@ internal sealed class McpTools(string shell, string entry, string root)
     public static object List() => Catalog.Select(pair =>
     {
         var spec = pair.Value;
-        var fields = spec.Required.Concat(spec.Optional).ToDictionary(k => k, Field);
+        var fields = spec.Required.Concat(spec.Optional).ToDictionary(k => k, k => Field(k, spec.Action));
         return new {
             name = pair.Key, description = spec.Description,
             inputSchema = new { type = "object", properties = fields, required = spec.Required, additionalProperties = false },
             // Even status reads can reconcile stale tickets in the existing CLI.
             annotations = new { readOnlyHint = spec.Action is "projects" or "inspect" or "observe",
-                destructiveHint = spec.Action is "run" or "compare" or "cancel", idempotentHint = true, openWorldHint = false }
+                destructiveHint = spec.Action is "run" or "submitGroup" or "compare" or "cancel", idempotentHint = true, openWorldHint = false }
         };
     });
 
-    static bool Valid(string key, JsonNode node)
+    static bool Valid(string key, JsonNode node, string action = null)
     {
+        if (key == "suites")
+        {
+            if (node is not JsonArray suites || suites.Count is < 2 or > 8) return false;
+            for (int i = 0; i < suites.Count; i++)
+                if (!(i == 0 && Text(suites[i]) == "@probe") && !Valid("suite", suites[i])) return false;
+            return true;
+        }
         if (key == "waitSeconds") return node is JsonValue v && v.TryGetValue<int>(out int n) && n is >= 1 and <= 45;
-        if (key == "budgetSeconds") return node is JsonValue b && b.TryGetValue<int>(out int seconds) && seconds is >= 30 and <= 1800;
+        if (key == "budgetSeconds") return node is JsonValue b && b.TryGetValue<int>(out int seconds) &&
+            seconds >= (action == "submitGroup" ? 5 : 30) && seconds <= 1800;
         if (key == "screenshot") return node?.GetValueKind() is JsonValueKind.True or JsonValueKind.False;
         string s = Text(node);
         if (string.IsNullOrEmpty(s) || s.Length > 64 || s.Contains('\n')) return false;
@@ -106,7 +117,7 @@ internal sealed class McpTools(string shell, string entry, string root)
         var spec = Catalog[name];
         if (spec.Required.Any(k => !args.ContainsKey(k)) ||
             (spec.Action == "compare" && Text(args["prebuiltSnapshot"]) == Text(args["onDemandSnapshot"])) ||
-            args.Any(p => (!spec.Required.Contains(p.Key) && !spec.Optional.Contains(p.Key)) || !Valid(p.Key, p.Value)))
+            args.Any(p => (!spec.Required.Contains(p.Key) && !spec.Optional.Contains(p.Key)) || !Valid(p.Key, p.Value, spec.Action)))
             return Failure("invalidArguments", "Use the tool schema. IDs must be nonzero, 32 lowercase hex digits.");
 
         var info = new ProcessStartInfo(shell) {
@@ -127,7 +138,7 @@ internal sealed class McpTools(string shell, string entry, string root)
                     continue;
                 }
                 argv.Add("-" + key);
-                argv.Add(Text(args[key]) ?? args[key].ToJsonString());
+                argv.Add(key == "suites" ? string.Join(",", args[key].AsArray().Select(Text)) : Text(args[key]) ?? args[key].ToJsonString());
             }
         if (spec.Action == "run")
         {
@@ -141,8 +152,8 @@ internal sealed class McpTools(string shell, string entry, string root)
         using var process = new Process { StartInfo = info };
         // Detaching a client must not interrupt a lock holder while it is admitting a job.
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(
-            spec.Action is "run" or "compare" or "cancel" ? CancellationToken.None : stop);
-        timeout.CancelAfter(TimeSpan.FromSeconds(spec.Action is "run" or "compare" ? 180 : 60));
+            spec.Action is "run" or "submitGroup" or "compare" or "cancel" ? CancellationToken.None : stop);
+        timeout.CancelAfter(TimeSpan.FromSeconds(spec.Action is "run" or "submitGroup" or "compare" ? 180 : 60));
         try
         {
             stop.ThrowIfCancellationRequested();
@@ -158,6 +169,8 @@ internal sealed class McpTools(string shell, string entry, string root)
             {
                 if (spec.Action == "compare" && error.Contains("Comparison approval required."))
                     return Failure("approvalRequired", "No matching local approval for this pair, installation and budget. Do not resubmit or change entry.", id);
+                if (spec.Action == "submitGroup" && error.Contains("Group approval required."))
+                    return Failure("approvalRequired", "All group suites require matching local approval on one snapshot. Do not resubmit or change entry.", id);
                 if (spec.Action == "cancel" && error.Contains("group summary is read-only"))
                     return Failure("groupReadOnly", "This group cannot be cancelled via MCP. Check the group using its original ID.", id);
                 if (error.Contains("different submission") || error.Contains("another submission") || error.Contains("Reserved request ID") || error.Contains("already submitted"))
@@ -274,7 +287,10 @@ internal sealed class McpTools(string shell, string entry, string root)
                 !Boolean(app["inOffer"]) || !ExitAction(app["nextAction"])) return null;
             if (Text(app["state"]) == "present") ++remaining;
             if (Text(app["state"]) == "unknown") ++unknown;
-            rows.Add(Select(app, "image pid created state inOffer nextAction"));
+            var row = Select(app, "image pid created state inOffer nextAction");
+            if (Text(app["state"]) is "exited" or "replaced" && Valid("capturedAt", app["observedAt"]))
+                row["observedAt"] = Text(app["observedAt"]);
+            rows.Add(row);
         }
         if (receipt["remaining"] is not JsonValue left || !left.TryGetValue<int>(out int r) || r != remaining ||
             receipt["unknown"] is not JsonValue unsure || !unsure.TryGetValue<int>(out int u) || u != unknown ||
@@ -367,21 +383,32 @@ internal sealed class McpTools(string shell, string entry, string root)
         return new(result, false, Png(frame));
     }
 
-    static Reply Comparison(JsonObject group, JsonObject args, bool submit, string state)
+    static Reply Group(JsonObject group, JsonObject args, string action, string state)
     {
-        // Project output is untrusted. Neither snapshot/manifest details nor
-        // free-form diagnostics, paths and approval records leave this process.
+        // Only project snapshot IDs are public. Legacy snapshot/manifest details,
+        // free-form diagnostics, paths and approval records stay local.
+        bool submit = action is "compare" or "submitGroup";
+        bool legacy = group["legacy"]?.GetValue<bool>() == true;
         bool approved = group["autoApproved"]?.GetValue<bool>() == true;
         bool passed = state == "passed";
         int budget = Integer(group["budgetSeconds"]);
-        if (Text(group["mode"]) != "group" || group["legacy"]?.GetValue<bool>() != true ||
-            Text(group["project"]) != "framerai" || budget is < 30 or > 1800 ||
-            group["items"] is not JsonArray items || items.Count != 3 ||
-            (submit && (!approved || budget != Integer(args["budgetSeconds"]))) ||
+        if (Text(group["mode"]) != "group" || !Valid("project", group["project"]) ||
+            !Valid("budgetSeconds", group["budgetSeconds"], legacy ? "compare" : "submitGroup") ||
+            group["items"] is not JsonArray items || items.Count is < 2 or > 8 ||
+            (legacy && (Text(group["project"]) != "framerai" || items.Count != 3)) ||
+            (submit && (!approved || legacy != (action == "compare") || budget != Integer(args["budgetSeconds"]))) ||
             (passed && (Integer(group["session"]) <= 0 || (approved && group["managed"]?.GetValue<bool>() != true))) ||
             state is not ("queued" or "running" or "passed" or "testFailed" or "timedOut" or "environmentFailed" or "cancelled"))
             throw new InvalidDataException();
+        string snapshot = Text(group["snapshot"]);
+        if (!legacy && ((submit && (Text(group["project"]) != Text(args["project"]) || items.Count != args["suites"].AsArray().Count)) ||
+            ((group["snapshot"] != null || approved || state is "passed" or "testFailed") &&
+                !Regex.IsMatch(snapshot ?? "", @"\A[a-f0-9]{64}\z")) ||
+            (group["autoApproved"] != null && !approved && state is not ("queued" or "environmentFailed")) ||
+            (approved && group["session"] != null && group["managed"]?.GetValue<bool>() != true)))
+            throw new InvalidDataException();
         var result = Select(group,"id mode state legacy project budgetSeconds sequence queuedAt started deadlineUtc finished session exitCode managed autoApproved waitExpired");
+        if (!legacy) result["snapshot"] = snapshot;
         var seen = new HashSet<string> { Text(group["id"]) };
         var rows = new JsonArray();
         static void Metadata(JsonObject source, JsonObject output)
@@ -391,7 +418,8 @@ internal sealed class McpTools(string shell, string entry, string root)
             if (source["session"] != null && Integer(source["session"]) <= 0) throw new InvalidDataException();
             if (source["exitCode"] != null) _ = Integer(source["exitCode"]);
             if (Text(source["reason"]) is "childFailed" or "approvalRequired" or "groupTimeout" or "queuePaused" or
-                "invalidReceipt" or "coordinatorStopped" or "desktopUnavailable" or "dispatchRejected" or "queueFailed")
+                "invalidReceipt" or "coordinatorStopped" or "desktopUnavailable" or "dispatchRejected" or "queueFailed" or
+                "childStatusFailed" or "probeFailed" or "processExit" or "missingArtifacts")
                 output["reason"] = Text(source["reason"]);
         }
         Metadata(group,result);
@@ -399,25 +427,52 @@ internal sealed class McpTools(string shell, string entry, string root)
         if (group["sequence"] != null) _ = group["sequence"].GetValue<long>();
         foreach (var key in new[] { "managed", "autoApproved", "waitExpired" })
             if (group[key] != null) _ = group[key].GetValue<bool>();
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < items.Count; i++)
         {
-            string role = i == 0 ? "probe" : i == 1 ? "prebuilt" : "ondemand";
-            if (items[i] is not JsonObject child || Text(child["role"]) != role ||
-                Text(child["mode"]) != (i == 0 ? "Probe" : "ReimportMonitor") ||
-                (i > 0 && submit && Text(child["snapshot"]) != Text(args[i == 1 ? "prebuiltSnapshot" : "onDemandSnapshot"])) ||
-                child["dispatched"]?.GetValue<bool>() is not bool sent ||
-                Text(child["state"]) is not ("pending" or "running" or "passed" or "testFailed" or "unknown" or "skipped"))
+            if (items[i] is not JsonObject child || child["dispatched"]?.GetValue<bool>() is not bool sent ||
+                Text(child["state"]) is not string phase ||
+                ((sent || child["id"] != null) && (!Valid("jobId",child["id"]) || !seen.Add(Text(child["id"])))) ||
+                sent != (phase is not ("pending" or "skipped")) ||
+                (sent && (legacy || phase != "unknown") && child["session"] == null) ||
+                (child["session"] != null && Integer(child["session"]) != Integer(group["session"])) ||
+                (passed && phase != "passed") || (phase == "passed" && Integer(child["exitCode"]) != 0) ||
+                (child["workerPowerShell"] != null && !Regex.IsMatch(Text(child["workerPowerShell"]) ?? "", @"\A7\.[0-9]{1,4}\.[0-9]{1,5}\z")))
                 throw new InvalidDataException();
-            string phase = Text(child["state"]);
-            if (((sent || child["id"] != null) && (!Valid("jobId",child["id"]) || !seen.Add(Text(child["id"])))) ||
-                sent != (phase is "running" or "passed" or "testFailed" or "unknown") ||
-                (sent && (Integer(child["session"]) <= 0 || Integer(child["session"]) != Integer(group["session"]))) ||
-                (passed && phase != "passed") || (phase == "passed" && (Integer(child["exitCode"]) != 0 ||
-                    (i > 0 && Integer(child["checks"]) <= 0))) ||
-                (child["checks"] != null && Integer(child["checks"]) < 0) ||
-                (child["workerPowerShell"] != null && !Regex.IsMatch(Text(child["workerPowerShell"]) ?? "", @"\A7\.\d{1,4}\.\d{1,5}\z")))
-                throw new InvalidDataException();
-            var row = Select(child, "id role mode state dispatched exitCode session started finished checks workerPowerShell");
+            JsonObject row;
+            if (legacy)
+            {
+                string role = i == 0 ? "probe" : i == 1 ? "prebuilt" : "ondemand";
+                if (Text(child["role"]) != role || Text(child["mode"]) != (i == 0 ? "Probe" : "ReimportMonitor") ||
+                    (i > 0 && submit && Text(child["snapshot"]) != Text(args[i == 1 ? "prebuiltSnapshot" : "onDemandSnapshot"])) ||
+                    phase is not ("pending" or "running" or "passed" or "testFailed" or "unknown" or "skipped") ||
+                    (phase == "passed" && i > 0 && Integer(child["checks"]) <= 0) ||
+                    (child["checks"] != null && Integer(child["checks"]) < 0))
+                    throw new InvalidDataException();
+                row = Select(child, "id role mode state dispatched exitCode session started finished checks workerPowerShell");
+            }
+            else
+            {
+                bool probe = Text(child["mode"]) == "probe";
+                string suite = probe ? "@probe" : Text(child["suite"]);
+                if ((probe ? i != 0 || child["suite"] != null : Text(child["mode"]) != "run" || !Valid("suite",child["suite"])) ||
+                    (submit && suite != Text(args["suites"][i])) ||
+                    (child["project"] != null && Text(child["project"]) != Text(group["project"])) ||
+                    (child["snapshot"] != null && Text(child["snapshot"]) != snapshot) ||
+                    phase is not ("pending" or "skipped" or "queued" or "running" or "passed" or "testFailed" or "unknown" or
+                        "timedOut" or "cancelled" or "environmentFailed") ||
+                    (phase == "testFailed" && Integer(child["exitCode"]) == 0) ||
+                    (child["autoApproved"] != null && !Boolean(child["autoApproved"])) ||
+                    (!probe && phase is ("passed" or "testFailed") && child["autoApproved"]?.GetValue<bool>() != true))
+                    throw new InvalidDataException();
+                if (child["processExitCode"] != null && Integer(child["processExitCode"]) != 0 && phase == "passed")
+                    throw new InvalidDataException();
+                row = Select(child, "id mode suite state dispatched exitCode processExitCode session started finished workerPowerShell autoApproved");
+                if (!probe)
+                {
+                    row["project"] = Text(group["project"]);
+                    row["snapshot"] = snapshot;
+                }
+            }
             Metadata(child,row);
             rows.Add(row);
         }
@@ -465,8 +520,8 @@ internal sealed class McpTools(string shell, string entry, string root)
         }
         if (id == null || Text(obj["id"]) != id || Text(obj["state"]) is not string state ||
             (state == "passed" && (code != 0 || obj["exitCode"]?.GetValue<int>() != 0))) throw new InvalidDataException();
-        if (action == "compare" || (action is "status" or "wait" && Text(obj["mode"]) == "group" && obj["legacy"] != null))
-            return Comparison(obj,args,action == "compare",state);
+        if (action is "compare" or "submitGroup" || (action is "status" or "wait" && Text(obj["mode"]) == "group"))
+            return Group(obj,args,action,state);
         if (action == "run" && ((obj["project"] != null && Text(obj["project"]) != Text(args["project"])) ||
             (obj["suite"] != null && Text(obj["suite"]) != Text(args["suite"])) ||
             (state == "passed" && (obj["autoApproved"]?.GetValue<bool>() != true ||

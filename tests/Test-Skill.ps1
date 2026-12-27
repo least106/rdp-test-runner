@@ -226,6 +226,10 @@ exit 0
         Require ($detail -notlike '*Update the runner*') 'Unexpected comparison options reached the runner.'
     }
     'PASS approved comparisons reject older runners and extra parameters'
+    $queuedGroup=$batch.Clone()
+    $queuedGroup[1]='submitGroup'
+    $detail=Call-Entry $queuedGroup 1
+    Require ($detail -like '*Update the runner to v0.3.16*') 'Async groups reached an incompatible runner.'
     $reply=Call-Entry $view 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "view $id") 'Viewer changed the job ID or leaked options.'
     'PASS opening the viewer forwards only the original ID to a compatible runner'
@@ -236,6 +240,11 @@ exit 0
     'PASS groups retain repeated names, optional first probe, budget bounds and one request ID'
     [IO.File]::Delete("$runner\RdpCore.dll")
     New-RdpCoreBinary "$runner\RdpCore.dll"
+    $reply=Call-Entry $queuedGroup 0|ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "submitgroup --project example --suites @probe,smoke,smoke --budget-seconds 120 --request-id $($batch[5])") 'Async group identity changed.'
+    $null=Call-Entry ($queuedGroup+@('-SessionId','2')) 1
+    $null=Call-Entry ($queuedGroup+$prebuilt+$onDemand) 1
+    'PASS async groups require the current runner and exclude comparison and desktop overrides'
     [IO.File]::Delete("$runner\called")
     $limit=@('-BudgetSeconds','1200')
     foreach ($tokens in @(

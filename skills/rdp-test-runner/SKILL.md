@@ -68,7 +68,7 @@ if ($version.FileMajorPart -ne 7 -or $version.FileMinorPart -lt 6) { throw 'Inst
 - 该等待只有在 `reminderClaimed=true` 时进入上方领取、提问和确认送达流程。旧选择不授权退出。没有异步提问能力时不要领取。
 - 显示请求返回 `exitReview.reviewJobId` 后，核对它与 `$offer` 相同。用 `& $entry -Action wait -JobId $offer` 等退出任务结束，再用 `& $entry -Action status -JobId $id` 核对原任务的 `exitReview.state`、`cleanup.apps` 和残留。逐个核对 `instances` 和 `cleanup.apps`，只以 `exited` 和实例退出记录确认结束。`partial` 逐个报告，禁止自动重试。测试通过与退出分开报告。拒绝、过期、未确认或失败都不重试。仅在上文限定条件下等待一次全新提问。不发送 `stop` 补救。已出现但过期的系统弹窗请本人点「否」收起。详见[一次确认](references/setup.md#一次确认)。
 - **v0.3.12 退出摘要**　按原测试 ID 查 `status` 或 `wait` 的 `exitReceipt`。先报告 `windowsRequest`（`attempted`、`notAttempted`、`unknown`）、`stage` 和可用的 `reason`。`requested` 只表示已提交，调用 Windows 也不证明 UAC 可见或用户同意。按 PID 与创建时间逐项报告 `apps[].state` 和 `nextAction`。`inOffer` 只表示候选，不能把联动启动的程序追加到清单或凭摘要重发。
-- `remaining` 只计 `present`，另报 `unknown`。`replaced` 表示原实例退出，不能操作新实例。仅 `allExited=true` 可报告已记录的原实例全部退出。摘要缺失、`observationIncomplete=true` 或结果不明时，查原 ID 的完整本机回执和[校验耗时](references/setup.md#未看到退出-uac)。按 `nextAction` 等待原任务、核对现有提醒或请本人核实。MCP 只返回摘要，不代替授权流程。
+- `remaining` 只计 `present`，另报 `unknown`。`replaced` 表示原实例退出，不能操作新实例。v0.3.16 起，`exited` 或 `replaced` 的 `observedAt` 为首次确认时间，实际退出可能更早。证据不足时查原 ID 复核，不凭 PID 猜测或重发。仅 `allExited=true` 可报告已记录的原实例全部退出。摘要缺失、`observationIncomplete=true` 或结果不明时，查原 ID 的完整本机回执和[校验耗时](references/setup.md#未看到退出-uac)。按 `nextAction` 等待原任务、核对现有提醒或请本人核实。MCP 只返回摘要，不代替授权流程。
 - `manualReview`、没有退出清单或归属不清时，先复查实例状态，只对仍有需要的程序说明人工核对方式。旧参数 `-PromptForCleanup` 只记录手动核对状态，不能和 `-ConfirmCleanup` 合用。
 - 用户也能在测试 RDP 内双击 `RdpCleanup.exe`。窗口按当前登录自动列出运行中任务和历史残留，无需用户粘贴 ID。请说明要核对的项目、用例和程序，AI 自己保留每个原始任务 ID。勾选多个任务时，仍应按各自的 ID 分别核对和请求结束。
 - v0.2.8 起，按原 ID 查 `status`。`activity` 保留主进程 PID、起止时间、退出码和执行器终止请求。控制台退出码不能证明谁关了窗口。执行器丢失时保留最后观测，不猜测通过。
@@ -130,11 +130,15 @@ v0.3.6 支持[更新排队](references/setup.md#升级执行器)。仅在用户�
 
 ## 同组连续测试
 
-同一项目的普通用例连续运行用 Skill 或 CLI。MCP 仅支持下方的 FrameRai 专用对照组。不要为分组切换到手动 RDP、修改授权或传入覆盖参数。
+同一快照的登记用例用通用分组，需要两份快照的 FrameRai 旧入口用专用对照。不要为分组切换到手动 RDP、修改授权或传入覆盖参数。
 
 ### 已登记用例
 
-用 v0.3.12+ 逐一 `inspect`，要求同一已登记快照、普通权限、非交互且全部命中自动授权。
+先逐一 `inspect`，要求同一已登记快照、普通权限、非交互且全部命中自动授权。
+
+**MCP（v0.3.16+）**　需要同一快照多组负载或连续重复测试时，先保存新组 ID，调用 `rdp_group(project, suites, budgetSeconds, requestId)`。`suites` 用 JSON 数组，如 `["@probe","light","heavy","light"]`，仅填已核实的登记名。用原组 ID 调用 `rdp_wait` 或 `rdp_status`，核对 `managed`、`autoApproved`、快照及每项回执。`approvalRequired` 时停止，不能换入口重试。未收到回复先查原 ID，禁止换 ID 重提。
+
+**命令行**　同步调用用 `group`（v0.3.12+），异步用 `submitGroup`（v0.3.16+），参数相同。
 
 ~~~powershell
 $groupId = [guid]::NewGuid().ToString('N')

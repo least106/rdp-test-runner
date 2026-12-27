@@ -653,6 +653,7 @@ namespace RdpTest {
     'PASS an unapproved request, managed job and wrong dispatcher cannot stop the fixture'
     & {
         function Get-RdpAppState { 'unknown' }
+        function Get-RdpProcessTableState { 'unknown' }
         $before=Get-RdpCleanup $status $request $identity $lab
         Require ($before.unknown -eq 1 -and !$before.apps[0].approved) 'Missing access was treated as approval.'
         $permit=[RdpTest.GuardFixture]::PermitForTest($key,$session,$first.Id,$stamp)
@@ -666,6 +667,45 @@ namespace RdpTest {
         Require (!(Get-RdpCleanup $status $request $identity $lab).apps[0].approved) 'Cached approval persisted after revocation.'
     }
     'PASS a denied origin query keeps unknown state and only the exact live, locally verified permit is visible'
+    & {
+        function Get-RdpAppState { 'unknown' }
+        $app.state='unknown'
+        $before=Get-RdpCleanup $status $request $identity $lab
+        Require ($before.remaining -eq 1 -and !$before.unknown -and !$before.apps[0].approved -and
+            !$before.apps[0].exitObservedAt) 'Live fixture was not independently identified.'
+        $permit=[RdpTest.GuardFixture]::PermitForTest($key,$session,$first.Id,$stamp)
+        try {
+            Require (!(Get-RdpCleanup $status $request $identity $lab).apps[0].approved) 'A process list match expanded exit rights.'
+        } finally { $permit.Dispose() }
+        $app.state='present'
+        $id=[guid]::NewGuid().ToString('N')
+        $otherSession=$session+1
+        $old=[pscustomobject]@{id=$id;interactive=$true;managed=$false;mode='run';targetSessionId=$otherSession}
+        $other=[pscustomobject]@{pid=$first.Id;created=$stamp;image=$app.image;state='unknown'}
+        $otherJob=[pscustomobject]@{activity=[pscustomobject]@{id=$id;session=$otherSession;interactive=$true
+            rootPid=42;externalProcesses=@($other)}}
+        Write-RdpJson "$lab\$id.cleanup.json" @{id=$id;rootPid=42;session=$otherSession;apps=@($other);unknown=1}
+        $confirmed=Get-RdpCleanup $otherJob $old $identity $lab
+        $saved=Read-RdpJson "$lab\$id.cleanup.json"
+        Require (!$confirmed.unknown -and !$confirmed.remaining -and $confirmed.apps[0].state -ceq 'replaced' -and
+            $saved.apps[0].exitObservedAt -and $saved.apps[0].state -ceq 'replaced' -and
+            !$saved.apps[0].approved) 'A reused cross-session PID kept a stale unknown receipt.'
+        $hash=(Get-FileHash "$lab\$id.cleanup.json").Hash
+        $repeated=Get-RdpCleanup $otherJob $old $identity $lab
+        Require ($repeated.apps[0].exitObservedAt -ceq $saved.apps[0].exitObservedAt -and
+            (Get-FileHash "$lab\$id.cleanup.json").Hash -ceq $hash) 'Rechecking rewrote the first exit observation.'
+        $other.created=([long]$stamp+1).ToString()
+        $old.targetSessionId=$otherJob.activity.session=$session
+        $old.id=$otherJob.activity.id=[guid]::NewGuid().ToString('N')
+        Require ((Get-RdpCleanup $otherJob $old $identity $lab).apps[0].state -ceq 'replaced') 'PID creation-time mismatch ignored.'
+        $other.created=$stamp
+        Require ((Get-RdpCleanup $otherJob $old $identity $lab).apps[0].state -ceq 'present') 'Previous PID observation leaked to a different instance.'
+        $other.pid=[int]::MaxValue
+        $gone=Get-RdpCleanup $otherJob $old $identity $lab
+        Require ($gone.apps[0].state -ceq 'exited' -and $gone.apps[0].exitObservedAt -and
+            !$gone.remaining -and !$gone.unknown) 'An absent PID was not independently confirmed.'
+    }
+    'PASS process table resolves a historical unknown by session, creation time or absence without granting rights'
     [RdpTest.GuardFixture]::Exercise($key,$session,$first.Id,$second.Id,$stamp)
     Require ($first.WaitForExit(1000) -and $first.ExitCode -eq 125 -and !$second.HasExited) 'Exact-instance termination failed.'
     Require ([RdpTest.GuardFixture]::Find($lab,$session,$logon).Length -eq 1) 'Exited target still listed.'

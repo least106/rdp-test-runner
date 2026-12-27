@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumeQueue','allowHandoff','run','group','compare','resume','status','observe','view','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumeQueue','allowHandoff','run','group','submitGroup','compare','resume','status','observe','view','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
     [string]$InstallRoot = $env:RDP_TEST_RUNNER_HOME,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Project,
     [ValidateNotNullOrEmpty()][string]$Manifest,
@@ -58,7 +58,8 @@ function Wait-RdpReceipt {
             $receipt = ConvertFrom-Json -InputObject ($raw -join ' ') @parse
             if ($receipt.id -cne $JobId) { throw 'Unexpected status ID.' }
             if ($code -ne 0 -or $receipt.state -cnotin 'queued','running' -or
-                ($Until -eq 'started' -and $receipt.state -ceq 'running') -or !$WaitSeconds) {
+                ($Until -eq 'started' -and $receipt.state -ceq 'running' -and
+                    ($receipt.mode -ne 'group' -or $receipt.session -gt 0)) -or !$WaitSeconds) {
                 $raw
                 exit $code
             }
@@ -117,7 +118,8 @@ try {
     $options = @($Action.ToLowerInvariant())
     $comparison = $PSBoundParameters.ContainsKey('PrebuiltSnapshot') -or $PSBoundParameters.ContainsKey('OnDemandSnapshot')
     if ($Action -eq 'refresh' -and !$Manifest) { throw 'Refresh requires -Manifest and -Suite for an approved project.' }
-    if ($Action -in 'group','compare') {
+    if ($Action -in 'group','submitGroup','compare') {
+        if ($Action -eq 'submitGroup' -and $comparison) { throw 'SubmitGroup accepts only approved registered suites.' }
         if ($Action -eq 'compare') {
             if ($PSBoundParameters.ContainsKey('Project') -or $PSBoundParameters.ContainsKey('Suites') -or !$comparison) {
                 throw 'Compare only accepts a previously authorized FrameRai snapshot pair, budget and request ID.'
@@ -132,7 +134,7 @@ try {
         if (!$Project -or $Project -match '\A(CON|AUX|PRN|NUL|COM[0-9]|LPT[0-9])\z' -or !$RequestId -or !$BudgetSeconds) {
             throw 'Group requires -Project, -BudgetSeconds and -RequestId.'
         }
-        if ($Action -eq 'group') { $options += @('--project',$Project) }
+        if ($Action -in 'group','submitGroup') { $options += @('--project',$Project) }
         if ($comparison) {
             if ($Project -cne 'framerai' -or $Suites -or $BudgetSeconds -lt 30) {
                 throw 'Comparison requires -Project framerai, a budget of 30 to 1800 seconds and no -Suites.'
@@ -214,7 +216,7 @@ try {
     } elseif ($Choice -or $OfferId) { throw 'Exit choices require -Action review.' }
     if ($Action -ne 'wait' -and $PSBoundParameters.ContainsKey('Until')) { throw '-Until requires -Action wait.' }
     if ($PSBoundParameters.ContainsKey('RequestId')) {
-        if ($Action -notin 'probe','run','group','compare' -or $RequestId -cnotmatch '\A[0-9a-f]{32}\z' -or $RequestId -ceq [guid]::Empty.ToString('N')) {
+        if ($Action -notin 'probe','run','group','submitGroup','compare' -or $RequestId -cnotmatch '\A[0-9a-f]{32}\z' -or $RequestId -ceq [guid]::Empty.ToString('N')) {
             throw '-RequestId requires a canonical non-empty GUID without dashes for probe, run or group.'
         }
         $options += @('--request-id',$RequestId)
@@ -298,16 +300,16 @@ try {
     } elseif ($InstallRoot -notmatch '^[A-Za-z]:[\\/]' -or ![IO.File]::Exists((Join-Path $InstallRoot 'runner.json'))) {
         throw 'No configured local runner. Check -InstallRoot or RDP_TEST_RUNNER_HOME and references/setup.md.'
     }
-    if ($Action -in 'observe','view','group','compare') {
+    if ($Action -in 'observe','view','group','submitGroup','compare') {
         $core = Join-Path $InstallRoot 'RdpCore.dll'
-        $minimum=if ($Action -eq 'compare') { '0.3.14' } elseif ($comparison) { '0.3.13' } elseif ($Action -eq 'observe') { '0.3.11' } else { '0.3.12' }
+        $minimum=if ($Action -eq 'submitGroup') { '0.3.16' } elseif ($Action -eq 'compare') { '0.3.14' } elseif ($comparison) { '0.3.13' } elseif ($Action -eq 'observe') { '0.3.11' } else { '0.3.12' }
         if (![IO.File]::Exists($core) -or [Reflection.AssemblyName]::GetAssemblyName($core).Version -lt [version]"$minimum.0") {
             throw "Update the runner to v$minimum or later for -Action $Action."
         }
     }
     # Hidden pwsh may default to an OEM code page. Window titles and exit
     # receipts can contain localized names, even when no image is requested.
-    if ($Action -in 'observe','view','group','compare','status','wait' -and $PSEdition -eq 'Core') {
+    if ($Action -in 'observe','view','group','submitGroup','compare','status','wait' -and $PSEdition -eq 'Core') {
         if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
     }
     # Never direct a chat-only workflow at an installation with a desktop preview.

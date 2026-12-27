@@ -60,7 +60,7 @@ $id = [guid]::NewGuid().ToString('N')
 & $entry -Action status -JobId $id
 ~~~
 
-Keep the submitting process running. The group holds one queue position until it finishes. From a second terminal, query the group ID for progress and each `items[].id` for its own result and artifacts. Repeating the original ID and arguments returns the existing summary. After an interruption, check the original IDs before starting a new run.
+For asynchronous submission use [MCP `rdp_group`](mcp.en.md) or switch to `-Action submitGroup` (v0.3.16+). For the synchronous example above, keep the submitting process running. The group holds one queue position until it finishes. From a second terminal, query the group ID for progress and each `items[].id` for its own result and artifacts. Repeating the original ID and arguments returns the existing summary. After an interruption, check the original IDs before starting a new run.
 
 - List 2–8 entries separated by commas. Repeats are allowed. An optional leading `@probe` counts as one entry. Each suite must use the same snapshot and managed desktop. The runner rechecks authorization before dispatch. Registered projects use `-Suites` via the CLI or Skill without an adapter.
 - The 5–1800 second budget starts at admission and includes desktop setup and handoffs. Individual timeouts still apply. At the deadline the worker stops the active step and the group skips remaining steps. Cleanup and result reporting can take a few extra seconds.
@@ -91,6 +91,8 @@ Run `& $entry -Action view -JobId $job.id` on demand. For a group use the active
 ## Check interactive exits
 
 Query the original job with `status` and read `exitReceipt`. Check `windowsRequest`, then each entry in `apps` by PID, creation time, state and `nextAction`. An `attempted` request reached the Windows API. This does not prove that a prompt appeared or was accepted. A value of `notAttempted` means no call was made. For `unknown` check the job again before taking action. Never replay a request on uncertainty. An indirectly launched app may appear with `inOffer=false`. The original offer cannot close it. Verify its instance and path before manual cleanup.
+
+From v0.3.16, restricted queries trigger a second check of the PID, session and creation time. Both `exited` and `replaced` confirm the original instance is gone. A reused PID gives no authority over its new owner. `observedAt` records first confirmation. The actual exit may have happened earlier. Inconclusive results remain `unknown`. Require `allExited=true` before reporting that all recorded instances have exited.
 
 ## Share one desktop across projects
 

@@ -22,13 +22,13 @@ $leaf="rdp-mcp-$token"
 $lab=Join-Path $parent $leaf
 $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $inbox="$lab\state\inbox\$sid"
-$one=$two=$lock=$stop=$refresh=$owner=$null
+$one=$two=$lock=$stop=$refresh=$owner=$groupOwner=$null
 $null=New-Item -ItemType Directory -Path $lab
 try {
     foreach ($dir in $inbox,"$lab\state\jobs","$lab\registry","$lab\snapshots","$lab\fixture") {
         [void][IO.Directory]::CreateDirectory($dir)
     }
-    foreach ($file in 'Common.ps1','Session.ps1','JobProcess.cs','rdp-test.ps1','ExitChoices.ps1','Register-Project.ps1','Set-AutoApproval.ps1') {
+    foreach ($file in 'Common.ps1','Session.ps1','JobProcess.cs','rdp-test.ps1','Group.ps1','ExitChoices.ps1','Register-Project.ps1','Set-AutoApproval.ps1') {
         [IO.File]::Copy("$root\$file","$lab\$file")
     }
     # Private event and mutex names keep the real queue and viewer idle policy untouched.
@@ -66,13 +66,21 @@ function Get-RdpTask {
         param($Job,$Flags,$Target,$User)
         $r=Read-RdpJson "$($this.Root)\state\inbox\$User\$Job.json"
         [IO.File]::AppendAllText("$($this.Root)\dispatch.log",$Job+[Environment]::NewLine)
-        if ($Flags -ne 12 -or $Target -ne 3 -or !$r.managed -or !$r.requireAutoApproval -or !$r.approvalId -or $r.interactive) {
+        $probe=$r.groupId -and $r.mode -ceq 'probe'
+        if ($Flags -ne 12 -or $Target -ne 3 -or !$r.managed -or $r.interactive -or
+            ($probe -and ($r.requireAutoApproval -or $r.approvalId -or $r.suite)) -or
+            (!$probe -and ($r.mode -cne 'run' -or !$r.requireAutoApproval -or !$r.approvalId))) {
             throw 'Expected a guarded managed test.'
         }
         $dir="$($this.Root)\state\jobs\$Job"
         [void][IO.Directory]::CreateDirectory($dir)
+        $now=[DateTimeOffset]::UtcNow.ToString('o')
+        $failed=$r.groupId -and $r.suite -ceq 'second'
         Write-RdpJson "$dir\result.json" @{id=$Job;session=3;userSid=$User;account=$r.targetAccount;submitterSid=$User
-            state='passed';exitCode=0;mode='run';project=$r.project;suite=$r.suite;snapshot=$r.snapshot;originSessionId=1
+            state=$(if ($failed) { 'testFailed' } else { 'passed' });exitCode=$(if ($failed) {19} else {0})
+            processExitCode=$(if (!$probe) { if ($failed) {19} else {0} });workerPowerShell=$PSVersionTable.PSVersion.ToString()
+            groupId=$r.groupId;groupDeadlineUtc=$r.groupDeadlineUtc;started=$now;finished=$now
+            mode=$r.mode;project=$r.project;suite=$r.suite;snapshot=$r.snapshot;originSessionId=1
             approvalId=$r.approvalId;managed=$r.managed;autoApproved=$r.requireAutoApproval;approvalScope='managed-default-args'}
         [pscustomobject]@{InstanceGuid=[guid]::NewGuid()}
     }
@@ -175,10 +183,66 @@ function Get-RdpTask {
     'PASS queued, completed and cancelled jobs cannot return a screenshot, open a viewer or affect dispatch'
     Assert-McpQueue (([IO.File]::ReadAllLines("$lab\dispatch.log") -join ',') -ceq $id) 'Expected one dispatch for the original request only.'
     'PASS shared terminal result, retry after completion and exactly one dispatch'
+
+    # Hold the legacy lock while two independent clients submit the same group.
+    # The session and queue below still point entirely at this fixture.
+    $lock=[IO.File]::Open("$lab\external.lock",'OpenOrCreate','ReadWrite','None')
+    $one=Start-McpTestClient -InstallRoot $lab
+    $group=@{project='example';suites=@('@probe','first','second','first');budgetSeconds=60;requestId=[guid]::NewGuid().ToString('N')}
+    $unapproved=Invoke-McpTestTool $one rdp_group $group
+    Assert-McpQueue ($unapproved.isError -and $unapproved.structuredContent.reason -ceq 'approvalRequired' -and
+        !(Test-Path "$inbox\$($group.requestId).*")) 'Rejected group created a queue ticket or started a probe.'
+    $null=& "$lab\Set-AutoApproval.ps1" -Action Grant -Project example -Suite second -Snapshot $reg.snapshot
+    $groupId=$group.requestId=[guid]::NewGuid().ToString('N')
+    foreach ($server in $one,$two) {
+        Send-McpTestMessage $server @{jsonrpc='2.0';id='group';method='tools/call';params=@{name='rdp_group';arguments=$group}}
+    }
+    foreach ($server in $one,$two) {
+        $reply=Read-McpTestReply $server
+        $g=$reply.result.structuredContent
+        Assert-McpQueue (!$reply.result.isError -and $g.id -ceq $groupId -and $g.state -ceq 'queued' -and
+            $g.sequence -gt 0 -and $g.snapshot -ceq $reg.snapshot -and $g.items.Count -eq 4 -and
+            !($g.items | Where-Object { $_.id -or $_.dispatched -or $_.state -cne 'pending' })) 'Duplicate group did not preserve a single queued receipt.'
+    }
+    $groupOwner=(Read-RdpJson "$inbox\$groupId.group.json").owner
+    $different=$group.Clone();$different.suites=@('@probe','second','first','first')
+    $conflict=Invoke-McpTestTool $two rdp_group $different
+    $waiting=(Invoke-McpTestTool $two rdp_wait @{jobId=$groupId;waitSeconds=1}).structuredContent
+    Assert-McpQueue ($conflict.isError -and $conflict.structuredContent.reason -ceq 'requestConflict' -and
+        $waiting.waitExpired -and $waiting.state -ceq 'queued') 'Changed order reused a request ID or local wait cancelled the group.'
+    $next=@{project='example';suite='first';requestId=[guid]::NewGuid().ToString('N')}
+    $behind=(Invoke-McpTestTool $one rdp_submit $next).structuredContent
+    $queue=(Invoke-McpTestTool $two rdp_queue).structuredContent
+    Assert-McpQueue ($behind.position -eq 2 -and $queue.count -eq 2 -and $queue.items[0].id -ceq $groupId -and
+        $queue.items[0].mode -ceq 'group' -and $queue.items[1].id -ceq $next.requestId) 'A group must occupy one queue slot.'
+    Stop-McpTestClient $one
+    $one=$null
+    $lock.Dispose()
+    $lock=$null
+    $done=(Invoke-McpTestTool $two rdp_wait @{jobId=$groupId;waitSeconds=15}).structuredContent
+    $otherDone=(Invoke-McpTestTool $two rdp_wait @{jobId=$next.requestId;waitSeconds=15}).structuredContent
+    $replay=(Invoke-McpTestTool $two rdp_group $group).structuredContent
+    foreach ($g in $done,$replay) {
+        Assert-McpQueue ($g.id -ceq $groupId -and $g.state -ceq 'testFailed' -and $g.exitCode -eq 19 -and
+            $g.managed -and $g.autoApproved -and $g.snapshot -ceq $reg.snapshot -and $g.items[0].mode -ceq 'probe' -and
+            ($g.items.state -join ',') -ceq 'passed,passed,testFailed,passed' -and $g.items[2].processExitCode -eq 19 -and
+            ($g.items[1..3].suite -join ',') -ceq 'first,second,first' -and
+            !($g.items[1..3] | Where-Object { $_.snapshot -cne $reg.snapshot -or !$_.autoApproved -or $_.session -ne 3 })) 'Incomplete group receipts or lost ordinary test failure.'
+    }
+    foreach ($child in $done.items) {
+        $receipt=(Invoke-McpTestTool $two rdp_status @{jobId=$child.id}).structuredContent
+        Assert-McpQueue ($receipt.id -ceq $child.id -and $receipt.state -ceq $child.state -and
+            $receipt.exitCode -eq $child.exitCode -and !$receipt.approvalId -and !$receipt.userSid) 'Child status disagrees with group.'
+    }
+    $expected=@($id)+$done.items.id+@($next.requestId)
+    Assert-McpQueue ($otherDone.state -ceq 'passed' -and
+        ([IO.File]::ReadAllLines("$lab\dispatch.log") -join ',') -ceq ($expected -join ',')) 'Group was interrupted, replayed or failed to hand off.'
+    'PASS concurrent same-snapshot group, rejected reorder, disconnect, probe, failed middle item, repeated suite and FIFO handoff'
 } finally {
     if ($lock) { $lock.Dispose() }
     try { Stop-McpTestClient $one } finally { Stop-McpTestClient $two }
-    if ($owner) {
+    foreach ($owner in $owner,$groupOwner) {
+        if (!$owner) { continue }
         $process=Get-Process -Id $owner.pid -ErrorAction SilentlyContinue
         if ($process -and $process.StartTime.ToUniversalTime().Ticks -eq $owner.start -and !$process.WaitForExit(5000)) {
             throw "Coordinator still running. Preserving $lab."

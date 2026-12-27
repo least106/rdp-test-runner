@@ -482,6 +482,15 @@ function Add-RdpReviewDelivery($Config,$Inbox,$Status,$OriginalOffer=$Status.exi
                 else { $choice }
             $rows[$key]=[pscustomobject]@{image=$app.image;pid=$app.pid;created=$app.created
                 state=$state;inOffer=$listed;nextAction=$action}
+            # This records when the original instance was confirmed gone.
+            # Never substitute the first window sighting or a UAC timestamp.
+            $observed=[DateTimeOffset]::MinValue
+            if ($source -eq 'cleanup' -and $state -cin 'exited','replaced' -and
+                $app.exitObservedAt -is [string] -and
+                [DateTimeOffset]::TryParseExact($app.exitObservedAt,'o',[Globalization.CultureInfo]::InvariantCulture,
+                    [Globalization.DateTimeStyles]::None,[ref]$observed)) {
+                $rows[$key] | Add-Member NoteProperty observedAt $observed.UtcDateTime.ToString('o')
+            }
         }
     }
     $apps=@($rows.Values)

@@ -24,7 +24,7 @@ using EventAccess = System.Threading.EventWaitHandleAcl;
 using EventAccess = System.Threading.EventWaitHandle;
 #endif
 
-[assembly: AssemblyVersion("0.3.15.0")]
+[assembly: AssemblyVersion("0.3.16.0")]
 namespace RdpTest {
     [DataContract]
     sealed class Seen {

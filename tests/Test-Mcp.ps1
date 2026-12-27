@@ -8,6 +8,7 @@ $source = Split-Path $PSScriptRoot -Parent
 
 function Assert-Mcp($Ok, $Detail) { if (!$Ok) { throw $Detail } }
 function Get-ComparisonId([string]$Case) { 'ce' + $Case + ('a' * 28) }
+function Get-GroupId([string]$Case) { 'cd' + $Case + ('a' * 28) }
 function Assert-ComparisonPrivacy($Reply) {
     Assert-Mcp (($Reply | ConvertTo-Json -Depth 12) -notmatch 'private-|manifestHash|originSessionId|"snapshot"|4{32}|5{32}') 'Leaked comparison inputs or private runner data.'
 }
@@ -46,6 +47,48 @@ if ($action -eq 'cancel' -and $args[1].StartsWith('ce')) { [Console]::Error.Writ
 function New-ExternalBlocker {
     @{session=12;protocol='rdp';ownership='external';state='active';nextAction='waitForSignOut'
       account='private-account';sid='private-sid';message='private-command'}
+}
+function Write-Group($Key, $Budget) {
+    $case=$Key.Substring(2,2)
+    $items=foreach ($i in 0..2) {
+        @{id=([string]($i+1))*32;mode=$(if ($i) {'run'} else {'probe'});suite=$(if ($i) {'load'})
+          state='passed';dispatched=$true;session=4;exitCode=0;processExitCode=0;autoApproved=[bool]$i
+          workerPowerShell='7.6.11';reason='private-text';approvalId='private-grant';path='private-path'}
+    }
+    $g=@{id=$Key;mode='group';project='demo';snapshot='a'*64;sequence=2;state='passed';exitCode=0;session=4
+        autoApproved=$true;managed=$true;budgetSeconds=$Budget;items=$items;originSessionId=1;intent='private-intent'
+        owner=@{pid=42};submitterSid='private-sid';binding='private-binding'}
+    switch ($case) {
+        { $_ -in '00','06' } { $g.state='queued';$g.managed=$false;$g.session=$g.exitCode=$null
+            foreach ($item in $items) {
+                $item.state='pending';$item.dispatched=$item.autoApproved=$false
+                foreach ($name in 'id','exitCode','processExitCode','session','workerPowerShell') { $item[$name]=$null }
+            }
+        }
+        '02' { $items[1].exitCode=$items[1].processExitCode=$g.exitCode=19; $items[1].state=$g.state='testFailed' }
+        '03' { [Console]::Error.WriteLine('Group approval required.'); exit 6 }
+        '04' { [Console]::Error.WriteLine('Reserved request ID.'); exit 1 }
+        '05' { $g.Remove('autoApproved'); $g.Remove('managed') }
+        '06' { $g.autoApproved=$false; $g.state='environmentFailed'; $g.reason='approvalRequired'; $g.exitCode=1
+            $g.snapshot=$null; foreach ($item in $items) { $item.state='skipped' } }
+        '10' { $g.project='other' }
+        '11' { $g.snapshot='private-path' }
+        '12' { $g.items=$items[1..2] }
+        '13' { $g.managed=$false }
+        '14' { $items[2].id=$items[1].id }
+        '15' { $items[2].mode='probe'; $items[2].suite=$null }
+        '16' { $items[1].suite='other' }
+        '17' { $items[2].autoApproved=$false }
+        '18' { $items[0].session=3 }
+        '19' { $items[1].snapshot='b'*64 }
+        '20' { $items[2].dispatched=$false }
+        '21' { $items[2].processExitCode='private-result' }
+        '22' { $items[2].id=$null }
+        '23' { $g.budgetSeconds++ }
+        '24' { $items[1].processExitCode=19 }
+    }
+    ConvertTo-Json -InputObject $g -Depth 6 -Compress
+    exit ([int]$g.exitCode)
 }
 function Write-Comparison($Key, $Budget) {
     # Model one atomic group summary per request. The case code selects its current generation.
@@ -173,6 +216,11 @@ switch ($action) {
         ConvertTo-Json -Compress -InputObject @{id=$key;state='queued';project='demo';suite='smoke'}
         exit 0
     }
+    submitgroup {
+        $key=$args[8];$budget=[int]$args[6]
+        if (($args -join ' ') -cne "submitgroup --project demo --suites @probe,load,load --budget-seconds $budget --request-id $key") { exit 1 }
+        Write-Group $key $budget
+    }
     compare {
         $key=$args[8];$budget=[int]$args[6]
         if (($args -join ' ') -cne "compare --prebuilt-snapshot $('4'*32) --on-demand-snapshot $('5'*32) --budget-seconds $budget --request-id $key") { exit 1 }
@@ -181,6 +229,7 @@ switch ($action) {
     status {
         $key=$args[1]
         if ($key.StartsWith('ce')) { Write-Comparison $key 120 }
+        if ($key.StartsWith('cd')) { Write-Group $key 120 }
         if ($key.StartsWith('9')) {
             $block=New-ExternalBlocker
             $reply=@{id=$key;state='environmentFailed';exitCode=1;reason='desktopUnavailable';stage='desktop'
@@ -217,8 +266,8 @@ switch ($action) {
         $exits=@{stage='completed';windowsRequest='attempted';desktop='console';codexApproval='notObservable'
             remaining=1;unknown=0;allExited=$false;observationIncomplete=$false;nextAction='manualReview'
             offerId='private-offer';reason='private-failure';apps=@(
-                @{image='Primary.exe';pid=102;created='120';state='exited';inOffer=$true;nextAction='none';path='private-path'},
-                @{image='关联.exe';pid=103;created='121';state='present';inOffer=$false;nextAction='manualReview'}
+                @{image='Primary.exe';pid=102;created='120';state='exited';observedAt='2030-01-02T12:00:00.1234567Z';inOffer=$true;nextAction='none';path='private-path'},
+                @{image='关联.exe';pid=103;created='121';state='present';observedAt='2030-01-02T12:00:01Z';inOffer=$false;nextAction='manualReview'}
             )}
         switch ($key[0].ToString()) {
             '1' { $exits.apps[0].image='C:\private-secret.exe' }
@@ -229,6 +278,7 @@ switch ($action) {
             '6' { $exits.nextAction='private-command' }
             '7' { $exits.windowsRequest='confirmed' }
             '8' { $exits.reason='dispatchTimeout'; $exits.stage='expired'; $exits.windowsRequest='notAttempted'
+                $exits.apps[0].observedAt='private-time'
                 $exits.observationIncomplete=$true; $exits.nextAction='checkStatus'
                 $exits.unknown=1; $exits.remaining=0; $exits.apps[1].state='unknown'; $exits.apps[1].nextAction='checkStatus' }
         }
@@ -259,13 +309,22 @@ switch ($action) {
     Send-McpTestMessage $server $init
     $reply = Read-McpTestReply $server
     Assert-Mcp ($reply.result.protocolVersion -ceq '2025-11-25') 'Failed version negotiation.'
-    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.15') 'Stale MCP package version.'
+    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.16') 'Stale MCP package version.'
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/list","id":1}' -32600
     Send-McpTestMessage $server @{jsonrpc='2.0';method='notifications/initialized'}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/list';id=2}
     $tools = (Read-McpTestReply $server).result.tools
-    Assert-Mcp ($tools.Count -eq 10 -and !($tools | Where-Object { $_.inputSchema.additionalProperties -ne $false }) -and
-        ($tools | Where-Object { $_.annotations.destructiveHint }).Count -eq 3) 'Check tool schemas.'
+    Assert-Mcp ($tools.Count -eq 11 -and !($tools | Where-Object { $_.inputSchema.additionalProperties -ne $false }) -and
+        ($tools | Where-Object { $_.annotations.destructiveHint }).Count -eq 4) 'Check tool schemas.'
+    $tool=$tools | Where-Object name -CEQ rdp_group
+    $schema=$tool.inputSchema
+    $fields='budgetSeconds project requestId suites'
+    Assert-Mcp ($tool.annotations.destructiveHint -and !$tool.annotations.readOnlyHint -and $tool.annotations.idempotentHint -and
+        ($schema.required | Sort-Object) -join ' ' -ceq $fields -and
+        ($schema.properties.PSObject.Properties.Name | Sort-Object) -join ' ' -ceq $fields -and
+        $schema.properties.suites.type -ceq 'array' -and $schema.properties.suites.items.type -ceq 'string' -and
+        $schema.properties.suites.minItems -eq 2 -and $schema.properties.suites.maxItems -eq 8 -and
+        $schema.properties.budgetSeconds.minimum -eq 5 -and $schema.properties.budgetSeconds.maximum -eq 1800) 'Unsafe group schema.'
     $comparison=$tools | Where-Object name -CEQ rdp_compare
     $schema=$comparison.inputSchema
     $fields='budgetSeconds onDemandSnapshot prebuiltSnapshot requestId'
@@ -288,6 +347,22 @@ switch ($action) {
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/call","id":4,"params":{"name":"rdp_launch"}}' -32602
     $id='b'*32
     $submit=@{requestId=$id;project='demo';suite='smoke'}
+    $group=@{requestId=(Get-GroupId '00');project='demo';suites=@('@probe','load','load');budgetSeconds=120}
+    Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/call';params=@{name='rdp_group';arguments=$group}}
+    foreach ($field in $group.Keys) {
+        $bad=$group.Clone(); $bad.Remove($field)
+        $r=Invoke-McpTestTool $server rdp_group $bad
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidArguments') "Missing group field $field accepted."
+    }
+    foreach ($invalid in @(@{budgetSeconds=4},@{budgetSeconds=1801},@{budgetSeconds='5'},@{budgetSeconds=10.1},
+        @{suites='load,load'},@{suites=@('load')},@{suites=@('load')*9},@{suites=@('load','@probe')},@{suites=@('@probe','@probe')},
+        @{suites=@('load','load,load')},@{suites=@(1,'load')},@{suites=@('load',$null)},@{suites=@('load','nul')},
+        @{suites=@(@{suite='load'},'load')},@{suites=@('load','../other')},@{project='.'},@{requestId='0'*32},
+        @{approvalId='grant'},@{managed=$false},@{sessionId=4},@{snapshot='0'*64},@{onDemandSnapshot='5'*32})) {
+        $bad=$group.Clone(); foreach ($key in $invalid.Keys) { $bad[$key]=$invalid[$key] }
+        $r=Invoke-McpTestTool $server rdp_group $bad
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidArguments') 'Invalid group request accepted.'
+    }
     $compare=@{prebuiltSnapshot='4'*32;onDemandSnapshot='5'*32;budgetSeconds=120;requestId=(Get-ComparisonId '00')}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/call';params=@{name='rdp_compare';arguments=$compare}}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/call';params=@{name='rdp_submit';arguments=$submit}}
@@ -354,6 +429,39 @@ switch ($action) {
         Assert-Mcp ($r.isError -and ($r|ConvertTo-Json -Depth 10) -notmatch 'private-') 'Invalid receipt or raw CLI error exposed.'
     }
     'PASS guarded runner arguments, redaction, arrays, nonzero job outcomes and receipt identity'
+
+    foreach ($budget in 5,1800) {
+        $group.budgetSeconds=$budget
+        $r=Invoke-McpTestTool $server rdp_group $group
+        $g=$r.structuredContent
+        Assert-Mcp (!$r.isError -and $g.id -ceq $group.requestId -and $g.state -ceq 'queued' -and
+            $g.items.Count -eq 3 -and !$g.items[0].id -and $g.budgetSeconds -eq $budget -and $g.sequence -eq 2 -and
+            ($r|ConvertTo-Json -Depth 12) -notmatch 'private-|originSessionId|owner') 'Queued group mapping or redaction changed.'
+    }
+    $group.budgetSeconds=120
+    $group.requestId=Get-GroupId '01'
+    $old=Invoke-McpTestTool $server rdp_status @{jobId=(Get-GroupId '06')}
+    Assert-Mcp (!$old.isError -and $old.structuredContent.reason -ceq 'approvalRequired' -and
+        $old.structuredContent.items[0].state -ceq 'skipped') 'Lost a synchronous group refusal before snapshot binding.'
+    foreach ($r in @((Invoke-McpTestTool $server rdp_group $group),
+        (Invoke-McpTestTool $server rdp_status @{jobId=(Get-GroupId '05')}))) {
+        $g=$r.structuredContent
+        Assert-Mcp (!$r.isError -and $g.state -ceq 'passed' -and $g.items[0].mode -ceq 'probe' -and
+            ($g.items[1..2].suite -join ',') -ceq 'load,load' -and $g.items[1].id -cne $g.items[2].id -and
+            $g.items[2].workerPowerShell -ceq '7.6.11' -and $g.items[1].project -ceq 'demo' -and $g.items[1].snapshot -ceq ('a'*64) -and
+            ($r|ConvertTo-Json -Depth 12) -notmatch 'private-|originSessionId|owner') 'Lost group binding or leaked private data.'
+    }
+    $r=Invoke-McpTestTool $server rdp_wait @{jobId=(Get-GroupId '02')}
+    Assert-Mcp (!$r.isError -and $r.structuredContent.state -ceq 'testFailed' -and
+        $r.structuredContent.items[1].processExitCode -eq 19 -and $r.structuredContent.items[2].state -ceq 'passed') 'Lost later receipt after a failure.'
+    foreach ($case in @('03','04','05')+(10..24)) {
+        $group.requestId=Get-GroupId $case
+        $r=Invoke-McpTestTool $server rdp_group $group
+        $reason=switch ($case) { '03' {'approvalRequired'} '04' {'requestConflict'} default {'invalidReceipt'} }
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq $reason -and
+            ($r|ConvertTo-Json -Depth 12) -notmatch 'private-') "Unexpected group rejection for $case."
+    }
+    'PASS bounded group inputs, ordered per-item receipts, historical status, snapshot binding and private data filtering'
 
     foreach ($budget in 30,1800) {
         $request=$compare.Clone(); $request.budgetSeconds=$budget
@@ -452,11 +560,13 @@ switch ($action) {
     'PASS status, wait and comparisons distinguish a desktop blocker from the target and drop unsafe diagnostics'
 
     $exits=$content.exitReceipt
+    Assert-Mcp ($failure.content[0].text.Contains('2030-01-02T12:00:00.1234567Z') -and !$exits.apps[1].observedAt) 'Lost verified exit time or exposed an unverified time.'
     Assert-Mcp ($exits.windowsRequest -ceq 'attempted' -and $exits.stage -ceq 'completed' -and $exits.remaining -eq 1 -and
         !$exits.allExited -and $exits.apps[0].inOffer -and $exits.apps[0].state -ceq 'exited' -and !$exits.apps[1].inOffer -and
         $exits.apps[1].image -ceq '关联.exe' -and $exits.apps[1].nextAction -ceq 'manualReview') 'Lost per-instance exit evidence.'
     $wait=Invoke-McpTestTool $server rdp_wait @{jobId=('8'*32)}
     $timeout=$wait.structuredContent.exitReceipt
+    Assert-Mcp (!$timeout.apps[0].observedAt -and !$timeout.apps[1].observedAt) 'Invalid or unknown exit evidence exposed.'
     Assert-Mcp (!$wait.isError -and $timeout.windowsRequest -ceq 'notAttempted' -and $timeout.unknown -eq 1 -and
         $timeout.observationIncomplete -and $timeout.reason -ceq 'dispatchTimeout' -and !$timeout.allExited -and
         ($wait|ConvertTo-Json -Depth 10) -notmatch 'private-') 'Lost pre-Windows failure or exposed private evidence.'

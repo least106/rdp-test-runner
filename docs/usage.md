@@ -81,7 +81,7 @@ $id = [guid]::NewGuid().ToString('N')
 & $entry -Action status -JobId $id
 ~~~
 
-组占一个队列位置，命令会一直等到完成。请保留调用进程。在另一个终端用组 ID 查进度，用 `items[].id` 查各项的回执和产物。相同 ID 和参数只返回现有摘要。中断后先查原 ID，不自动重放。
+组占一个队列位置。要在入队后立即返回，可用 [MCP 的 `rdp_group`](mcp.md) 或将 `-Action group` 换成 `-Action submitGroup`（v0.3.16+）。上面的同步命令会一直等到完成。请保留调用进程。在另一个终端用组 ID 查进度，用 `items[].id` 查各项的回执和产物。相同 ID 和参数只返回现有摘要。中断后先查原 ID，不自动重放。
 
 - 2 至 8 项，逗号分隔，允许重复。可在首位加 `@probe`，计入总数。只允许同一受管桌面、同一快照的无人值守用例，每项派发前复核授权。普通登记项目直接通过 CLI 或 Skill 使用 `-Suites`，无需适配。
 - 总预算 5 至 1800 秒，从轮到该组时起算，含桌面创建和交接。单项超时仍然有效。达到组上限时停止继续派发，执行端按截止时间结束当前项，回收和写回执可能多花几秒。
@@ -112,6 +112,8 @@ $id = [guid]::NewGuid().ToString('N')
 ## 核对交互任务退出
 
 对手动连接上的交互任务，用原 ID 查 `status`，看 `exitReceipt`。先看 `windowsRequest`，再核对 `apps` 里每个程序的 PID、创建时间、状态和 `nextAction`。`attempted` 仅表示调用了 Windows，不能证明弹窗可见或用户同意。`notAttempted` 表示尚未调用，`unknown` 表示证据不足。遇到不明状态先复查，不重复发起 UAC。联动启动的程序可能被记录，但 `inOffer=false` 的实例不在本次授权范围内。手动处理前先核对路径和实例。
+
+v0.3.16 起，查询受限时按会话和创建时间复核原 PID。`exited` 表示已退出，`replaced` 表示 PID 已被复用，均不允许操作替代实例。`observedAt` 记录首次确认的时间，实际退出可能更早。证据不足时保留 `unknown`，仅当 `allExited=true` 才能确认所有已记录的原实例均已退出。
 
 ## 排队与交接
 

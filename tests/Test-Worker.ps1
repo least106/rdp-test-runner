@@ -42,7 +42,14 @@ function Get-IsolatedTestSessions {
         $wait = [Diagnostics.Stopwatch]::StartNew()
         while (![IO.File]::Exists($done) -and $wait.ElapsedMilliseconds -lt 6000) { Start-Sleep -Milliseconds 20 }
         Require ([IO.File]::Exists($done)) 'Child did not finish during the WTS lookup.'
-        Start-Sleep -Milliseconds 300
+        # A marker precedes PowerShell teardown. Under load that can take
+        # longer than a fixed sleep, so observe the actual child handle.
+        $activity=Read-RdpJson "$root\jobs\$script:job\activity.json"
+        $child=Get-Process -Id $activity.rootPid -ErrorAction SilentlyContinue
+        if ($child) {
+            try { Require ($child.WaitForExit(5000)) 'Fixture process did not exit.' }
+            finally { $child.Dispose() }
+        }
     }
     $state = if ($script:job -and [IO.File]::Exists("$root\jobs\$script:job\output\disconnect")) { 4 } else { 0 }
     @(Row -Id 1 -Protocol 0; Row -State $state)

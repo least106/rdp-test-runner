@@ -6,7 +6,7 @@ Codex talks to the local runner over standard input and output (stdio). MCP and 
 
 ## Setup
 
-[Install or upgrade both the Skill and runner to v0.3.14](installation.en.md), then start a new chat. For ordinary suites, [register a project](usage.en.md#register-your-own-suite) first. Adding the server grants no test permissions.
+[Install or upgrade both the Skill and runner to v0.3.16](installation.en.md), then start a new chat. For ordinary suites, [register a project](usage.en.md#register-your-own-suite) first. Adding the server grants no test permissions.
 
 Run Codex without elevation and add this section to `~/.codex/config.toml`. Replace `C:\CodexHome` with the full path to your Codex home directory, normally `%USERPROFILE%\.codex`. Use 64-bit PowerShell 7.6 or a later 7.x release. See [Codex MCP configuration](https://developers.openai.com/codex/mcp/) for more options.
 
@@ -38,6 +38,7 @@ Submit only if `recommendedMode=auto` and `autoApproval.approved=true`. If appro
 | `rdp_inspect(project, suite)` | Check the snapshot, desktop mode and approval. |
 | `rdp_queue()` | View the current queue. |
 | `rdp_submit(project, suite, requestId)` | Equivalent to `run -RequireAutoApproval -WaitSeconds 0`. Returns without waiting for completion. |
+| `rdp_group(project, suites, budgetSeconds, requestId)` | Queue approved suites on one snapshot and return one group ID. |
 | `rdp_compare(prebuiltSnapshot, onDemandSnapshot, budgetSeconds, requestId)` | Queue an approved FrameRai comparison and use the original ID to check progress or wait. |
 | `rdp_status(jobId)` | Check status and any available estimates. |
 | `rdp_observe(jobId, screenshot?)` | Inspect a running job's foreground and visible windows. Only an explicit `true` requests a single image. |
@@ -47,7 +48,15 @@ Submit only if `recommendedMode=auto` and `autoApproval.approved=true`. If appro
 
 Generate and save a new `requestId` for each new test. Use `[guid]::NewGuid().ToString('N')` for 32 lowercase hexadecimal characters. The same value is the `jobId`. If the reply is lost, look up that ID first. If a retry is necessary, reuse the ID and original request to avoid a second run.
 
-For a group of ordinary registered suites, use [`group -Suites`](usage.en.md#compare-runs) via the CLI or Skill.
+**One snapshot, multiple workloads.** Check each suite's snapshot and approval with `rdp_inspect`. Pass `rdp_group` a JSON array of 2–8 registered names. Repeats are allowed. An optional first `@probe` counts toward the limit. Both workloads in this example need prior approval.
+
+~~~json
+{"project":"example","suites":["@probe","light","heavy","light"],"budgetSeconds":300,"requestId":"01c9f9330dd7489fb95756bef458ba75"}
+~~~
+
+Replace the example ID before submitting. One FIFO ticket covers the group. The 5–1800 second budget starts at the head of the queue. You can disconnect after submission. Use the group ID with `rdp_status` or `rdp_wait` and check each dispatched ID in `items` in order. An ordinary assertion failure preserves the error code and allows the next suite to run. A failed probe, snapshot change, revoked grant or timeout stops further dispatch. See [Compare runs](usage.en.md#compare-runs).
+
+**Exit verification.** Query the original job's `exitReceipt.apps`. For confirmed exits or PID reuse, `observedAt` records when the runner first observed the outcome. For `unknown`, leave the process alone and check again later.
 
 For ordinary suites, submit and status accept optional `impact` (`background` or `blocking`) and `neededBy` including seconds and a time zone (for example, `2030-05-01T16:00:00+08:00`). Hints affect only the current [estimate](usage.en.md#quiet-time-estimates) and leave queue order unchanged.
 

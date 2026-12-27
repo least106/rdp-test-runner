@@ -6,7 +6,7 @@ Codex 通过标准输入输出（stdio）调用本机执行器，与命令行共
 
 ## 接入
 
-先将 Skill 和执行器都[升级到 v0.3.14](installation.md)，再开启新对话。普通项目需先[登记用例](usage.md#登记项目)。配置 MCP 不会自动授权。
+先将 Skill 和执行器都[升级到 v0.3.16](installation.md)，再开启新对话。普通项目需先[登记用例](usage.md#登记项目)。配置 MCP 不会自动授权。
 
 用普通权限启动 Codex，在 `~/.codex/config.toml` 添加以下配置。先把示例中的 `C:\CodexHome` 换成实际的 Codex 主目录，默认是 `%USERPROFILE%\.codex`。填写完整的绝对路径，使用 64 位 PowerShell 7.6 或更高的 7.x 版本。配置选项见 [Codex MCP 文档](https://developers.openai.com/codex/mcp/)。
 
@@ -40,6 +40,7 @@ approval_mode = "prompt"
 | `rdp_inspect(project, suite)` | 核对快照、运行模式和现有授权。 |
 | `rdp_queue()` | 查看当前队列。 |
 | `rdp_submit(project, suite, requestId)` | 等同于 `run -RequireAutoApproval -WaitSeconds 0`，入队后无需等待测试结束。 |
+| `rdp_group(project, suites, budgetSeconds, requestId)` | 在同一快照上连续执行已授权用例，返回一个组 ID。 |
 | `rdp_compare(prebuiltSnapshot, onDemandSnapshot, budgetSeconds, requestId)` | 提交已授权的 FrameRai 对照组，入队后用原 ID 查询或等待。 |
 | `rdp_status(jobId)` | 查看当前状态和可用的时间估算。 |
 | `rdp_observe(jobId, screenshot?)` | 查询运行中任务的前台窗口和可见窗口。仅显式传 `true` 时请求一张图。 |
@@ -49,7 +50,15 @@ approval_mode = "prompt"
 
 每次新测试先生成并保存 `requestId`，例如用 `[guid]::NewGuid().ToString('N')` 生成 32 位小写十六进制字符串。它也是 `jobId`。提交回执丢失时先查原 ID，若需重发，保持同一 ID 和原请求，避免重复运行。
 
-普通登记用例仍由 CLI 或 Skill 的 [`group -Suites`](usage.md#连续对照测试) 连续提交。
+**同一快照连续测试**　先用 `rdp_inspect` 核对各用例的快照与自动授权。向 `rdp_group` 提交 2 至 8 个已登记名称组成的 JSON 数组，可重复。首项可用 `@probe`，计入总数。示例中两个负载用例都需要事先授权。
+
+~~~json
+{"project":"example","suites":["@probe","light","heavy","light"],"budgetSeconds":300,"requestId":"01c9f9330dd7489fb95756bef458ba75"}
+~~~
+
+实际提交前换成新 ID。整组只排一次队，轮到后开始计算 5 至 1800 秒预算。提交返回后可以断开客户端。用组 ID 查 `rdp_status` 或 `rdp_wait`，按 `items` 顺序用各项 ID 核对回执。普通测试断言失败会保留失败码并继续，探测失败、换快照、撤销授权或超时会停止后续派发。详见[连续对照测试](usage.md#连续对照测试)。
+
+**退出复核**　用原任务 ID 查询 `exitReceipt.apps`。确认原实例消失或 PID 被复用后，`observedAt` 表示首次观测到该结果的时间。若仍为 `unknown`，请保留程序，稍后复查。
 
 普通用例的提交和查询可选传入 `impact`（`background` 或 `blocking`）和带秒及时区的 `neededBy`（如 `2030-05-01T16:00:00+08:00`）。提示只影响当次[估算](usage.md#静默估时)，不改变排位。
 

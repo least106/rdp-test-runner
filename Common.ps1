@@ -11,12 +11,25 @@ function Get-RdpRunnerFiles {
     'Queue.ps1','ExitChoices.ps1','rdp-test.ps1','Register-Project.ps1','Remove-RunnerTask.ps1','probe\Test-Desktop.ps1'
 }
 
+function Invoke-RdpReceiptIO([scriptblock]$Operation) {
+    # Concurrent opens and ReplaceFile can briefly conflict. Only retry
+    # sharing/lock violations or failure to remove the old generation.
+    # Initial creation, parsing and dispatch always stay outside this loop.
+    for ($attempt=0;;$attempt++) {
+        try { return & $Operation }
+        catch [IO.IOException] {
+            if ($attempt -ge 8 -or ($_.Exception.GetBaseException().HResult -band 0xffff) -notin 32,33,1175) { throw }
+            Start-Sleep -Milliseconds ([Math]::Min(80,10 * ($attempt+1)))
+        }
+    }
+}
+
 function Write-RdpJson {
     param([string]$Path, $Value, [switch]$Replace)
     $temp = Join-Path ([IO.Path]::GetDirectoryName($Path)) ([guid]::NewGuid().ToString('N') + '.tmp')
     try {
         [IO.File]::WriteAllText($temp, (ConvertTo-Json -InputObject $Value -Depth 12), [Text.UTF8Encoding]::new($false))
-        if ($Replace) { [IO.File]::Replace($temp, $Path, [System.Management.Automation.Language.NullString]::Value) }
+        if ($Replace) { Invoke-RdpReceiptIO { [IO.File]::Replace($temp, $Path, [System.Management.Automation.Language.NullString]::Value) } }
         else { [IO.File]::Move($temp, $Path) }
     } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
 }
@@ -458,6 +471,31 @@ function Get-RdpAppState($App,[int]$Session) {
     return $info[0]
 }
 
+# The console may be denied a process handle across sessions, even when
+# the PID now belongs to another app. Only use this second source for
+# observation and handoff. It cannot create an offer or grant exit rights.
+function Get-RdpProcessTableState($App,[int]$Session) {
+    try { $p=[Diagnostics.Process]::GetProcessById([int]$App.pid) }
+    catch [ArgumentException] { return 'exited' }
+    catch { return 'unknown' }
+    try {
+        # Invoke the getters explicitly. A failed property read in PowerShell
+        # can return null, which is not evidence of a different instance.
+        if ($p.get_SessionId() -ne $Session) { return 'replaced' }
+        $stamp=$p.get_StartTime().ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture)
+        if ($stamp -cne $App.created) { return 'replaced' }
+        return 'present'
+    } catch { return 'unknown' }
+    finally { $p.Dispose() }
+}
+
+function Get-RdpObservedAppState($App,[int]$Session) {
+    $state=Get-RdpAppState $App $Session
+    if ($state -ne 'unknown' -or $Session -le 0 -or [int]$App.pid -le 4 -or
+        $App.created -isnot [string] -or $App.created -cnotmatch '\A[1-9][0-9]{0,17}\z') { return $state }
+    Get-RdpProcessTableState $App $Session
+}
+
 function Read-RdpActivity($Started,[string]$Dir) {
     $path = Join-Path $Dir 'activity.json'
     if (!$Started.workerPid -or ![IO.File]::Exists($path)) { return }
@@ -512,7 +550,9 @@ function Read-RdpCleanup($Status,$Request,$Identity,[string]$Inbox,[switch]$Stop
     foreach ($app in $a.externalProcesses) {
         if (!(Test-IsolatedInteger $app.pid) -or $app.pid -le 0 -or $app.created -isnot [string] -or
             $app.created -cnotmatch '\A[0-9]{1,18}\z') { throw 'Invalid observed instance.' }
-        $prior = $last.apps | Where-Object { $_.pid -eq $app.pid -and $_.created -ceq $app.created } | Select-Object -First 1
+        $prior = $last.apps | Where-Object {
+            $_.pid -eq $app.pid -and $_.created -ceq $app.created -and $_.image -ceq $app.image
+        } | Select-Object -First 1
         $row = [ordered]@{pid=$app.pid;created=$app.created;image=$app.image;state=$app.state;approved=$false
             exitObservedAt=$app.exitObservedAt;lastRequestAt=$prior.lastRequestAt;response=$prior.response}
         $review=$Status.exitReview
@@ -527,27 +567,30 @@ function Read-RdpCleanup($Status,$Request,$Identity,[string]$Inbox,[switch]$Stop
             $row.state='exited'
             if (!$prior.response) { $changed=$true }
         }
-        if ($prior.exitObservedAt) { $row.exitObservedAt=$prior.exitObservedAt; $row.state=$prior.state }
+        if ($prior.exitObservedAt -and $prior.state -cin 'exited','replaced') {
+            $row.exitObservedAt=$prior.exitObservedAt
+            $row.state=$prior.state
+        }
+        if ($row.state -cnotin 'exited','replaced') { $row.exitObservedAt=$null }
         if (!$row.exitObservedAt) {
-            $row.state = Get-RdpAppState $app $a.session
-            # The origin session may be denied PROCESS_QUERY_LIMITED_INFORMATION
-            # for a high-integrity app that the interactive worker observed. The
-            # exact permit is independently verified against a pinned handle in
-            # the review window. Keep "unknown" until exit is observed locally.
+            $row.state = Get-RdpObservedAppState $app $a.session
+            # The worker's observation and the independently pinned permit
+            # remain mandatory even if the process table reports a match.
             if ($row.state -in 'present','unknown' -and $app.state -eq 'present') {
                 $row.approved = [RdpTest.Activity]::Approved($id,$a.session,$app.pid,$app.created)
                 if ($Stop -and $row.approved) {
                     $row.lastRequestAt = [DateTime]::UtcNow.ToString('o')
                     $row.response = [RdpTest.Activity]::Request($id,$a.session,$app.pid,$app.created)
                     if ($row.response -ne 'acknowledged') { $unconfirmed++ }
-                    $row.state = Get-RdpAppState $app $a.session
+                    $row.state = Get-RdpObservedAppState $app $a.session
                     $row.approved = $false
                     $changed = $true
                 }
             }
             if ($row.state -in 'exited','replaced') { $row.exitObservedAt = [DateTime]::UtcNow.ToString('o') }
         }
-        if (!$prior -or $prior.state -ne $row.state -or $prior.approved -ne $row.approved) { $changed=$true }
+        if (!$prior -or $prior.state -ne $row.state -or $prior.approved -ne $row.approved -or
+            $prior.exitObservedAt -cne $row.exitObservedAt) { $changed=$true }
         $apps += [pscustomobject]$row
     }
     $cleanup = [ordered]@{id=$id;session=$a.session;rootPid=$a.rootPid;apps=$apps

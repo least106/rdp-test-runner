@@ -365,33 +365,6 @@ function Confirm-RdpComparisonApproval($Inbox,$Expected,[int]$BudgetSeconds) {
     throw 'Comparison approval required.'
 }
 
-function Start-RdpComparisonCoordinator($Inbox,$Prebuilt,$OnDemand,$BudgetSeconds,$Id,$Intent,$GrantId,$Config,$Identity) {
-    # Use the same short-lived, hidden PowerShell host as the FIFO drainer.
-    # No dependency on the lifetime of the chat, MCP pipes or wait calls.
-    $start=[Diagnostics.ProcessStartInfo]::new((Get-RdpPowerShell))
-    $start.UseShellExecute=$true
-    $start.WindowStyle='Hidden'
-    $start.WorkingDirectory=$PSScriptRoot
-    foreach ($arg in '-NoLogo','-NoProfile','-NonInteractive','-WindowStyle','Hidden','-File',
-        "$PSScriptRoot\rdp-test.ps1",'compare-worker',$Prebuilt,$OnDemand,$BudgetSeconds,$Id,$GrantId) {
-        $start.ArgumentList.Add([string]$arg)
-    }
-    $p=[Diagnostics.Process]::Start($start)
-    try {
-        $clock=[Diagnostics.Stopwatch]::StartNew()
-        do {
-            if ([IO.File]::Exists("$Inbox\$Id.group.json")) {
-                return Get-RdpGroupStatus $Config $Identity $Inbox $Id $Intent
-            }
-            if ($p.WaitForExit(60) -and ![IO.File]::Exists("$Inbox\$Id.group.json")) {
-                if ($p.ExitCode -eq 6) { throw 'Comparison approval required.' }
-                throw 'Comparison coordinator stopped before admission.'
-            }
-        } while ($clock.Elapsed.TotalSeconds -lt 45)
-        throw 'Comparison admission still pending. Query the original request ID.'
-    } finally { $p.Dispose() }
-}
-
 function Invoke-RdpFrameComparison($Config,$Identity,$Inbox,$Prebuilt,$OnDemand,[int]$BudgetSeconds,$Id,
         [switch]$Background,[string]$ExpectedGrant) {
     if (![RdpTest.QueueStore]::ValidId($Id) -or $Identity.Elevated -or $Identity.Session -le 0 -or
@@ -410,7 +383,7 @@ function Invoke-RdpFrameComparison($Config,$Identity,$Inbox,$Prebuilt,$OnDemand,
                     throw 'Reserved request ID.'
                 }
             }
-            return Start-RdpComparisonCoordinator $Inbox $Prebuilt $OnDemand $BudgetSeconds $Id $intent $grant.grantId $Config $Identity
+            return Start-RdpGroupCoordinator $Config $Identity $Inbox $Id $intent 'compare-worker' @($Prebuilt,$OnDemand,$BudgetSeconds,$Id,$grant.grantId)
         }
         $plan.adapter.approval=$grant
     }

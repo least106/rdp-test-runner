@@ -122,8 +122,9 @@ try {
 
     $s=Read-RdpJson $result
     $original=$s.exitReview
-    $first=[pscustomobject]@{pid=33;image='Blank.exe';created=$original.created;state='exited'}
-    $second=[pscustomobject]@{pid=34;image='Companion.exe';created='134426074999756777';state='present'}
+    $when=[DateTime]::UtcNow.ToString('o')
+    $first=[pscustomobject]@{pid=33;image='Blank.exe';created=$original.created;state='exited';exitObservedAt=$when}
+    $second=[pscustomobject]@{pid=34;image='Companion.exe';created='134426074999756777';state='present';exitObservedAt=$when}
     $s | Add-Member NoteProperty cleanup ([pscustomobject]@{apps=@($first,$second)})
     $s.exitReview=[pscustomobject]@{state='exited';reviewJobId=$offer;uacRequested=$true}
     Add-RdpReviewDelivery $config $inbox $s $original
@@ -133,10 +134,14 @@ try {
         $summary.apps.Count -eq 2 -and $summary.apps[0].inOffer -and $summary.apps[0].nextAction -ceq 'none' -and
         !$summary.apps[1].inOffer -and $summary.apps[1].nextAction -ceq 'manualReview' -and
         $summary.nextAction -ceq 'manualReview') 'An exited target hid a second application or granted it rights.'
+    Require ($summary.apps[0].observedAt -ceq $when -and !$summary.apps[1].observedAt) 'Exit time was lost or applied to a live application.'
     $second.state='replaced'
     Add-RdpReviewDelivery $config $inbox $s $original
     Require ($s.exitReceipt.allExited -and $s.exitReceipt.nextAction -ceq 'none' -and
-        $s.exitReceipt.apps[1].state -ceq 'replaced') 'Reused PID counted as a live original process.'
+        $s.exitReceipt.apps[1].state -ceq 'replaced' -and $s.exitReceipt.apps[1].observedAt -ceq $when) 'Reused PID counted as a live original process.'
+    $second.exitObservedAt='unverified field'
+    Add-RdpReviewDelivery $config $inbox $s $original
+    Require (!$s.exitReceipt.apps[1].observedAt) 'Invalid observation projected.'
     'PASS completed consent and unlisted companion have separate outcomes and next actions'
 
     $first.state='present'
