@@ -1,15 +1,16 @@
-using System;
-using System.Collections;
-using System.Collections.Generic;
-using System.ComponentModel;
-using System.IO;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Threading;
-using Microsoft.Win32.SafeHandles;
-
 namespace RdpTest
 {
+    using System;
+    using System.Collections;
+    using System.Collections.Generic;
+    using System.ComponentModel;
+    using System.Globalization;
+    using System.IO;
+    using System.Runtime.InteropServices;
+    using System.Text;
+    using System.Threading;
+    using Microsoft.Win32.SafeHandles;
+
     public sealed class ProcessLaunchException : Win32Exception
     {
         internal ProcessLaunchException(int error, string path)
@@ -268,10 +269,267 @@ namespace RdpTest
                 throw Native.Error("WaitForSingleObject(terminated root process)");
         }
 
+        // The worker checks the live managed RDP binding and input desktop on
+        // either side. Never take an HWND or PID from the observer.
+        public string Observe(bool screenshot)
+        {
+            string reason = screenshot ? "noTaskForeground" : null;
+            string empty = Window.View(null, new List<string>(), null, reason);
+            int session;
+            using (var self = System.Diagnostics.Process.GetCurrentProcess()) session = self.SessionId;
+            int console = Window.ConsoleSession();
+            if (session <= 0 || console < 0 || session == console || ActiveProcesses == 0) return empty;
+            var windows = new List<string>();
+            var candidates = new List<IntPtr>();
+            string foreground = null, image = null;
+            IntPtr front = Window.GetForegroundWindow();
+            // Keep the native callback short. No expensive work or encoding
+            // exceptions may cross the EnumWindows callback boundary.
+            Window.EnumWindows(delegate(IntPtr hwnd, IntPtr unused) {
+                if (Window.IsWindowVisible(hwnd) && !Window.IsIconic(hwnd)) candidates.Add(hwnd);
+                return candidates.Count < 512;
+            }, IntPtr.Zero);
+            foreach (IntPtr hwnd in candidates) {
+                int pid, target;
+                if (Window.GetWindowThreadProcessId(hwnd, out pid) == 0 || pid <= 0 ||
+                    !Window.ProcessIdToSessionId(pid, out target) || target != session) continue;
+                // Pin the process across both checks, including title and pixel reads.
+                using (var owner = OpenProcess(0x101000, false, pid)) { // SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+                    Window.Rect bounds, after;
+                    if (!OwnsLiving(owner) || !Window.Visible(hwnd, pid, out bounds)) continue;
+                    var title = new StringBuilder(161);
+                    Window.GetWindowText(hwnd, title, title.Capacity);
+                    string frame = screenshot && hwnd == front ? Window.Capture(hwnd, pid, bounds, out reason) : null;
+                    if (!Window.Visible(hwnd, pid, out after) || !after.Equals(bounds) || !OwnsLiving(owner)) {
+                        if (screenshot && hwnd == front) reason = "geometryChanged";
+                        continue;
+                    }
+                    string entry = Window.Describe(pid, title.ToString(), bounds);
+                    windows.Add(entry);
+                    if (hwnd == front) { foreground = entry; image = frame; }
+                }
+                if (windows.Count == 32) break;
+            }
+            if (ActiveProcesses == 0 || console != Window.ConsoleSession()) return empty;
+            if (front != Window.GetForegroundWindow()) {
+                foreground = image = null;
+                if (screenshot) reason = "foregroundChanged";
+            }
+            return Window.View(foreground, windows, image, reason);
+        }
+
+        bool OwnsLiving(SafeFileHandle owner)
+        {
+            bool member;
+            return !owner.IsInvalid && IsProcessInJob(owner, job, out member) && member &&
+                Native.WaitForSingleObject(owner, 0) == 258;
+        }
+
         public void Dispose()
         {
             job.Dispose();
             if (process != null) process.Dispose();
+        }
+
+        private static class Window
+        {
+            [StructLayout(LayoutKind.Sequential)]
+            internal struct Rect { internal int Left, Top, Right, Bottom; }
+            [StructLayout(LayoutKind.Sequential)]
+            struct Point { internal int X, Y; }
+            internal delegate bool Visitor(IntPtr hwnd, IntPtr state);
+            [DllImport("kernel32", EntryPoint="WTSGetActiveConsoleSessionId")]
+            internal static extern int ConsoleSession();
+            [DllImport("kernel32")] internal static extern bool ProcessIdToSessionId(int pid, out int session);
+            [DllImport("user32")] internal static extern bool EnumWindows(Visitor visit, IntPtr state);
+            [DllImport("user32")] static extern bool EnumChildWindows(IntPtr parent, Visitor visit, IntPtr state);
+            [DllImport("user32")] internal static extern IntPtr GetForegroundWindow();
+            [DllImport("user32")] internal static extern int GetWindowThreadProcessId(IntPtr hwnd, out int pid);
+            [DllImport("user32")] internal static extern bool IsWindowVisible(IntPtr hwnd);
+            [DllImport("user32")] internal static extern bool IsIconic(IntPtr hwnd);
+            [DllImport("user32", CharSet=CharSet.Unicode)]
+            internal static extern int GetWindowText(IntPtr hwnd, StringBuilder title, int size);
+            [DllImport("user32")] static extern bool GetWindowRect(IntPtr hwnd, out Rect bounds);
+            [DllImport("user32")] static extern bool GetClientRect(IntPtr hwnd, out Rect bounds);
+            [DllImport("user32")] static extern bool ClientToScreen(IntPtr hwnd, ref Point origin);
+            [DllImport("user32")] static extern int GetWindowLongW(IntPtr hwnd, int index);
+            [DllImport("user32")] static extern bool GetWindowDisplayAffinity(IntPtr hwnd, out int affinity);
+            [DllImport("dwmapi")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int key, out int value, int size);
+            [DllImport("user32")] static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
+            [DllImport("gdi32")] static extern IntPtr CreateBitmap(int width, int height, uint planes, uint bits, IntPtr pixels);
+            [DllImport("gdi32")] static extern bool PatBlt(IntPtr dc, int x, int y, int w, int h, uint operation);
+            [DllImport("gdi32")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+            [DllImport("gdi32")] static extern bool DeleteDC(IntPtr dc);
+            [DllImport("gdi32")] static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int width, int height);
+            [DllImport("gdi32")] static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+            [DllImport("gdi32")] static extern bool DeleteObject(IntPtr obj);
+            [DllImport("gdi32")] static extern int SetStretchBltMode(IntPtr dc, int mode);
+            [DllImport("gdi32")] static extern bool StretchBlt(IntPtr dest, int x, int y, int w, int h,
+                IntPtr source, int sx, int sy, int sw, int sh, int op);
+
+            internal static bool Visible(IntPtr hwnd, int pid, out Rect bounds)
+            {
+                int current, cloaked;
+                return GetWindowRect(hwnd, out bounds) && bounds.Right > bounds.Left && bounds.Bottom > bounds.Top &&
+                    IsWindowVisible(hwnd) && !IsIconic(hwnd) &&
+                    DwmGetWindowAttribute(hwnd, 14, out cloaked, sizeof(int)) == 0 && cloaked == 0 &&
+                    GetWindowThreadProcessId(hwnd, out current) != 0 && current == pid;
+            }
+
+            internal static string View(string foreground, List<string> windows, string image, string reason)
+            {
+                return "{\"foreground\":" + (foreground ?? "null") + ",\"windows\":[" +
+                    String.Join(",", windows) + "],\"screenshot\":" + (image ?? "null") +
+                    ",\"screenshotReason\":" + (reason == null ? "null" : "\"" + reason + "\"") + "}";
+            }
+
+            internal static string Describe(int pid, string title, Rect bounds)
+            {
+                var escaped = new StringBuilder();
+                for (int i=0; i<title.Length; i++) {
+                    char c = title[i];
+                    if (Char.IsSurrogatePair(title, i)) { escaped.Append(c).Append(title[++i]); continue; }
+                    if (Char.IsControl(c) || Char.IsSurrogate(c) || Char.GetUnicodeCategory(c) == UnicodeCategory.Format)
+                        c = ' ';
+                    if (c == '"' || c == '\\') escaped.Append('\\');
+                    escaped.Append(c);
+                }
+                return String.Format(CultureInfo.InvariantCulture,
+                    "{{\"pid\":{0},\"title\":\"{1}\",\"x\":{2},\"y\":{3},\"width\":{4},\"height\":{5}}}",
+                    pid, escaped, bounds.Left, bounds.Top, bounds.Right-bounds.Left, bounds.Bottom-bounds.Top);
+            }
+
+            static bool Capturable(IntPtr hwnd, int pid)
+            {
+                int affinity, current;
+                const int unsafeStyles = 0x80000 | 0x20 | 0x200000; // layered, transparent, no redirection bitmap
+                if (hwnd == IntPtr.Zero || hwnd != GetForegroundWindow() ||
+                    GetWindowThreadProcessId(hwnd, out current) == 0 || current != pid ||
+                    (GetWindowLongW(hwnd, -20) & unsafeStyles) != 0 ||
+                    !GetWindowDisplayAffinity(hwnd, out affinity) || affinity != 0) return false;
+                // An embedded child can be hosted by a different process.
+                bool safe = true;
+                EnumChildWindows(hwnd, delegate(IntPtr child, IntPtr unused) {
+                    int owner;
+                    if (IsWindowVisible(child) &&
+                        (GetWindowThreadProcessId(child, out owner) == 0 || owner != pid)) safe = false;
+                    return safe;
+                }, IntPtr.Zero);
+                return safe;
+            }
+
+            internal static string Capture(IntPtr hwnd, int pid, Rect bounds, out string reason)
+            {
+                reason = "unsafeWindow";
+                if (!Capturable(hwnd, pid)) return null;
+                reason = "geometryChanged";
+                Rect area;
+                var start = new Point();
+                if (!GetClientRect(hwnd, out area) || !ClientToScreen(hwnd, ref start) ||
+                    area.Right <= 0 || area.Bottom <= 0 || start.X < bounds.Left || start.Y < bounds.Top ||
+                    start.X + (long)area.Right > bounds.Right || start.Y + (long)area.Bottom > bounds.Bottom)
+                    return null;
+                if (area.Right > 4096 || area.Bottom > 4096 || (long)area.Right * area.Bottom > 9000000) {
+                    reason = "imageTooLarge";
+                    return null;
+                }
+                double scale = Math.Min(1, Math.Min(1280.0 / area.Right, 720.0 / area.Bottom));
+                int width = Math.Max(1, (int)(area.Right*scale)), height = Math.Max(1, (int)(area.Bottom*scale));
+                // PrintWindow renders this HWND into a private bitmap even when
+                // RDP does not expose a redirected DC. Never copy the screen.
+                reason = "copyFailed";
+                byte[] png = BoundedRender(delegate {
+                    if (!Capturable(hwnd, pid)) return null;
+                    return RenderClient(hwnd, area.Right, area.Bottom, width, height);
+                });
+                if (png == null) return null;
+                reason = "unsafeWindow";
+                if (!Capturable(hwnd, pid)) return null;
+                if (png.Length > 1048576) { reason = "imageTooLarge"; return null; }
+                reason = null;
+                return String.Format(CultureInfo.InvariantCulture,
+                    "{{\"width\":{0},\"height\":{1},\"mimeType\":\"image/png\",\"data\":\"{2}\"}}",
+                    width, height, Convert.ToBase64String(png));
+            }
+
+            // An unresponsive app can block PrintWindow. Limit it to one
+            // background operation per worker. A late frame is never delivered.
+            static int rendering;
+            static byte[] BoundedRender(Func<byte[]> render)
+            {
+                if (Interlocked.CompareExchange(ref rendering, 1, 0) != 0) return null;
+                byte[] result = null;
+                var thread = new Thread(delegate() {
+                    try { result = render(); }
+                    catch (Exception) { result = null; }
+                    finally { Interlocked.Exchange(ref rendering, 0); }
+                });
+                thread.IsBackground = true;
+                try { thread.Start(); }
+                catch { Interlocked.Exchange(ref rendering, 0); throw; }
+                return thread.Join(500) ? result : null;
+            }
+
+            static byte[] RenderClient(IntPtr hwnd, int w, int h, int width, int height)
+            {
+                IntPtr dc = CreateCompatibleDC(IntPtr.Zero);
+                if (dc == IntPtr.Zero) return null;
+                IntPtr client = IntPtr.Zero;
+                try {
+                    client = CreateBitmap(w, h, 1, 32, IntPtr.Zero);
+                    if (client == IntPtr.Zero) return null;
+                    IntPtr previous = SelectObject(dc, client);
+                    if (previous == IntPtr.Zero) return null;
+                    try {
+                        if (!PatBlt(dc, 0, 0, w, h, 0x42)) return null; // BLACKNESS
+                        if (!PrintWindow(hwnd, dc, 3)) return null; // PW_CLIENTONLY | PW_RENDERFULLCONTENT
+                        IntPtr bitmap = Scale(dc, 0, 0, w, h, width, height);
+                        if (bitmap == IntPtr.Zero) return null;
+                        try { return EncodePng(bitmap); }
+                        finally { DeleteObject(bitmap); }
+                    } finally { SelectObject(dc, previous); }
+                } finally {
+                    DeleteDC(dc);
+                    if (client != IntPtr.Zero) DeleteObject(client);
+                }
+            }
+
+            static IntPtr Scale(IntPtr source, int x, int y, int w, int h, int width, int height)
+            {
+                IntPtr dc = CreateCompatibleDC(source);
+                if (dc == IntPtr.Zero) return IntPtr.Zero;
+                IntPtr bitmap = IntPtr.Zero;
+                bool copied = false;
+                try {
+                    bitmap = CreateCompatibleBitmap(source, width, height);
+                    if (bitmap == IntPtr.Zero) return IntPtr.Zero;
+                    IntPtr previous = SelectObject(dc, bitmap);
+                    if (previous == IntPtr.Zero) return IntPtr.Zero;
+                    SetStretchBltMode(dc, 4); // HALFTONE
+                    copied = StretchBlt(dc, 0, 0, width, height, source, x, y, w, h, 0x00CC0020);
+                    SelectObject(dc, previous);
+                    return copied ? bitmap : IntPtr.Zero;
+                } finally {
+                    DeleteDC(dc);
+                    if (!copied && bitmap != IntPtr.Zero) DeleteObject(bitmap);
+                }
+            }
+
+            // System.Drawing forwards to System.Drawing.Common on PowerShell 7.
+            // Resolve only on demand so Add-Type and the Framework build share
+            // the same source without adding SDK or compile-time dependencies.
+            static byte[] EncodePng(IntPtr bitmap)
+            {
+                Type image = Type.GetType("System.Drawing.Image, System.Drawing", true);
+                Type format = Type.GetType("System.Drawing.Imaging.ImageFormat, System.Drawing", true);
+                object png = format.GetProperty("Png").GetValue(null, null);
+                using (var output = new MemoryStream())
+                using (var frame = (IDisposable)image.GetMethod("FromHbitmap", new[] {typeof(IntPtr)})
+                    .Invoke(null, new object[] {bitmap})) {
+                    image.GetMethod("Save", new[] {typeof(Stream), format}).Invoke(frame, new object[] {output, png});
+                    return output.ToArray();
+                }
+            }
         }
     }
 

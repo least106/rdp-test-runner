@@ -39,6 +39,36 @@ $action=$args[0]
 [Console]::Error.WriteLine('private-debug')
 switch ($action) {
     projects { '[]'; exit 0 }
+    observe {
+        $key=$args[1]
+        $shot=($args -join ' ') -ceq "observe $key --screenshot"
+        if (!$shot -and ($args -join ' ') -cne "observe $key") { exit 1 }
+        $window=@{pid=321;title='示例';x=-10;y=20;width=50;height=80;path='private-path'}
+        $o=@{id=$key;observed=$true;session=4;project='demo';suite='smoke';capturedAt='2030-01-01T01:02:03.1234567Z'
+            foreground=$window;windows=@($window);screenshot=$null;worker='private-worker'}
+        if ($shot -or $key.StartsWith('3')) {
+            $o.screenshot=@{mimeType='image/png';width=1;height=1;path='private-image'
+                data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}
+        }
+        switch ($key[0].ToString()) {
+            '1' { $o.id='c'*32 }
+            '2' { $o.foreground=$null; $o.windows=@() }
+            '4' { $o.foreground=$window.Clone(); $o.foreground.pid=444 }
+            '5' { $o.screenshot.width=2 }
+            '6' { $o.screenshot.data='junk!!' }
+            '7' { $o.observed=$false; $o.reason='notRunning' }
+            '8' { $o.screenshot.data=[Convert]::ToBase64String([byte[]]::new(1048577)) }
+            '9' { $o.screenshot.data='A'*128 }
+            'a' { $o.screenshot=$null }
+            'c' { $o.screenshot.mimeType='image/jpeg' }
+            'd' { $o.windows=@($window)*33 }
+            'e' { $window.title='x'*161 }
+            'f' { $o.session=0 }
+        }
+        ConvertTo-Json -InputObject $o -Compress -Depth 6
+        if (!$o.observed) { exit 2 }
+        exit 0
+    }
     queue {
         '{"count":1,"paused":false,"blockingApps":["private-app"],"items":[{"mode":"review","position":1,"id":"private-offer","project":"private-project","state":"running"}]}'
         exit 0
@@ -89,13 +119,17 @@ switch ($action) {
     Send-McpTestMessage $server $init
     $reply = Read-McpTestReply $server
     Assert-Mcp ($reply.result.protocolVersion -ceq '2025-11-25') 'Failed version negotiation.'
-    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.10') 'Stale MCP package version.'
+    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.11') 'Stale MCP package version.'
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/list","id":1}' -32600
     Send-McpTestMessage $server @{jsonrpc='2.0';method='notifications/initialized'}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/list';id=2}
     $tools = (Read-McpTestReply $server).result.tools
-    Assert-Mcp ($tools.Count -eq 7 -and !($tools | Where-Object { $_.inputSchema.additionalProperties -ne $false }) -and
+    Assert-Mcp ($tools.Count -eq 8 -and !($tools | Where-Object { $_.inputSchema.additionalProperties -ne $false }) -and
         ($tools | Where-Object { $_.annotations.destructiveHint }).Count -eq 2) 'Check tool schemas.'
+    $watch = $tools | Where-Object name -CEQ rdp_observe
+    Assert-Mcp ($watch.annotations.readOnlyHint -and $watch.inputSchema.properties.screenshot.type -ceq 'boolean' -and
+        $watch.inputSchema.properties.screenshot.default -is [bool] -and !$watch.inputSchema.properties.screenshot.default -and
+        ($watch.inputSchema.required -join ' ') -ceq 'jobId') 'Unsafe observation schema.'
     'PASS framing, malformed input recovery, lifecycle, version negotiation, names and hints'
 
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"invoke","id":4}' -32601
@@ -116,6 +150,11 @@ switch ($action) {
     foreach ($n in $null,0,46,'1',1.5,$true) {
         $r=Invoke-McpTestTool $server rdp_wait @{jobId=$id;waitSeconds=$n}
         Assert-Mcp $r.isError 'Invalid wait accepted.'
+    }
+    foreach ($bad in @(@{},@{jobId='0'*32},@{jobId=$id;session=7},@{jobId=$id;pid=1},@{jobId=$id;path='capture.png'},
+        @{jobId=$id;screenshot='false'},@{jobId=$id;screenshot=1},@{jobId=$id;screenshot=$null})) {
+        $r=Invoke-McpTestTool $server rdp_observe $bad
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidArguments') 'Invalid observation accepted.'
     }
     Assert-Mcp (!(Get-ChildItem -LiteralPath $lab -Filter '*.called')) 'CLI ran for an invalid call or notification.'
     'PASS no path, session, mode, ID, type or approval overrides and no submission via a notification'
@@ -140,6 +179,31 @@ switch ($action) {
         Assert-Mcp ($r.isError -and ($r|ConvertTo-Json -Depth 10) -notmatch 'private-') 'Invalid receipt or raw CLI error exposed.'
     }
     'PASS guarded runner arguments, redaction, arrays, nonzero job outcomes and receipt identity'
+
+    foreach ($params in @(@{jobId=$id},@{jobId=$id;screenshot=$false})) {
+        $meta = Invoke-McpTestTool $server rdp_observe $params
+        $view = $meta.structuredContent
+        Assert-Mcp (!$meta.isError -and $view.observed -and $view.id -ceq $id -and $view.foreground.title -ceq '示例' -and
+            $view.windows.Count -eq 1 -and $view.windows[0].pid -eq 321 -and $view.windows[0].x -eq -10 -and
+            !$view.screenshot -and $meta.content.Count -eq 1 -and ($meta|ConvertTo-Json -Depth 10) -notmatch 'private-') 'Observation exposed unrelated data.'
+    }
+    $none = Invoke-McpTestTool $server rdp_observe @{jobId=('2'*32)}
+    Assert-Mcp (!$none.isError -and $null -eq $none.structuredContent.foreground -and
+        $none.structuredContent.windows -is [array] -and !$none.structuredContent.windows.Count) 'Empty visible set changed shape.'
+    $shot = Invoke-McpTestTool $server rdp_observe @{jobId=$id;screenshot=$true}
+    Assert-Mcp (!$shot.isError -and $shot.content.Count -eq 2 -and $shot.content[1].type -ceq 'image' -and
+        $shot.content[1].mimeType -ceq 'image/png' -and $shot.content[1].data.StartsWith('iVBOR') -and
+        $shot.structuredContent.screenshot.width -eq 1 -and ($shot.content[0].text|ConvertFrom-Json).screenshot.height -eq 1 -and
+        ($shot.content[0].text + ($shot.structuredContent|ConvertTo-Json -Depth 10)) -notmatch 'iVBOR|private-') 'Expected a single inline PNG with separate metadata.'
+    $refused = Invoke-McpTestTool $server rdp_observe @{jobId=('7'*32);screenshot=$true}
+    Assert-Mcp ($refused.isError -and $refused.structuredContent.reason -ceq 'notRunning' -and
+        ($refused|ConvertTo-Json -Depth 10) -notmatch 'iVBOR|private-|foreground') 'Refusal leaked window data.'
+    foreach ($case in '1','2','3','4','5','6','8','9','a','c','d','e','f') {
+        $invalid = Invoke-McpTestTool $server rdp_observe @{jobId=($case*32);screenshot=($case -ne '3')}
+        Assert-Mcp ($invalid.isError -and $invalid.structuredContent.reason -ceq 'invalidReceipt' -and $invalid.content.Count -eq 1 -and
+            ($invalid|ConvertTo-Json -Depth 10) -notmatch 'private-|iVBOR') "Malformed observation $case accepted or exposed."
+    }
+    'PASS job-bound window metadata, explicit PNG, refusal redaction and rejection of unsolicited or invalid images'
 
     $slow='a'*32
     Send-Call 'wait' rdp_wait @{jobId=$slow;waitSeconds=30}

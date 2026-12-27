@@ -145,7 +145,7 @@ public sealed class McpServer
             }
             version = requested is "2025-06-18" or "2025-03-26" or "2024-11-05" ? requested : "2025-11-25";
             Reply(new { protocolVersion = version, capabilities = new { tools = new { listChanged = false } },
-                        serverInfo = new { name = "rdp-test-runner", version = "0.3.10" } });
+                        serverInfo = new { name = "rdp-test-runner", version = "0.3.11" } });
             return;
         }
         if (!ready || method == "initialize") { Error(id, -32600, "Check initialization sequence."); return; }
@@ -179,9 +179,11 @@ public sealed class McpServer
             {
                 try
                 {
-                    var (data, failed) = await tools.Invoke(name, args["arguments"] as JsonObject ?? new(), call.Stop.Token);
+                    var (data, failed, png) = await tools.Invoke(name, args["arguments"] as JsonObject ?? new(), call.Stop.Token);
+                    var content = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = data.ToJsonString() });
+                    if (png != null) content.Add(new JsonObject { ["type"] = "image", ["mimeType"] = "image/png", ["data"] = png });
                     var result = new JsonObject {
-                        ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = data.ToJsonString() }),
+                        ["content"] = content,
                         ["isError"] = failed
                     };
                     if (version is "2025-11-25" or "2025-06-18") result["structuredContent"] = data;

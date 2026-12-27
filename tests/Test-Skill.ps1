@@ -29,7 +29,13 @@ try {
     $kit = "$root\portable\rdp-test-runner"
     $entry = "$kit\scripts\Invoke-RdpTest.ps1"
     $all = @(Get-ChildItem -LiteralPath "$root\portable" -Recurse -File -Force)
-    Require ($all.Count -eq 45 -and (Test-Path -LiteralPath "$kit\scripts\runner\StartupObservation.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\StartupManager.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\StartupFilter.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\Set-PicPickStartup.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Restore-PicPickStartup.cmd") -and (Test-Path -LiteralPath "$kit\scripts\runner\PicPickStartup.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\Get-StartupDiagnostics.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Viewer.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\Set-DesktopIdle.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Dispatch.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\Launch.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\Queue.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Set-AutoApproval.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\Install-Runner.ps1") -and (Test-Path -LiteralPath "$kit\scripts\runner\ExitReview.cs") -and (Test-Path -LiteralPath "$kit\scripts\runner\ProcessActivity.cs")) 'Unexpected kit contents.'
+    Require ($all.Count -eq 46) 'Unexpected kit size.'
+    foreach ($file in 'StartupObservation.cs','StartupManager.cs','StartupFilter.cs','Set-PicPickStartup.ps1',
+        'Restore-PicPickStartup.cmd','PicPickStartup.cs','Get-StartupDiagnostics.ps1','Viewer.cs','Set-DesktopIdle.ps1',
+        'Dispatch.cs','Launch.cs','Queue.ps1','Set-AutoApproval.ps1','Install-Runner.ps1','ExitReview.cs',
+        'ProcessActivity.cs','Observation.cs') {
+        Require (Test-Path -LiteralPath "$kit\scripts\runner\$file" -PathType Leaf) "Missing runner file $file."
+    }
     foreach ($script in 'Start-RdpMcp.ps1','McpServer.cs','McpTools.cs') {
         Require (Test-Path -LiteralPath "$kit\scripts\$script" -PathType Leaf) "Missing MCP file $script."
     }
@@ -71,6 +77,12 @@ exit 0
         @('-Action','stop','-JobId',('a'*32),'-SessionId','7'),
         @('-Action','stop','-JobId',('a'*32),'-Pid','24'),
         @('-Action','status'),
+        @('-Action','status','-JobId',('a'*32),'-Screenshot'),
+        @('-Action','observe'),
+        @('-Action','observe','-JobId',('0'*32)),
+        @('-Action','observe','-JobId',('a'*32),'-SessionId','7'),
+        @('-Action','observe','-JobId',('a'*32),'-WaitSeconds','10'),
+        @('-Action','observe','-JobId',('a'*32),'-ExistingOnly'),
         @('-Action','wait'),
         @('-Action','wait','-JobId','..\other'),
         @('-Action','wait','-JobId',('A'*32)),
@@ -166,6 +178,15 @@ exit 0
     Require ($detail -like '*Update the runner to v0.2.20*') 'Missing helper accepted.'
     $helper="$runner\RdpCleanup.exe"
     . "$kit\scripts\runner\AutoDesktop.ps1"
+    $observe=@('-Action','observe','-JobId',$id)
+    $detail=Call-Entry $observe 1
+    Require ($detail -like '*Update the runner to v0.3.11*') 'Missing observation support accepted.'
+    New-RdpCoreBinary "$runner\RdpCore.dll"
+    $reply=Call-Entry $observe 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "observe $id") 'Default observation requested a screenshot.'
+    $reply=Call-Entry ($observe+@('-Screenshot')) 0 | ConvertFrom-Json
+    Require (($reply.tokens -join ' ') -ceq "observe $id --screenshot") 'Lost explicit screenshot request.'
+    'PASS observation uses only the original ID with optional screenshot and requires a compatible runner'
     New-RdpFrameworkImage $helper @('[assembly:System.Reflection.AssemblyVersion("0.2.19.0")] public class OldReview { public static void Main() {} }')
     $detail=Call-Entry $confirmArgs 1
     Require ($detail -like '*Update the runner to v0.2.20*') 'An old helper was accepted.'

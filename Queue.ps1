@@ -241,8 +241,13 @@ function New-RdpTurn($Identity,$Id,$Kind,$Project,$Suite,$Turns) {
         owner=(Get-RdpQueueOwner ([Diagnostics.Process]::GetCurrentProcess()))}
 }
 
-function Test-RdpDispatchAvailable($Config,$Task) {
-    [RdpTest.Scheduler]::Available((Test-RdpTaskBusy $Task), $Config.sharedLockFile)
+function Test-RdpDispatchAvailable($Config,$Task,$Timing) {
+    $busy=Test-RdpTaskBusy $Task
+    $available=[RdpTest.Scheduler]::Available($busy, $Config.sharedLockFile)
+    if ($Timing -and !$available) {
+        if ($busy) { $Timing.taskBusyChecks++ } else { $Timing.sharedLockBusyChecks++ }
+    }
+    return $available
 }
 
 # The viewer used by a managed test must close on its own idle policy.
@@ -255,10 +260,14 @@ function Test-RdpUpdateViewer($Config,$Identity) {
 }
 
 function Invoke-RdpQueuePump($Config,$Identity,$Inbox,$Task,$Join) {
-    $context=@{}
+    $context=@{pumpAt=[DateTimeOffset]::UtcNow.ToString('o');cycle=[Diagnostics.Stopwatch]::new()}
     $localId=if ($Join) { $Join.id } else { '' }
     [RdpTest.Scheduler]::Pump($Inbox,$Identity.Session,$localId,
-        { $context.gate=Enter-RdpLifecycle },
+        {
+            $context.cycle.Restart()
+            $context.gate=Enter-RdpLifecycle
+            $context.gateWaitMs=$context.cycle.ElapsedMilliseconds
+        },
         { Exit-RdpLifecycle $context.gate },
         {
             $queue=@(Get-RdpTurns $Config $Identity $Inbox)
@@ -289,13 +298,29 @@ function Invoke-RdpQueuePump($Config,$Identity,$Inbox,$Task,$Join) {
             $context.rows=$queue
             return ,([RdpTest.Ticket[]]@($queue | ForEach-Object { $_.queueTicket }))
         },
-        { !$context.viewer -and (Test-RdpDispatchAvailable $Config $Task) },
+        {
+            if ($context.viewer) { return $false }
+            if ($localId) { return Test-RdpDispatchAvailable $Config $Task }
+            # Only the head reaches this callback. Keep counters across retries,
+            # but report the gate and scan of the actual dispatch cycle.
+            if ($context.head -cne $context.rows[0].id) {
+                $context.head=$context.rows[0].id
+                $context.timing=[RdpTest.DispatchTiming]@{pumpAt=$context.pumpAt;headAt=[DateTimeOffset]::UtcNow.ToString('o')}
+            }
+            $timing=$context.timing
+            $timing.gateWaitMs=$context.gateWaitMs
+            $timing.scanMs=$context.cycle.ElapsedMilliseconds-$timing.gateWaitMs
+            $context.cycle.Restart()
+            $available=Test-RdpDispatchAvailable $Config $Task $timing
+            $timing.availabilityMs=$context.cycle.ElapsedMilliseconds
+            return $available
+        },
         {
             param($key)
             $head=$context.rows[0]
             if ($key -cne $head.id) { throw 'Queue head changed.' }
-            Invoke-RdpDispatch $Config $Identity $Inbox $head $Task
-        })
+            Invoke-RdpDispatch $Config $Identity $Inbox $head $Task $context.timing
+        },(Join-Path $Config.stateRoot 'jobs'))
 }
 
 function Enter-RdpLocalTurn($Config,$Identity,[string]$Id,[string]$Kind,[string]$Project,[string]$Suite,[string]$TaskName,
@@ -701,7 +726,10 @@ function Get-RdpQueueStatus($Config,$Identity,$Inbox,$Id,[switch]$Cancel,[ref]$E
     } finally { Exit-RdpLifecycle $gate }
 }
 
-function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task) {
+function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
+    if (!$Timing) { $Timing=[RdpTest.DispatchTiming]::new() }
+    $Timing.validationAt=[DateTimeOffset]::UtcNow.ToString('o')
+    $timer=[Diagnostics.Stopwatch]::StartNew()
     $request=$Turn.request
     $id=$Turn.id
     if ($request.allowCurrent -isnot [bool] -or $request.managed -isnot [bool] -or
@@ -718,16 +746,24 @@ function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task) {
     $live=Get-RdpLiveHost (Get-RdpHostPath $Config $Identity)
     $managed=$null -ne $live -and $live.session -eq $target.Id
     $plan.CheckOwner($target.Account,$request.targetAccount,$managed,$live.token,$request.ownerToken)
+    $Timing.sessionMs=$timer.ElapsedMilliseconds
     if ($request.mode -eq 'run') {
+        $timer.Restart()
         $suite=Resolve-RdpSuite $Config $request.project $request.suite $Identity.UserSid $request.overrides
+        $Timing.snapshotMs=$timer.ElapsedMilliseconds
         if ($suite.Snapshot -cne $request.snapshot) { throw 'The queued snapshot changed.' }
+        $timer.Restart()
         $needs=Get-RdpRequirements $suite
+        $Timing.requirementsMs=$timer.ElapsedMilliseconds
         if ($needs.requiresAdministrator -or ($needs.requiresInteraction -and !$request.interactive)) { throw 'Test requirements changed.' }
         if ($request.requireAutoApproval) {
+            $timer.Restart()
             $check=Get-RdpAutoApproval $Config $request.project $request.suite $Identity.UserSid $suite $needs $request.overrides
+            $Timing.approvalMs=$timer.ElapsedMilliseconds
             if (!$managed -or !$check.approved -or $check.grantId -cne $request.approvalId) { throw 'Queued approval is no longer valid.' }
         }
     }
+    $timer.Restart()
     $receipt=$plan.Publish($Inbox,{
         param($stamp)
         $request.requestedAt=$stamp
@@ -736,11 +772,13 @@ function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task) {
         param($key,$flags,$session,$sid)
         ($Task.RunEx($key,$flags,$session,$sid)).InstanceGuid
     })
+    $Timing.publishMs=$timer.ElapsedMilliseconds
+    $receipt.timing=$Timing
     Write-RdpJson "$Inbox\$id.dispatch.json" $receipt
 }
 
-function Invoke-RdpDispatch($Config,$Identity,$Inbox,$Turn,$Task) {
-    try { Publish-RdpTurn $Config $Identity $Inbox $Turn $Task }
+function Invoke-RdpDispatch($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
+    try { Publish-RdpTurn $Config $Identity $Inbox $Turn $Task $Timing }
     catch {
         if ([IO.File]::Exists("$Inbox\$($Turn.id).json")) { throw }
         Stop-RdpTurn $Inbox $Turn 'dispatchRejected' $_.Exception.Message

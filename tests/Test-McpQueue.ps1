@@ -7,6 +7,12 @@ $root=Split-Path $PSScriptRoot -Parent
 . "$PSScriptRoot\McpTestClient.ps1"
 
 function Assert-McpQueue($Condition,[string]$Message) { if (!$Condition) { throw $Message } }
+function Assert-NoObservation($Server,[string]$Id) {
+    $r=Invoke-McpTestTool $Server rdp_observe @{jobId=$Id;screenshot=$true}
+    Assert-McpQueue ($r.isError -and $r.content.Count -eq 1 -and $r.structuredContent.id -ceq $Id -and
+        $r.structuredContent.observed -eq $false -and $r.structuredContent.reason -ceq 'notRunning' -and
+        !$r.structuredContent.windows -and !$r.structuredContent.screenshot) 'An inactive job exposed an observation.'
+}
 $token=[guid]::NewGuid().ToString('N')
 $parent=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 $leaf="rdp-mcp-$token"
@@ -96,6 +102,7 @@ function Get-RdpTask {
         Assert-McpQueue ($reply.id -ceq 'race' -and !$reply.result.isError -and $job.id -ceq $id -and $job.state -ceq 'queued') 'Duplicate request failed.'
     }
     $owner=(Read-RdpJson "$inbox\$id.turn.json").owner
+    Assert-NoObservation $two $id
     $conflict=Invoke-McpTestTool $two rdp_submit @{project='example';suite='second';requestId=$id}
     $queue=(Invoke-McpTestTool $one rdp_queue).structuredContent
     Assert-McpQueue ($conflict.isError -and $conflict.structuredContent.reason -ceq 'requestConflict' -and
@@ -131,6 +138,9 @@ function Get-RdpTask {
     $again=(Invoke-McpTestTool $two rdp_status @{jobId=$other}).structuredContent
     Assert-McpQueue ($again.state -ceq 'cancelled' -and $again.id -ceq $other) 'Cancelled job was revived.'
     'PASS client disconnect preserves the queue and dispatch rechecks the grant'
+    Assert-NoObservation $two $id
+    Assert-NoObservation $two $other
+    'PASS queued, completed and cancelled jobs cannot return a screenshot or affect dispatch'
     Assert-McpQueue (([IO.File]::ReadAllLines("$lab\dispatch.log") -join ',') -ceq $id) 'Expected one dispatch for the original request only.'
     'PASS shared terminal result, retry after completion and exactly one dispatch'
 } finally {

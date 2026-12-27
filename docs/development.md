@@ -10,6 +10,7 @@
 | `Update-Runner.ps1` | 通过原有 refresh 票据进入本机队列，备份、替换、自检和回滚。更新路径和命令只在更新进程内使用 |
 | `Queue.cs` | 排序、存活检查、超时、暂停、保留队列位置、退出优先级和耗时分布 |
 | `Dispatch.cs` | 跨进程互斥、唤醒、队首派发、调度回执 |
+| `Observation.cs`、`JobProcess.cs` | 按任务建立临时管道，校验进程归属，按需读取测试窗口和前台客户区 |
 | `Queue.ps1`、`Session.ps1` | 原调用接口、磁盘格式、项目权限复核和系统调用 |
 | `ExitChoices.ps1` | 一次性退出选择、跨对话提醒和送达确认 |
 | `AutoDesktop.ps1`、`WorkerSupport.ps1` | 连接生命周期、工作进程和产物验证 |
@@ -62,7 +63,11 @@ foreach ($name in 'Core','Estimates','LegacyTiming','Queue','Worker','Launch','E
 
 `Test-ReviewRecovery.ps1` 在临时目录并发运行两个独立 CLI 客户端，核对领取、送达、中断接管及超时后的新选择。模拟调度器拦截派发，不连接真实桌面或请求 UAC。
 
+在 PowerShell 7.6 及以上的 7.x 版本运行 `tests/Test-Observation.ps1` 和 `tests/Test-WindowCapture.ps1`，检查临时管道、授权撤销、进程归属和图像边界。真实验收须在受管测试桌面进行，检查同一任务的窗口、单次截图以及终态拒绝。
+
 `Test-Queue.ps1 -FullGrace` 另测完整的 60 秒等待期。分别运行 `Test-ExitReview.ps1 -SlowDispatch` 和 `Test-ExitReview.ps1 -SlowPreparation`，用真实文件锁模拟约 30 秒接单和 24 秒校验。两项都不请求提升权限。
+
+排查相邻任务交接时，分别计算上一项 `finished` 到下一项 `requestedAt` 的间隔、下一项 `requestedAt` 到 `started` 的执行器启动耗时。排队派发的 `<id>.dispatch.json` 在 `timing` 下记录队首时间、忙碌次数、最终一轮锁等待、队列扫描、会话和快照复核等耗时。计数可能跨多轮，不能把一次扫描的毫秒数当作全部等待时间。
 
 ## 独立 RDP 验证
 

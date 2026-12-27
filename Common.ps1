@@ -6,7 +6,7 @@ function Get-RdpRunnerFiles {
     'Set-ConsoleStartup.ps1','Set-AutoApproval.ps1','Set-DesktopIdle.ps1','Restore-ConsoleStartup.cmd',
     'StartupManager.cs','StartupFilter.cs','StartupStore.cs','StartupPolicy.cs','StartupObservation.cs','Restore-Startup.cmd',
     'Set-PicPickStartup.ps1','PicPickStartup.cs','Restore-PicPickStartup.cmd','Get-StartupDiagnostics.ps1',
-    'Worker.ps1','WorkerSupport.ps1','JobProcess.cs','ProcessActivity.cs','Launch.cs','ExitReview.cs',
+    'Worker.ps1','WorkerSupport.ps1','JobProcess.cs','Observation.cs','ProcessActivity.cs','Launch.cs','ExitReview.cs',
     'Queue.ps1','ExitChoices.ps1','rdp-test.ps1','Register-Project.ps1','Remove-RunnerTask.ps1','probe\Test-Desktop.ps1'
 }
 
@@ -880,6 +880,26 @@ function Assert-RdpRecordBinding($Record, $Request, [string]$SubmitterSid) {
         $Record.approvalId -cne $Request.approvalId) {
         throw "Result binding mismatch for $($Request.id)."
     }
+}
+
+function Test-RdpObservationScope($Request,$Record,[string]$Sid,[int]$Origin) {
+    # Disallow probes, legacy and interactive jobs even in the same session.
+    return ($PSVersionTable.PSEdition -ceq 'Core' -and $Request.mode -ceq 'run' -and
+        $Request.originSessionId -eq $Origin -and $Origin -gt 0 -and
+        $Request.targetSessionId -gt 0 -and $Request.targetSessionId -ne $Origin -and
+        $Request.targetUserSid -ceq $Sid -and $Record.submitterSid -ceq $Sid -and
+        $Request.allowCurrent -is [bool] -and !$Request.allowCurrent -and
+        $Request.managed -is [bool] -and $Request.managed -and
+        $Request.ownerToken -cmatch '\A[0-9a-f]{32}\z' -and
+        $Request.requireAutoApproval -is [bool] -and $Request.requireAutoApproval -and
+        $Request.approvalId -cmatch '\A[0-9a-f]{32}\z' -and
+        $Request.interactive -is [bool] -and !$Request.interactive -and
+        $Record.autoApproved -is [bool] -and $Record.autoApproved -and $Record.managed -and
+        !$Record.interactive -and $Record.protocol -eq 2 -and $Record.inputDesktop -ieq 'Default')
+}
+
+function Initialize-RdpObservation {
+    if (!('RdpTest.Observation' -as [type])) { Add-Type -Path "$PSScriptRoot\Observation.cs" -ErrorAction Stop }
 }
 
 function Test-RdpInstanceRunning($Config, [guid]$Instance) {

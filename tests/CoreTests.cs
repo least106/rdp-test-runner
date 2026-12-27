@@ -257,6 +257,24 @@ internal static class CoreTests {
         File.Delete(path+".turn.json");
     }
 
+    static void ResultNotifications(string inbox) {
+        var jobs = Path.Combine(inbox, "jobs");
+        var first = Directory.CreateDirectory(Path.Combine(jobs, Job)).FullName;
+        var next = Directory.CreateDirectory(Path.Combine(jobs, Next)).FullName;
+        File.WriteAllText(Path.Combine(first, "result.json"), "");
+        using (var changes = new QueueChanges(inbox)) {
+            changes.WatchResult(jobs, Job);
+            Check(changes.Wait(0), "a result published before subscription wakes the waiting coordinator");
+            changes.WatchResult(jobs, Next);
+            File.Delete(Path.Combine(first, "result.json"));
+            File.WriteAllText(Path.Combine(next, "pending.tmp"), "");
+            File.WriteAllText(Path.Combine(next, "activity.json"), "");
+            Check(!changes.Wait(100), "a previous job and activity updates do not wake the current result watch");
+            File.Move(Path.Combine(next, "pending.tmp"), Path.Combine(next, "result.json"));
+            Check(changes.Wait(2500), "atomic result publication wakes the coordinator outside its mutex");
+        }
+    }
+
     static int Main() {
         try {
             Sessions();
@@ -265,6 +283,7 @@ internal static class CoreTests {
             QueueOverheads();
             Urgency();
             Persistence(Environment.CurrentDirectory);
+            ResultNotifications(Environment.CurrentDirectory);
             return 0;
         } catch (Exception error) { Console.Error.WriteLine(error); return 1; }
     }

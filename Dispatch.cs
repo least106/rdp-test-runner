@@ -6,8 +6,17 @@ namespace RdpTest {
 
     public delegate string RunTask(string id, int flags, int session, string sid);
 
+    // Local diagnostics only. None of these values are authorization evidence
+    // or inputs to the queue, and only delayed dispatches have pump/head times.
+    public sealed class DispatchTiming {
+        public string pumpAt, headAt, validationAt;
+        public int taskBusyChecks, sharedLockBusyChecks;
+        public long gateWaitMs, scanMs, availabilityMs, sessionMs, snapshotMs, requirementsMs, approvalMs, publishMs;
+    }
+
     public sealed class DispatchReceipt {
         public string time, instance, error;
+        public DispatchTiming timing;
     }
 
     public sealed class DispatchRequest {
@@ -80,17 +89,19 @@ namespace RdpTest {
         // switch threads or wait for IO notifications while holding a mutex.
         public static void Pump(string inbox, int origin, string localId,
                                 Action enter, Action leave, Func<Ticket[]> refresh,
-                                Func<bool> available, Action<string> dispatch) {
+                                Func<bool> available, Action<string> dispatch, string jobs = null) {
             bool local = !String.IsNullOrEmpty(localId);
             var clock = Stopwatch.StartNew();
             using (var process = Process.GetCurrentProcess())
             using (var changes = new QueueChanges(inbox)) {
                 int pid = process.Id;
                 long started = process.StartTime.ToUniversalTime().Ticks;
+                string running = null;
+                int quickChecks = 0;
                 while (true) {
                     if (local && clock.Elapsed >= QueueStore.Timeout)
                         throw new TimeoutException("Queue timeout before dispatch: " + localId);
-                    bool slow;
+                    int delay;
                     enter();
                     try {
                         var turns = refresh();
@@ -109,9 +120,20 @@ namespace RdpTest {
                             dispatch(next.Id);
                             continue;
                         }
-                        slow = QueueStore.Paused(inbox) || turns[0].Blocked;
+                        var head = turns[0];
+                        // A published result usually precedes Task Scheduler releasing
+                        // its instance by a few milliseconds. Only shorten the first
+                        // two retries after handoff; never skip either availability check.
+                        if (running != null && head.Id != running) quickChecks = 2;
+                        running = head.Published && !head.Completed ? head.Id : null;
+                        delay = QueueStore.Paused(inbox) || head.Blocked ? 1000 : 350;
+                        if (head.Id == next.Id && delay == 350 && quickChecks > 0) {
+                            quickChecks--;
+                            delay = 50;
+                        } else quickChecks = 0;
                     } finally { leave(); }
-                    changes.Wait(slow ? 1000 : 350);
+                    changes.WatchResult(jobs, running);
+                    changes.Wait(delay);
                 }
             }
         }
@@ -177,23 +199,53 @@ namespace RdpTest {
 
     internal sealed class QueueChanges : IDisposable {
         readonly AutoResetEvent changed = new AutoResetEvent(false);
-        FileSystemWatcher watcher;
+        FileSystemWatcher watcher, result;
 
         internal QueueChanges(string inbox) {
+            watcher = Watch(inbox, "*");
+        }
+        FileSystemWatcher Watch(string directory, string filter) {
+            FileSystemWatcher active = null;
             try {
-                watcher = new FileSystemWatcher(inbox) { NotifyFilter = NotifyFilters.FileName };
-                watcher.Created += Wake;
-                watcher.Deleted += Wake;
-                watcher.Renamed += Wake;
-                watcher.EnableRaisingEvents = true;
-            } catch (IOException) { Disable(); }
-              catch (UnauthorizedAccessException) { Disable(); }
+                active = new FileSystemWatcher(directory, filter) { NotifyFilter = NotifyFilters.FileName };
+                active.Created += Wake;
+                active.Deleted += Wake;
+                active.Renamed += Wake;
+                active.EnableRaisingEvents = true;
+                return active;
+            } catch (IOException) { }
+              catch (UnauthorizedAccessException) { }
+              catch (ArgumentException) { } // A job directory can disappear during setup.
+            if (active != null) active.Dispose();
+            return null;
+        }
+        // The worker publishes outside the inbox. Watch just the running head's
+        // terminal filename, not its logs, activity or other projects' output.
+        // This is only a wakeup hint. Reconcile under the gate remains authoritative.
+        internal void WatchResult(string jobs, string id) {
+            string path = !String.IsNullOrEmpty(jobs) && QueueStore.ValidId(id) ? Path.Combine(jobs, id) : null;
+            if (result != null) {
+                if (result.Path == path) return;
+                result.Dispose();
+                result = null;
+            }
+            if (path == null || !Directory.Exists(path)) return;
+            try {
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return;
+            } catch (IOException) { return; }
+              catch (UnauthorizedAccessException) { return; }
+            result = Watch(path, "result.json");
+            // Close the scan-to-subscription race, even after an atomic rename.
+            if (File.Exists(Path.Combine(path, "result.json"))) changed.Set();
         }
         void Wake(object sender, FileSystemEventArgs args) {
             try { changed.Set(); } catch (ObjectDisposedException) { }
         }
-        void Disable() { if (watcher != null) watcher.Dispose(); watcher = null; }
-        public void Wait(int milliseconds) { changed.WaitOne(milliseconds); }
-        public void Dispose() { Disable(); changed.Dispose(); }
+        internal bool Wait(int milliseconds) { return changed.WaitOne(milliseconds); }
+        public void Dispose() {
+            if (result != null) result.Dispose();
+            if (watcher != null) watcher.Dispose();
+            changed.Dispose();
+        }
     }
 }

@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumeQueue','allowHandoff','run','resume','status','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumeQueue','allowHandoff','run','resume','status','observe','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
     [string]$InstallRoot = $env:RDP_TEST_RUNNER_HOME,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Project,
     [ValidateNotNullOrEmpty()][string]$Manifest,
@@ -11,6 +11,7 @@ param(
     [ValidateNotNullOrEmpty()][string]$NeededBy,
     [switch]$ExistingOnly,
     [switch]$RequireAutoApproval,
+    [switch]$Screenshot,
     [ValidateNotNullOrEmpty()][string]$HighLoadApps,
     [switch]$PromptForCleanup,
     [string]$ConfirmCleanup,
@@ -122,10 +123,14 @@ try {
         $options += @('--project',$selector,'--suite',$Suite)
     } elseif ($Project -or $Manifest -or $Suite) { throw 'Project and suite options require inspect, refresh or run.' }
 
-    if ($Action -in 'status','wait','cancel','stop','review','claim','delivered','resume','allowHandoff','prepareLaunch','launch') {
+    if ($Action -in 'status','observe','wait','cancel','stop','review','claim','delivered','resume','allowHandoff','prepareLaunch','launch') {
         if ($JobId -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Specify a canonical -JobId.' }
         $options += $JobId
-    } elseif ($JobId) { throw 'Job ID requires status, wait, cancel, stop, review, claim, delivered, resume, launch, prepareLaunch or allowHandoff.' }
+    } elseif ($JobId) { throw 'Job ID requires status, observe, wait, cancel, stop, review, claim, delivered, resume, launch, prepareLaunch or allowHandoff.' }
+    if ($Action -eq 'observe') {
+        if ($JobId -ceq ('0'*32)) { throw 'Observe requires a non-empty job ID.' }
+        if ($Screenshot) { $options += '--screenshot' }
+    } elseif ($PSBoundParameters.ContainsKey('Screenshot')) { throw '-Screenshot requires -Action observe.' }
     if ($Impact -or $NeededBy) {
         if ($Action -notin 'run','probe','resume','status') { throw 'Timing hints require run, probe, resume or status.' }
         if ($Impact) { $options+=@('--impact',$Impact.ToLowerInvariant()) }
@@ -243,6 +248,14 @@ try {
         $InstallRoot = Join-Path $PSScriptRoot 'runner'
     } elseif ($InstallRoot -notmatch '^[A-Za-z]:[\\/]' -or ![IO.File]::Exists((Join-Path $InstallRoot 'runner.json'))) {
         throw 'No configured local runner. Check -InstallRoot or RDP_TEST_RUNNER_HOME and references/setup.md.'
+    }
+    if ($Action -eq 'observe') {
+        $core = Join-Path $InstallRoot 'RdpCore.dll'
+        if (![IO.File]::Exists($core) -or [Reflection.AssemblyName]::GetAssemblyName($core).Version -lt [version]'0.3.11.0') {
+            throw 'Update the runner to v0.3.11 or later to observe a running job.'
+        }
+        # A hidden pwsh can default to an OEM code page. MCP reads the pipe as UTF-8.
+        if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
     }
     # Never direct a chat-only workflow at an installation with a desktop preview.
     if ($LaunchPaths -or $HighLoadApps -or $Action -in 'pause','resumeQueue','allowHandoff','resources' -or $CleanupPaths -or $ConfirmCleanup -or $PromptForCleanup -or $Action -in 'review','claim','recover','delivered' -or $Until -eq 'reminder') {

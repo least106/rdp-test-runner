@@ -254,6 +254,26 @@ function Update-RdpActivity($Context,$Process,[switch]$Publish,[switch]$Scan) {
     }
 }
 
+function Invoke-RdpObservation($Channel,$Context,$Process,[int]$Command) {
+    # This runs only on demand, between the usual live checks. Do not let a
+    # disconnected reader or a failed screen query change the job's result.
+    $copy = $Context.PSObject.Copy()
+    $copy.Result = @{}
+    try {
+        Assert-RdpAutoApproval $copy
+        $null = Assert-RdpRunReady $copy
+        if ($Process.get_RootExited()) { throw 'Test ended.' }
+        $stamp = [DateTime]::UtcNow.ToString('o')
+        $view = $Process.Observe($Command -eq 1)
+        $null = Assert-RdpRunReady $copy
+        Assert-RdpAutoApproval $copy
+        if ($Process.get_RootExited()) { throw 'Test ended.' }
+        $Channel.Reply('{"capturedAt":"' + $stamp + '","view":' + $view + '}')
+    } catch {
+        $Channel.Reply('{}')
+    }
+}
+
 function Invoke-RdpJobProcess {
     param($Context, [string]$Program, [string[]]$Arguments, [string]$WorkingDirectory,
         [hashtable]$Environment, [string]$Output, [string]$LogDirectory, [string]$ExitCodeField)
@@ -284,7 +304,7 @@ function Invoke-RdpJobProcess {
         } else { $Context.Result.reason = 'processSetupFailed' }
         throw
     }
-    $launchGate=$null
+    $launchGate=$observer=$null
     $Context.Result.stage = if ($ExitCodeField -eq 'probeExitCode') { 'probe' } else { 'test' }
     try {
         if ($isTest) {
@@ -300,6 +320,12 @@ function Invoke-RdpJobProcess {
                 [IO.File]::Open($launchGate,'CreateNew','Write','None').Dispose()
             }
             Update-RdpActivity $Context $process -Publish
+            if (Test-RdpObservationScope $Context.Request $Context.Result $Context.Identity.UserSid $Context.Request.originSessionId) {
+                try {
+                    Initialize-RdpObservation
+                    $observer = [RdpTest.Observation]::new($Context.JobId,$Context.Request.originSessionId)
+                } catch { $Context.Result.activity.observationError='observationUnavailable' }
+            }
         }
         $nextScan = 0
         $unavailable = $null
@@ -324,6 +350,16 @@ function Invoke-RdpJobProcess {
                 $scan = $Context.Clock.ElapsedMilliseconds -ge $nextScan
                 Update-RdpActivity $Context $process -Scan:$scan
                 if ($scan) { $nextScan = $Context.Clock.ElapsedMilliseconds + 750 }
+                if ($observer) {
+                    try {
+                        $command = $observer.Poll()
+                        if ($command -ge 0) { Invoke-RdpObservation $observer $Context $process $command }
+                    } catch {
+                        $Context.Result.activity.observationError='observationUnavailable'
+                        $observer.Dispose()
+                        $observer=$null
+                    }
+                }
             }
             $remaining = ($Context.Seconds * 1000) - $Context.Clock.ElapsedMilliseconds
             Start-Sleep -Milliseconds ([Math]::Max(1L, [Math]::Min(150L, $remaining)))
@@ -345,7 +381,10 @@ function Invoke-RdpJobProcess {
                 catch { $Context.Result.activity.observationError='launchGateUnavailable' }
             }
             if ($isTest) { Update-RdpActivity $Context $process -Publish -Scan }
-        } finally { $process.Dispose() }
+        } finally {
+            try { if ($observer) { $observer.Dispose() } }
+            finally { $process.Dispose() }
+        }
     }
 }
 

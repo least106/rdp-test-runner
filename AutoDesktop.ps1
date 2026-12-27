@@ -69,8 +69,13 @@ function New-RdpStartupTools([string]$Destination) {
 
 function New-RdpCoreBinary([string]$Destination) {
     . "$PSScriptRoot\Session.ps1"
-    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.10.0")]'
-    New-RdpFrameworkImage -Destination $Destination -Sources (@($stamp) + @(Get-RdpCoreSources) + @([IO.File]::ReadAllText("$PSScriptRoot\DesktopHost.cs"))) -Target library
+    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.11.0")]'
+    # Both dispatch and the worker inspect the executable. Compile this once,
+    # outside the queue lock, rather than invoking Add-Type for each job.
+    $extra = foreach ($file in 'DesktopHost.cs','JobProcess.cs','Observation.cs') {
+        [IO.File]::ReadAllText("$PSScriptRoot\$file")
+    }
+    New-RdpFrameworkImage -Destination $Destination -Sources (@($stamp) + @(Get-RdpCoreSources) + @($extra)) -Target library
 }
 
 function New-RdpDesktopBinary([string]$Destination,[switch]$ExitReview,[string]$LaunchPlan) {

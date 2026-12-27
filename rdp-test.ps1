@@ -22,6 +22,50 @@ function Write-RdpReply($Value) {
     return $json
 }
 
+function Get-RdpObservation($Config,$Identity,$Inbox,[string]$Id,[bool]$Screenshot) {
+    $failure = @{id=$Id;observed=$false;reason='notRunning'}
+    $dir = Join-Path $Config.stateRoot "jobs\$Id"
+    # Do not call Get-RdpStatus here: it can reconcile old tickets. No queue
+    # mutex, retrying dispatch or capture from a different desktop.
+    try {
+        if (![IO.File]::Exists("$Inbox\$Id.json") -or ![IO.File]::Exists("$dir\started.json") -or
+            [IO.File]::Exists("$dir\result.json") -or (Test-RdpClaimReleased $dir)) { return $failure }
+        $failure.reason = 'observationNotAllowed'
+        $request = Read-RdpJson "$Inbox\$Id.json"
+        $record = Read-RdpJson "$dir\started.json"
+        Assert-RdpRecordBinding $record $request $Identity.UserSid
+        if ($Identity.Elevated -or $request.id -cne $Id -or $Config.targetSid -cne $Identity.UserSid -or
+            $record.state -cne 'running' -or !(Test-IsolatedInteger $record.workerPid) -or $record.workerPid -le 0 -or
+            !(Test-RdpObservationScope $request $record $Identity.UserSid $Identity.Session)) { return $failure }
+        Initialize-IsolatedTestSessionApi
+        if ($record.session -eq (Get-IsolatedConsoleSessionId)) { return $failure }
+        Initialize-RdpObservation
+        $failure.reason = 'observationUnavailable'
+        $reply = ConvertFrom-RdpJson ([RdpTest.Observation]::Request($Id,$record.workerPid,$record.session,$Screenshot))
+        if ([IO.File]::Exists("$dir\result.json") -or (Test-RdpClaimReleased $dir)) {
+            $failure.reason='notRunning'
+            return $failure
+        }
+        if (!$reply.view -or !$reply.capturedAt -or $reply.view.windows -isnot [array]) { return $failure }
+        if ($Screenshot -and !$reply.view.screenshot) {
+            $failure.reason='screenshotUnavailable'
+            if ($reply.view.screenshotReason -cin 'noTaskForeground','unsafeWindow','geometryChanged',
+                'redirectionUnavailable','copyFailed','imageTooLarge','foregroundChanged') {
+                $failure.detail=$reply.view.screenshotReason
+            }
+            return $failure
+        }
+        $data = [ordered]@{id=$Id;observed=$true;project=$record.project;suite=$record.suite;session=$record.session
+            capturedAt=$reply.capturedAt;foreground=$reply.view.foreground;windows=$reply.view.windows;screenshot=$null}
+        if ($Screenshot) { $data.screenshot=$reply.view.screenshot }
+        return $data
+    } catch {
+        if ($_.Exception.GetBaseException() -is [TimeoutException]) { $failure.reason='observationBusy' }
+        if ([IO.File]::Exists("$dir\result.json")) { $failure.reason='notRunning' }
+        return $failure
+    }
+}
+
 function Add-RdpCleanupStatus($Status,$Request,[switch]$Stop) {
     if (!$Stop -and !$Status.activity.interactive) { return }
     Update-RdpReviewStatus $config $identity $inbox $Status $Request
@@ -109,8 +153,8 @@ try {
         Write-RdpReply @{state='verified';version=[RdpTest.QueueStore].Assembly.GetName().Version.ToString()}
         exit 0
     }
-    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumequeue','allowhandoff','run','resume','status','cancel','stop','review','remind','claim','recover','delivered','drain','preparelaunch','launch') {
-        throw 'Usage: rdp-test sessions | projects | desktop | queue | resources | pause | resumeQueue | allowHandoff ID | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300] [--delivery tracked]] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300] [--delivery tracked]] | prepareLaunch ID --paths PATHS [--foreground-last] | launch ID --paths PATHS --launch-id DIGEST [--foreground-last] | status ID [--impact blocking|background] [--needed-by ISO8601] | cancel ID | stop ID | claim ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac|showConsoleUac [--batch ID]'
+    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumequeue','allowhandoff','run','resume','status','observe','cancel','stop','review','remind','claim','recover','delivered','drain','preparelaunch','launch') {
+        throw 'Usage: rdp-test sessions | projects | desktop | queue | resources | pause | resumeQueue | allowHandoff ID | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300] [--delivery tracked]] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300] [--delivery tracked]] | prepareLaunch ID --paths PATHS [--foreground-last] | launch ID --paths PATHS --launch-id DIGEST [--foreground-last] | observe ID [--screenshot] | status ID [--impact blocking|background] [--needed-by ISO8601] | cancel ID | stop ID | claim ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac|showConsoleUac [--batch ID]'
     }
     $identity = Get-RdpExecutionIdentity
     if ($command -eq 'sessions') {
@@ -150,6 +194,16 @@ try {
         exit 0
     }
     $inbox = Join-Path $config.stateRoot ('inbox\' + $identity.UserSid)
+    if ($command -eq 'observe') {
+        $capture = $args.Count -eq 3 -and $args[2] -ceq '--screenshot'
+        if (($args.Count -ne 2 -and !$capture) -or $args[1] -cnotmatch '\A[0-9a-f]{32}\z' -or $args[1] -ceq ('0'*32)) {
+            throw 'Usage: observe JOB_ID [--screenshot]'
+        }
+        $reply = Get-RdpObservation $config $identity $inbox $args[1] $capture
+        Write-RdpReply $reply
+        if (!$reply.observed) { exit 4 }
+        exit 0
+    }
     if ($command -in 'preparelaunch','launch') {
         $prepare=$command -eq 'preparelaunch'
         $expected=if ($prepare) {4} else {6}

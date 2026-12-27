@@ -160,6 +160,15 @@ function Get-RdpTask {
     Require ($repeat.state -eq 'passed' -and $done.state -eq 'passed' -and ((Get-Content "$lab\order.txt") -join ',') -ceq "$a,$c" -and
         !(Test-Path "$inbox\$b.json") -and (Invoke-TestCli @('queue')).count -eq 0) 'Duplicate execution or cancellation reached worker.'
     'PASS autonomous handoff after all CLI callers exit, skip cancelled tickets, exactly one dispatch'
+    $firstTiming=(Read-RdpJson "$inbox\$a.dispatch.json").timing
+    $lastTiming=(Read-RdpJson "$inbox\$c.dispatch.json").timing
+    Require ($firstTiming.sharedLockBusyChecks -gt 0 -and $firstTiming.taskBusyChecks -eq 0 -and
+        $lastTiming.sharedLockBusyChecks -eq 0 -and $lastTiming.pumpAt -ceq $firstTiming.pumpAt -and
+        [DateTimeOffset]$firstTiming.headAt -le [DateTimeOffset]$firstTiming.validationAt -and
+        [DateTimeOffset]$lastTiming.headAt -ge [DateTimeOffset]$firstTiming.validationAt -and
+        $null -ne $lastTiming.gateWaitMs -and $null -ne $lastTiming.publishMs -and
+        !(Read-RdpJson "$inbox\$c.json").timing) 'Lost or leaked queue timing evidence.'
+    'PASS dispatch timing counts only its own busy checks and stays out of the request'
     . "$lab\Session.ps1"
     . "$lab\AutoDesktop.ps1"
     . "$lab\Queue.ps1"
