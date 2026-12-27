@@ -39,6 +39,8 @@ if ($pending.state -eq 'waitingForUser') {
 
 ## 管理员程序
 
+v0.3.15 起，若工具 A 联动启动应用 B，提交观察用例时用 `-CleanupPaths "$a|$b"` 预登记两份已核实的完整路径，两者都纳入交接保护。预览和启动只传 `-LaunchPaths $a`。预览的 `targets` 只列 A，`cleanupOnly` 列 B。启动助手只运行 A，前台选项也只作用于直接启动项。退出时另行确认原会话内本轮新出现的实例。清单不完整或身份存疑时保留程序，不能凭进程关系扩大权限。
+
 1. 使用同账号的可见专用 RDP，先运行普通权限观察用例。需要额外启动程序时核实路径、签名和用途，预览本轮清单，按[启动说明](../skills/rdp-test-runner/references/setup.md#主桌面启动)让本人确认。全屏程序可选[最后一个窗口取得前台](../skills/rdp-test-runner/references/setup.md#仅让最后一个程序在测试桌面取得前台)。
 2. 结束时核对原任务、程序和 PID。本人选择显示后仍需在 Windows 确认。批量结束只作用于这次列出的实例，可能丢失未保存内容。用途和风险见[一次确认](../skills/rdp-test-runner/references/setup.md#一次确认)。
 3. 无法确认归属时[手动核对](../skills/rdp-test-runner/references/setup.md#手动核对)。未回答、拒绝或过期时保留程序，不重发 UAC。另一个项目正在使用桌面时，按[空闲提醒](../skills/rdp-test-runner/references/setup.md#队列空闲后补问一次)处理。退出结果与测试结果分别记录。

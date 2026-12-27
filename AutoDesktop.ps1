@@ -69,7 +69,7 @@ function New-RdpStartupTools([string]$Destination) {
 
 function New-RdpCoreBinary([string]$Destination) {
     . "$PSScriptRoot\Session.ps1"
-    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.14.0")]'
+    $stamp='[assembly:System.Reflection.AssemblyVersion("0.3.15.0")]'
     # Both dispatch and the worker inspect the executable. Compile this once,
     # outside the queue lock, rather than invoking Add-Type for each job.
     $extra = foreach ($file in 'DesktopHost.cs','JobProcess.cs','Observation.cs') {
@@ -124,6 +124,8 @@ function Get-RdpLaunchPlan($Config,$Identity,$Inbox,[string]$Id,[string]$Paths) 
     if ($started.managed -ne $false -or !$started.interactive -or $started.protocol -ne 2 -or
         $started.userSid -ne $sid -or $started.submitterSid -ne $sid -or $started.originSessionId -ne $origin -or
         $session -eq $origin -or $session -lt 1 -or $activity.session -ne $session -or
+        $request.targetSessionId -ne $session -or $request.targetUserSid -cne $sid -or
+        $request.snapshot -cne $started.snapshot -or
         $activity.id -cne $Id -or $started.id -cne $Id -or $started.workerPid -ne $activity.workerPid) {
         throw 'Unexpected RDP observer binding.'
     }
@@ -132,15 +134,24 @@ function Get-RdpLaunchPlan($Config,$Identity,$Inbox,[string]$Id,[string]$Paths) 
         @($rows | Where-Object { $_.Id -eq $origin -and $_.Protocol -eq 0 }).Count -ne 1 -or
         (Get-RdpInputDesktop) -cne 'Default') { throw 'The original console and visible RDP must both be active.' }
     $bound=Resolve-RdpSuite $Config $request.project $request.suite $sid $request.overrides
-    $targets=@(New-RdpRunTargets $Paths)
+    $cleanup=$started.confirmCleanup.targets
     if ($bound.Snapshot -cne $started.snapshot -or $bound.CleanupTarget -or !$bound.RequiresInteraction -or
         $bound.RequiresAdministrator -or $bound.RegistrationId -cne $started.confirmCleanup.registration -or
         $bound.RegistrationId -cne $request.confirmCleanup.registration -or
-        !(Test-RdpTargetList $targets $started.confirmCleanup.targets) -or
-        !(Test-RdpTargetList $targets $request.confirmCleanup.targets)) { throw 'Launch list or snapshot changed.' }
-    foreach ($item in $targets) {
+        !(Test-RdpTargetList $request.confirmCleanup.targets $cleanup)) { throw 'Cleanup list or snapshot changed.' }
+
+    # Rebuild the complete per-run list, including apps the launcher will not
+    # start. Select only explicitly requested paths in their original order.
+    $all=@(New-RdpRunTargets ($cleanup.path -join '|'))
+    if (!(Test-RdpTargetList $cleanup $all)) { throw 'A registered cleanup executable changed.' }
+    $selected=$Paths.Split('|')
+    $targets=@($all | Where-Object { $_.path -cin $selected })
+    if (!$targets.Count -or ($targets.path -join '|') -cne $Paths) {
+        throw 'Launch paths must be an ordered subset of this run''s cleanup paths.'
+    }
+    foreach ($item in $all) {
         if ($item.image -notin $started.highLoadApps -or $item.image -in $activity.externalProcesses.image) {
-            throw 'All launch targets need handoff protection and must be new to this job.'
+            throw 'All launch and cleanup targets need handoff protection and must be new to this job.'
         }
         foreach ($p in [Diagnostics.Process]::GetProcessesByName([IO.Path]::GetFileNameWithoutExtension($item.image))) {
             try { if ($p.SessionId -eq $session) { throw 'A target already exists on the RDP desktop.' } }
@@ -154,7 +165,7 @@ function Get-RdpLaunchPlan($Config,$Identity,$Inbox,[string]$Id,[string]$Paths) 
         observerTime=([DateTimeOffset]::Parse($activity.rootStartedAt)).UtcTicks
         folder=$folder;inbox=(Get-RdpLocalPath $Inbox -Directory);startHash=(Get-RdpFileDigest "$folder\started.json")
         requestHash=(Get-RdpFileDigest "$prefix.json");registrationFile=$registration;registrationHash=(Get-RdpFileDigest $registration)
-        targets=$targets
+        targets=$targets;cleanupTargets=$all
     }
     return [pscustomobject]$plan
 }
@@ -200,12 +211,13 @@ function Get-RdpFocusResult([int]$Code) {
 function Invoke-RdpLaunch($Config,$Identity,$Inbox,[string]$Id,[string]$Paths,[string]$LaunchId,[switch]$ForegroundLast) {
     $plan=Get-RdpLaunchPlan $Config $Identity $Inbox $Id $Paths
     $plan | Add-Member NoteProperty foregroundLast $ForegroundLast.IsPresent
+    $exitOnly=@($plan.cleanupTargets | Where-Object { $_.path -cnotin $plan.targets.path })
     $prefix=Join-Path $Inbox "$Id.launch"
     if (!$LaunchId) {
         $ticket=[pscustomobject]@{plan=$plan;expires=[DateTime]::UtcNow.AddMinutes(5).Ticks}
         $key=Get-RdpIntent @($ticket)
         Write-RdpJson "$prefix.$key.json" $ticket
-        return [pscustomobject]@{id=$Id;state='awaitingLaunchChoice';session=$plan.session;targets=$plan.targets;foregroundLast=$plan.foregroundLast
+        return [pscustomobject]@{id=$Id;state='awaitingLaunchChoice';session=$plan.session;targets=$plan.targets;cleanupOnly=$exitOnly;foregroundLast=$plan.foregroundLast
             launchId=$key;expiresAt=[DateTime]::new($ticket.expires,[DateTimeKind]::Utc).ToString('o')}
     }
     if ($LaunchId -cnotmatch '\A[0-9A-F]{64}\z') { throw 'Invalid launch digest.' }
@@ -219,7 +231,8 @@ function Invoke-RdpLaunch($Config,$Identity,$Inbox,[string]$Id,[string]$Paths,[s
     $claim=[IO.File]::Open("$prefix.claim",'CreateNew','ReadWrite','None')
     $dir=Join-Path $Inbox ('launch-'+[guid]::NewGuid().ToString('N'))
     $helper=Join-Path $dir 'RdpLaunch.exe'
-    $record=[pscustomobject]@{id=$Id;launchId=$LaunchId;session=$plan.session;state='launchFailed';code=$null}
+    $record=[pscustomobject]@{id=$Id;launchId=$LaunchId;session=$plan.session;state='launchFailed';code=$null
+        launchImages=@($plan.targets.image);cleanupOnlyImages=@($exitOnly.image)}
     try {
         [void][IO.Directory]::CreateDirectory($dir)
         $plan | Add-Member NoteProperty issued ([DateTime]::UtcNow.Ticks)
@@ -522,6 +535,15 @@ function Start-RdpPrivateViewer($Config, $Identity, [switch]$Check, [string]$Che
 }
 
 function Get-RdpSubmissionTarget($Config,$Identity,$Selection,[bool]$ExistingOnly,[bool]$ManagedOnly=$false,$Lease=$null) {
+    $automatic = !$ExistingOnly -and $Selection.SessionId -eq -1
+    try { Resolve-RdpSubmissionTarget $Config $Identity $Selection $ExistingOnly $ManagedOnly $Lease }
+    catch {
+        if ($automatic) { Set-RdpDesktopBlocker $_.Exception $Config $Identity }
+        throw
+    }
+}
+
+function Resolve-RdpSubmissionTarget($Config,$Identity,$Selection,$ExistingOnly,$ManagedOnly,$Lease) {
     $rows = @(Get-IsolatedTestSessions)
     # Never replace an ambiguous, explicitly selected or unverifiable desktop.
     $candidates = @(ConvertTo-RdpSessionRows $rows)

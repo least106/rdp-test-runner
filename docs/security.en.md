@@ -41,7 +41,9 @@ When `dispatched=false`, use the returned JSON and `status` instead of looking f
 
 ## Confirm startup and exit on the console
 
-For a dedicated, visible RDP under the same account, start a trusted, **limited** interactive observer first. Declare all intended apps with `-HighLoadApps` or the suite's `highLoadApps`. Use the same one or two local EXE paths for `-CleanupPaths` and `-LaunchPaths`. Verify their full paths, hashes, signatures and dependencies before proceeding. No application arguments, installers, scripts or interpreters. The suite must have no registered cleanup target.
+For a dedicated, visible RDP under the same account, start a trusted, **limited** interactive observer first. Declare all intended apps with `-HighLoadApps` or the suite's `highLoadApps`. Verify their full paths, hashes, signatures and dependencies. No application arguments, installers, scripts or interpreters. The suite must have no registered cleanup target.
+
+From v0.3.15, register all expected apps with `-CleanupPaths` and select one or two of those paths in their original order for `-LaunchPaths`. If A opens B, submit `-CleanupPaths "$a|$b"` and set `$paths = $a` for the two steps below. The preview lists A in `targets` and B in `cleanupOnly`. The helper can only start A. Exit requires separate consent and a verified new instance of each listed app. Parentage alone grants no rights.
 
 1. After a successful probe and a running observer, use `-Action prepareLaunch -JobId $id -LaunchPaths $paths`. Inspect the session and targets. The preview expires after five minutes and does not request elevation.
 2. Only after a specific request for a console prompt, run `-Action launch -JobId $id -LaunchPaths $paths -LaunchId $preview.launchId`. Review the locally compiled, unsigned `RdpLaunch.exe` in Windows within 60 seconds. Choosing Yes permits the listed apps to run as administrator in the RDP session. The helper uses an admin-only on-demand task with no triggers, verifies its removal before starting any apps, then exits. There is no privileged service.

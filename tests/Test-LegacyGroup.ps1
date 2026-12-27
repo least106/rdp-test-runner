@@ -34,6 +34,10 @@ function Exit-RdpLifecycle {
     $case.locked=$false
 }
 function Get-IsolatedConsoleSessionId { 1 }
+function Get-RdpDesktopInfo { [pscustomobject]@{childSessionId=12;managed=$false;lifecycle='external'} }
+function Get-IsolatedTestSessions {
+    [pscustomobject]@{Id=12;UserSid=$sid;Account='lab\test';UserName='test';Protocol=2;State=0;Error=''}
+}
 function Get-RdpHostPath { $lab }
 function Get-RdpLiveHost {
     $key=if ($case.name -eq 'reconnect' -and $case.calls) { 'f'*32 } else { $token }
@@ -41,6 +45,7 @@ function Get-RdpLiveHost {
 }
 function Get-RdpGroupTarget {
     $case.selected++
+    if ($case.name -eq 'external') { throw 'Managed test desktop unavailable.' }
     Get-RdpLiveHost
 }
 function Get-RdpTask { 'runner' }
@@ -221,6 +226,13 @@ try {
     Write-RdpJson "$lab\.jobs\RdpLinkedGroupV1.json" @{version=1;installed=$installed}
     Set-FakeSnapshot $pre $true
     Set-FakeSnapshot $demand $false
+    $g=Invoke-Scenario 'external'
+    $saved=Get-RdpGroupStatus $config $identity $inbox $g.id
+    Confirm-Test ($g.state -ceq 'environmentFailed' -and $g.reason -ceq 'desktopUnavailable' -and $null -eq $g.session -and
+        $g.exitCode -eq 1 -and $g.desktopBlocker.session -eq 12 -and $saved.desktopBlocker.nextAction -ceq 'waitForSignOut' -and
+        $saved.desktopBlocker.protocol -ceq 'rdp' -and $saved.desktopBlocker.ownership -ceq 'external' -and
+        ($saved.items.state -join ',') -ceq 'skipped,skipped,skipped') 'Lost external session diagnostic or dispatched after refusal.'
+    'PASS external RDP refusal persists with no dispatch and no retained FIFO slot'
     $g=Invoke-Scenario 'busy'
     Confirm-Test ($g.state -ceq 'passed' -and $g.exitCode -eq 0 -and $g.session -eq 3 -and
         ($g.items.role -join ',') -ceq 'probe,prebuilt,ondemand' -and @($g.items.id|Sort-Object -Unique).Count -eq 3) 'Comparison did not run.'

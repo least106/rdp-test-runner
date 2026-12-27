@@ -44,6 +44,16 @@ if ($job.state -eq 'passed') { .\tests\Confirm-DesktopResult.ps1 -JobDirectory $
 
 ## 查询结果
 
+自动桌面受阻时，先看 `desktopBlocker`。其中 `session` 是已核实的同账号会话号，`protocol` 是连接类型，`ownership` 和 `state` 说明谁在管理及当时的连接状态。身份未核实时不提供会话号。
+
+| `nextAction` | 建议操作 |
+| --- | --- |
+| `waitForSignOut` | 外部客户端占用。用完并保存工作后，由本人在测试桌面注销。仅关闭连接窗口可能保留会话。 |
+| `waitForRelease` | 等待受管桌面完成释放。 |
+| `checkDesktop` | 用 `desktop` 和 `sessions` 只读核对，保留现有连接。 |
+
+历史回执记录受阻时的状态。它不会授予接管权限，也不会自动重新提交。
+
 Skill 提交默认立即返回任务 ID。保存这个 ID，在同一提交账号下查询。下例的 `$job.id` 取自上面的示例，也可换成已保存的任务 ID。仅在确实要停止任务时执行取消。
 
 ~~~powershell

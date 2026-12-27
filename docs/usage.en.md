@@ -136,6 +136,8 @@ When an interactive run ends, the worker checks external processes first observe
 
 ## Retrieve results
 
+If another session blocks the managed desktop, read `desktopBlocker` for the verified same-account session ID (otherwise null), protocol, ownership and state at failure. For `waitForSignOut`, let the owner save work and sign out of the external test session when finished. Disconnecting may leave it in place. For `waitForRelease`, wait for the managed desktop to close. For `checkDesktop`, inspect `desktop` and `sessions` without taking over a connection. This historical receipt does not authorize a retry.
+
 The Skill can wait for a job while Codex continues other work. Hosts with background notifications can deliver the result to the active turn. A finished turn stays closed. With PowerShell, the command returns the receipt directly.
 
 For one-time exit review, `& $entry -Action wait -JobId $id -Until review` now returns the original test's terminal result. Only ask about a fresh result with `reviewPending=true`. Bind either choice to its original ID and `exitReview.offerId`. An explicit keep choice uses `-Choice keep`. After requesting UAC, wait for `exitReview.reviewJobId`, then check `exitReview.state` and `cleanup.apps` on the original ID. A passing test alone cannot confirm an exit.

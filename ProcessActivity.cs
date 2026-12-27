@@ -35,7 +35,8 @@ namespace RdpTest {
             "shellexperiencehost","startmenuexperiencehost","runtimebroker","searchhost","ctfmon","textinputhost",
             "rdpclip","mstsc","msrdc","cmd","powershell","powershell_ise","pwsh","conhost","openconsole",
             "windowsterminal","wt","rundll32","taskmgr","mmc","msiexec","wscript","cscript","dllhost","mshta",
-            "rdpdesktop","rdpcleanup","fancontrol","msmpeng","securityhealthservice","securityhealthsystray"
+            "rdpdesktop","rdpcleanup","rdplaunch","startupfilter","startupmanager",
+            "fancontrol","msmpeng","securityhealthservice","securityhealthsystray"
         };
         static bool BlockedName(string name) {
             string key = Path.GetFileNameWithoutExtension(name).Trim().ToLowerInvariant();

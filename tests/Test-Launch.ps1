@@ -25,7 +25,7 @@ try {
     $binding=[pscustomobject]@{registration='b'*32;targets=$scope}
     $start=[pscustomobject]@{id=$job;workerPid=78;session=22;userSid=$sid;submitterSid=$sid;originSessionId=11
         protocol=2;managed=$false;interactive=$true;snapshot='s';highLoadApps=$scope.image;confirmCleanup=$binding}
-    $request=[pscustomobject]@{id=$job;originSessionId=11;project='project';suite='observe';mode='run'
+    $request=[pscustomobject]@{id=$job;originSessionId=11;targetSessionId=22;targetUserSid=$sid;snapshot='s';project='project';suite='observe';mode='run'
         managed=$false;interactive=$true;confirmCleanup=$binding}
     $testStatus=[pscustomobject]@{jobDirectory=$lab;state='running'
         activity=[pscustomobject]@{id=$job;session=22;workerPid=78;interactive=$true;rootPid=222
@@ -46,13 +46,26 @@ try {
     Add-Type -AssemblyName System.Runtime.Serialization
     $script:calls=0
     function Invoke-RdpLaunchUac([string]$Helper) {
-        Require ([Reflection.AssemblyName]::GetAssemblyName($Helper).Version -eq [version]'0.3.14.0') 'Missing launch helper.'
+        Require ([Reflection.AssemblyName]::GetAssemblyName($Helper).Version -eq [version]'0.3.15.0') 'Missing launch helper.'
         # Inspect its embedded immutable payload and validate both routes in memory.
         $asm=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($Helper))
         $data=$asm.GetType('RdpTest.Launch').GetField('Payload','NonPublic,Static').GetRawConstantValue()
         $bytes=[Convert]::FromBase64String($data)
         $serializer=[Runtime.Serialization.Json.DataContractJsonSerializer]::new($asm.GetType('RdpTest.LaunchPlan'))
         $bound=$serializer.ReadObject([IO.MemoryStream]::new($bytes))
+        Require ($bound.cleanupTargets.Count -eq 2 -and $bound.cleanupTargets[1].path -ceq $second) 'Missing cleanup scope.'
+        if ($bound.targets.Count -eq 1) {
+            Require ($bound.targets[0].path -ceq $first -and $bound.foregroundLast) 'Cleanup-only app selected for launch or focus.'
+            $at=$bound.issued
+            Require ($bound.Route(22,11,$sid,1100,2200,$at)) 'Linked launch rejected.'
+            $bound.targets[0].sha256='0'*64
+            Require (!$bound.Route(22,11,$sid,1100,2200,$at)) 'Digest mismatch accepted by helper.'
+            $bound.targets[0].sha256=$bound.cleanupTargets[0].sha256
+            $bound.cleanupTargets[1].image=$bound.cleanupTargets[0].image
+            Require (!$bound.Route(22,11,$sid,1100,2200,$at)) 'Duplicate app accepted by helper.'
+            $script:calls++
+            return 1223
+        }
         Require ($bound.targets.Count -eq 2 -and $bound.targets[1].path -ceq $second -and $bound.id -ceq $job) 'Incorrect targets.'
         Require ($bound.foregroundLast -and $bound.targets[-1].image -ceq 'TestSecond.exe') 'Lost foreground target.'
         $guard=$asm.GetType('RdpTest.LaunchFocus').GetMethod('Ready',[Reflection.BindingFlags]'Static,NonPublic')
@@ -105,8 +118,45 @@ try {
     Reject { Try-Plan "$paths|$first" }
     Reject { Try-Plan "$env:SystemRoot\System32\cmd.exe" }
     'PASS elevated caller, wrong job phase, unrelated targets, duplicates, shells and oversize lists blocked'
+    foreach ($image in 'RdpLaunch.exe','RdpCleanup.exe','StartupFilter.exe','StartupManager.exe','lsass.exe','FanControl.exe') {
+        $blocked=Join-Path $lab $image
+        [IO.File]::WriteAllText($blocked,'data')
+        Reject { New-RdpRunTargets "$first|$blocked" }
+    }
+    $otherFile=Join-Path $lab 'Outside.exe'
+    [IO.File]::WriteAllText($otherFile,'data')
+    Reject { Try-Plan $otherFile }
+    Reject { Try-Plan "$first|$otherFile" }
+    $only=Try-Plan $first -Focus
+    $last=Try-Plan $second
+    Require ($only.targets.Count -eq 1 -and $only.targets[0].path -ceq $first -and
+        $only.cleanupOnly.Count -eq 1 -and $only.cleanupOnly[0].path -ceq $second -and
+        $last.targets[0].path -ceq $second -and $last.cleanupOnly[0].path -ceq $first) 'Wrong subset preview.'
+    Reject { Try-Plan $paths $only.launchId -Focus }
+    Reject { Try-Plan $second $only.launchId -Focus }
+    Reject { Try-Plan $first $only.launchId }
+    [IO.File]::WriteAllText($second,'changed after preview')
+    Reject { Try-Plan $first }
+    Reject { Try-Plan $first $only.launchId -Focus }
+    [IO.File]::WriteAllText($second,'data')
+    $start.highLoadApps=@($scope[0].image)
+    Write-RdpJson "$lab\started.json" $start -Replace
+    Reject { Try-Plan $first }
+    $start.highLoadApps=$scope.image
+    Write-RdpJson "$lab\started.json" $start -Replace
+    $testStatus.activity.externalProcesses=@([pscustomobject]@{image=$scope[1].image;state='present'})
+    Reject { Try-Plan $first }
+    $testStatus.activity.externalProcesses=@()
+    $original=$scope[1].sha256
+    $scope[1].sha256='F'*64
+    Write-RdpJson "$lab\$job.json" $request -Replace
+    Reject { Try-Plan $first }
+    $scope[1].sha256=$original
+    Write-RdpJson "$lab\$job.json" $request -Replace
+    Require (!$script:calls) 'Rejected plan requested elevation.'
+    'PASS separate preview, no unregistered launch, protected or pre-existing companion, changed scope and cleanup digest rejected'
     $choice=Try-Plan
-    Require ($choice.state -ceq 'awaitingLaunchChoice' -and $script:calls -eq 0) 'Preview invoked consent.'
+    Require ($choice.state -ceq 'awaitingLaunchChoice' -and $choice.cleanupOnly.Count -eq 0 -and $script:calls -eq 0) 'Preview invoked consent.'
     $key=$choice.launchId
     Reject { Try-Plan $paths ('F'*64) }
     [IO.File]::WriteAllText($second,'change')
@@ -139,6 +189,18 @@ try {
     Require ($script:calls -eq 1 -and !@(Get-ChildItem -LiteralPath $lab -Directory).Count) 'Retry or leftover.'
     Require ((Get-RdpLaunchCode 43) -ceq 'partialOrEarlyExit' -and (Get-RdpLaunchCode 48) -ceq 'expired') 'Wrong outcome.'
     'PASS real compiler, frozen pair, logon and expiry gates, one claim across clients, no retry after decline'
+    $job=[guid]::NewGuid().ToString('N')
+    $request.id=$start.id=$testStatus.activity.id=$job
+    Write-RdpJson "$lab\started.json" $start -Replace
+    Write-RdpJson "$lab\$job.json" $request
+    $choice=Try-Plan $first -Focus
+    $single=Try-Plan $first $choice.launchId -Focus
+    Require ($single.state -ceq 'declined' -and $single.launchImages.Count -eq 1 -and
+        $single.foregroundImage -ceq $scope[0].image -and $single.launchImages[0] -ceq $scope[0].image -and
+        $single.cleanupOnlyImages.Count -eq 1 -and $single.cleanupOnlyImages[0] -ceq $scope[1].image) 'Unexpected launch receipt.'
+    Reject { Try-Plan $first $choice.launchId -Focus }
+    Require ($script:calls -eq 2) 'Duplicate request.'
+    'PASS compiled helper, exact one-app consent, two-app cleanup, launch-only focus and replay refusal'
 } finally {
     $full=(Get-Item -LiteralPath $lab).FullName
     if ([IO.Path]::GetDirectoryName($full) -ieq $parent -and [IO.Path]::GetFileName($full) -ceq $leaf) {

@@ -44,6 +44,19 @@ function Get-RdpGroupStatus($Config,$Identity,$Inbox,[string]$Id,[string]$Intent
     $group
 }
 
+function Set-RdpGroupFailure($Group,$Reason,$Exception,$Config,$Identity) {
+    Complete-RdpGroup $Group 'environmentFailed' 1 $Reason
+    if ($Reason -ceq 'desktopUnavailable' -and !$Exception.Data['desktopBlocker']) {
+        Set-RdpDesktopBlocker $Exception $Config $Identity
+    }
+    $blocker=$Exception.Data['desktopBlocker']
+    if ($blocker -and $Reason -in 'desktopUnavailable','dispatchRejected') {
+        $Group | Add-Member NoteProperty desktopBlocker $blocker
+    } else {
+        [Console]::Error.WriteLine($Exception.Message)
+    }
+}
+
 function Get-RdpGroupTarget($Config,$Identity,$Lease) {
     $select=@{OriginSessionId=$Identity.Session;ConsoleSessionId=(Get-IsolatedConsoleSessionId);SessionId=-1}
     $target=Get-RdpSubmissionTarget $Config $Identity $select $false $true $Lease
@@ -208,10 +221,7 @@ function Invoke-RdpGroup($Config,$Identity,$Inbox,[string]$Project,[string]$Suit
         }
         if ($deadline -and [DateTimeOffset]::UtcNow -ge $deadline) { Complete-RdpGroup $group 'timedOut' 124 'groupTimeout' }
         elseif ($stage -ceq 'queuePaused') { Complete-RdpGroup $group 'cancelled' 125 $stage }
-        else {
-            Complete-RdpGroup $group 'environmentFailed' 1 $stage
-            [Console]::Error.WriteLine($_.Exception.Message)
-        }
+        else { Set-RdpGroupFailure $group $stage $_.Exception $Config $Identity }
     } finally {
         try { Write-RdpJson $path $group -Replace }
         finally { Exit-RdpLocalTurn $turn }

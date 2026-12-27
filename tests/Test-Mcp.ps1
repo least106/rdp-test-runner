@@ -43,6 +43,10 @@ $action=$args[0]
 if ($action -eq 'cancel' -and $args[1].StartsWith('ce')) { [Console]::Error.WriteLine('A group summary is read-only'); exit 1 }
 [IO.File]::WriteAllText("$PSScriptRoot\$action.called",'yes')
 [Console]::Error.WriteLine('private-debug')
+function New-ExternalBlocker {
+    @{session=12;protocol='rdp';ownership='external';state='active';nextAction='waitForSignOut'
+      account='private-account';sid='private-sid';message='private-command'}
+}
 function Write-Comparison($Key, $Budget) {
     # Model one atomic group summary per request. The case code selects its current generation.
     $case=$Key.Substring(2,2)
@@ -58,9 +62,9 @@ function Write-Comparison($Key, $Budget) {
         budgetSeconds=$Budget;queuedAt=$start.AddSeconds(-1).ToString('o');started=$start.ToString('o')
         deadlineUtc=$start.AddSeconds($Budget).ToString('o');finished=$start.AddSeconds(6).ToString('o')
         autoApproved=$true;managed=$true;session=4;originSessionId=1;intent='private-intent';approvalId='private-grant';items=$items}
-    if ($case -in '00','01','03','08') {
+    if ($case -in '00','01','03','08','09') {
         foreach ($item in $items) {
-            if ($case -ne '00' -and $item.role -ne 'ondemand') { continue }
+            if ($case -notin '00','09' -and $item.role -ne 'ondemand') { continue }
             $item.state='pending';$item.dispatched=$false
             foreach ($name in 'id','exitCode','session','started','finished','checks','workerPowerShell') { $item[$name]=$null }
         }
@@ -81,6 +85,9 @@ function Write-Comparison($Key, $Budget) {
         '07' { [Console]::Error.WriteLine('Reserved request ID.'); exit 1 }
         '08' { $g.state='environmentFailed'; $g.exitCode=1; $g.reason='coordinatorStopped'; $g.finished=$start.AddSeconds(3).ToString('o')
             $items[1].state='unknown'; $items[1].reason='private-error'; $items[2].state='skipped'; $items[2].reason=$g.reason }
+        '09' { $g.state='environmentFailed'; $g.exitCode=1; $g.reason='desktopUnavailable'; $g.session=$null; $g.managed=$false
+            $g.desktopBlocker=New-ExternalBlocker
+            foreach ($item in $items) { $item.state='skipped'; $item.reason=$g.reason } }
         '10' { $g.autoApproved=$false }
         '11' { $g.managed=$false }
         '12' { $g.id='f'*32 }
@@ -174,6 +181,31 @@ switch ($action) {
     status {
         $key=$args[1]
         if ($key.StartsWith('ce')) { Write-Comparison $key 120 }
+        if ($key.StartsWith('9')) {
+            $block=New-ExternalBlocker
+            $reply=@{id=$key;state='environmentFailed';exitCode=1;reason='desktopUnavailable';stage='desktop'
+                session=$null;dispatched=$false;originSessionId=1;error='private-error';desktopBlocker=$block}
+            switch ($key.Substring(0,2)) {
+                '90' { $block.state='disconnected'; $reply.stage='queue'; $reply.reason='dispatchRejected' }
+                '91' { $block.ownership='managed'; $block.state='loggingOff'; $block.nextAction='waitForRelease' }
+                '92' { $block.session=$null; $block.ownership=$block.protocol=$block.state='unknown'; $block.nextAction='checkDesktop' }
+                '93' { $block.session='12' }
+                '94' { $block.session=0 }
+                '95' { $block.session=1 }
+                '96' { $block.protocol='private-protocol' }
+                '97' { $block.ownership='private-owner' }
+                '98' { $block.state='private-state' }
+                '99' { $block.nextAction='private-command' }
+                '9a' { $block.session=$null }
+                '9b' { $block.nextAction='waitForRelease' }
+                '9c' { $reply.reason='approvalRequired' }
+                '9d' { $reply.dispatched=$true }
+                '9e' { $block.Remove('session') }
+                '9f' { $block.protocol='unknown'; $block.nextAction='checkDesktop' }
+            }
+            ConvertTo-Json -Compress -Depth 4 -InputObject $reply
+            exit 1
+        }
         if ($key.StartsWith('a')) {
             [IO.File]::WriteAllText("$PSScriptRoot\$key.waiting","$PID")
             Start-Sleep -Seconds 12
@@ -227,7 +259,7 @@ switch ($action) {
     Send-McpTestMessage $server $init
     $reply = Read-McpTestReply $server
     Assert-Mcp ($reply.result.protocolVersion -ceq '2025-11-25') 'Failed version negotiation.'
-    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.14') 'Stale MCP package version.'
+    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.15') 'Stale MCP package version.'
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/list","id":1}' -32600
     Send-McpTestMessage $server @{jsonrpc='2.0';method='notifications/initialized'}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/list';id=2}
@@ -389,6 +421,35 @@ switch ($action) {
         Assert-ComparisonPrivacy $r
     }
     'PASS comparison replay, child results, timeout, old summaries, receipt binding and private input filtering'
+
+    $request.requestId=Get-ComparisonId '09'
+    $rejected=Invoke-McpTestTool $server rdp_compare $request
+    $status=Invoke-McpTestTool $server rdp_status @{jobId=$request.requestId}
+    $wait=Invoke-McpTestTool $server rdp_wait @{jobId=$request.requestId}
+    Assert-Mcp ($rejected.isError -and !$status.isError -and !$wait.isError) 'Comparison refusal changed tool semantics.'
+    foreach ($r in $rejected,$status,$wait) {
+        $group=$r.structuredContent
+        $block=$group.desktopBlocker
+        Assert-Mcp ($group.reason -ceq 'desktopUnavailable' -and $null -eq $group.session -and $block.session -eq 12 -and
+            $block.protocol -ceq 'rdp' -and $block.ownership -ceq 'external' -and $block.state -ceq 'active' -and
+            $block.nextAction -ceq 'waitForSignOut' -and ($group.items.state -join ' ') -ceq 'skipped skipped skipped' -and
+            ($r.content[0].text|ConvertFrom-Json).desktopBlocker.session -eq 12) 'Lost external session or confused it with a target.'
+        Assert-ComparisonPrivacy $r
+    }
+    foreach ($case in 0..15) {
+        $key='9'+$case.ToString('x')+('a'*30)
+        $r=Invoke-McpTestTool $server rdp_wait @{jobId=$key}
+        $block=$r.structuredContent.desktopBlocker
+        Assert-Mcp (!$r.isError -and $r.structuredContent.exitCode -eq 1 -and $r.structuredContent.state -ceq 'environmentFailed' -and
+            ($r|ConvertTo-Json -Depth 10) -notmatch 'private-') "Lost failure or leaked private details in blocker $case."
+        switch ($case) {
+            0 { Assert-Mcp ($block.session -eq 12 -and $block.state -ceq 'disconnected' -and $block.nextAction -ceq 'waitForSignOut') 'Queued disconnect lost.' }
+            1 { Assert-Mcp ($block.ownership -ceq 'managed' -and $block.nextAction -ceq 'waitForRelease') 'Managed release lost.' }
+            2 { Assert-Mcp ($null -eq $block.session -and $block.nextAction -ceq 'checkDesktop') 'Unverified desktop misidentified.' }
+            default { Assert-Mcp (!$block) "Invalid blocker $case leaked or trusted." }
+        }
+    }
+    'PASS status, wait and comparisons distinguish a desktop blocker from the target and drop unsafe diagnostics'
 
     $exits=$content.exitReceipt
     Assert-Mcp ($exits.windowsRequest -ceq 'attempted' -and $exits.stage -ceq 'completed' -and $exits.remaining -eq 1 -and

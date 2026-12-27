@@ -200,17 +200,22 @@ function Get-RdpTurns($Config,$Identity,$Inbox) {
     }
 }
 
-function Stop-RdpTurn($Inbox,$Turn,$Reason,[string]$Detail) {
+function Stop-RdpTurn($Inbox,$Turn,$Reason,[string]$Detail,$DesktopBlocker=$null) {
     $id = $Turn.id
     if ([IO.File]::Exists("$Inbox\$id.json")) { throw 'Cannot replace a dispatched result.' }
     $state='environmentFailed'; $code=1
     if ($Reason -eq 'userCancelled') { $state='cancelled'; $code=125 }
     if ($Reason -eq 'queueTimeout') { $state='timedOut'; $code=124 }
-    Write-RdpJson "$Inbox\$id.queue-end.json" ([ordered]@{
+    $result=[ordered]@{
         id=$id;state=$state;exitCode=$code;reason=$Reason;error=$Detail;stage='queue';dispatched=$false
         sequence=$Turn.sequence;queuedAt=$Turn.queuedAt;finished=[DateTimeOffset]::UtcNow.ToString('o')
         project=$Turn.project;suite=$Turn.suite;snapshot=$Turn.request.snapshot;intent=$Turn.request.intent
-        autoApproved=$false;processExitCode=$null;session=$null})
+        autoApproved=$false;processExitCode=$null;session=$null}
+    if ($DesktopBlocker) {
+        $result.desktopBlocker=$DesktopBlocker
+        $result.error='The queued managed desktop is no longer available.'
+    }
+    Write-RdpJson "$Inbox\$id.queue-end.json" $result
     [IO.File]::Delete("$Inbox\$id.turn.json")
 }
 
@@ -759,10 +764,15 @@ function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
         RequireApproval=$request.requireAutoApproval
     }
     $plan.Validate($Identity.Session,$Identity.UserSid,$Config.targetSid)
-    $target=Select-IsolatedTestSession -Sessions @(Get-IsolatedTestSessions) -OriginSessionId $Identity.Session -ConsoleSessionId (Get-IsolatedConsoleSessionId) -SessionId $request.targetSessionId -User $Config.targetSid
-    $live=Get-RdpLiveHost (Get-RdpHostPath $Config $Identity)
-    $managed=$null -ne $live -and $live.session -eq $target.Id
-    $plan.CheckOwner($target.Account,$request.targetAccount,$managed,$live.token,$request.ownerToken)
+    try {
+        $target=Select-IsolatedTestSession -Sessions @(Get-IsolatedTestSessions) -OriginSessionId $Identity.Session -ConsoleSessionId (Get-IsolatedConsoleSessionId) -SessionId $request.targetSessionId -User $Config.targetSid
+        $live=Get-RdpLiveHost (Get-RdpHostPath $Config $Identity)
+        $managed=$null -ne $live -and $live.session -eq $target.Id
+        $plan.CheckOwner($target.Account,$request.targetAccount,$managed,$live.token,$request.ownerToken)
+    } catch {
+        if ($request.managed) { Set-RdpDesktopBlocker $_.Exception $Config $Identity }
+        throw
+    }
     $Timing.sessionMs=$timer.ElapsedMilliseconds
     if ($request.mode -eq 'run') {
         $timer.Restart()
@@ -803,7 +813,7 @@ function Invoke-RdpDispatch($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
     try { Publish-RdpTurn $Config $Identity $Inbox $Turn $Task $Timing }
     catch {
         if ([IO.File]::Exists("$Inbox\$($Turn.id).json")) { throw }
-        Stop-RdpTurn $Inbox $Turn 'dispatchRejected' $_.Exception.Message
+        Stop-RdpTurn $Inbox $Turn 'dispatchRejected' $_.Exception.Message $_.Exception.Data['desktopBlocker']
     }
 }
 

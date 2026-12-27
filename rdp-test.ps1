@@ -684,7 +684,20 @@ try {
         }
         if (!$duplicate) {
             $select = @{OriginSessionId=$identity.Session;ConsoleSessionId=(Get-IsolatedConsoleSessionId);SessionId=$session}
-            $target = Get-RdpSubmissionTarget $config $identity $select ($options['--desktop'] -eq 'existing') $managedOnly $gate
+            try { $target = Get-RdpSubmissionTarget $config $identity $select ($options['--desktop'] -eq 'existing') $managedOnly $gate }
+            catch {
+                $blocker=$_.Exception.Data['desktopBlocker']
+                if (!$blocker -or $pending) { throw }
+                # There is no FIFO turn or target yet. Keep a terminal receipt
+                # so reconnecting clients cannot accidentally start a new job.
+                $rejected=[ordered]@{id=$id;mode=$command;intent=$intent;project=$project;suite=$suite;snapshot=$snapshot
+                    state='environmentFailed';stage='desktop';reason='desktopUnavailable';exitCode=1
+                    dispatched=$false;autoApproved=$false;processExitCode=$null;session=$null
+                    finished=[DateTimeOffset]::UtcNow.ToString('o');desktopBlocker=$blocker}
+                Write-RdpJson "$inbox\$id.queue-end.json" $rejected
+                Write-RdpReply $rejected
+                exit 1
+            }
             if ($target.UserSid -ne $config.targetSid) { throw "Session $($target.Id) has no registered worker in this installation." }
             $select.SessionId = $target.Id
             $select.ConsoleSessionId = Get-IsolatedConsoleSessionId

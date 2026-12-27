@@ -48,7 +48,15 @@ function Get-IsolatedConsoleSessionId { 1 }
 function Get-IsolatedTestSessions {
     [pscustomobject]@{Id=3;UserSid=$identity.UserSid;Account='lab\test';UserName='test';Protocol=2;State=0;Error=''}
 }
-function Get-RdpSubmissionTarget { Get-IsolatedTestSessions }
+function Get-RdpDesktopInfo { [pscustomobject]@{childSessionId=3;lifecycle='external';managed=$false} }
+function Get-RdpSubmissionTarget($Config,$Identity) {
+    if ([IO.File]::Exists("$PSScriptRoot\external")) {
+        $ex=[InvalidOperationException]::new('private-name')
+        Set-RdpDesktopBlocker $ex $Config $Identity
+        throw $ex
+    }
+    Get-IsolatedTestSessions
+}
 function Get-RdpHostPath { $PSScriptRoot }
 function Get-RdpLiveHost { [pscustomobject]@{session=3;token=[IO.Path]::GetFileName($PSScriptRoot).Split('-')[-1]} }
 function Test-RdpTaskBusy { $false }
@@ -92,6 +100,27 @@ function Get-RdpTask {
     Assert-McpQueue ($denied.id -ceq $blocked -and $denied.state -ceq 'environmentFailed' -and $denied.reason -ceq 'approvalRequired' -and
         !(Test-Path "$inbox\$blocked.turn.json") -and !(Test-Path "$inbox\$blocked.json")) 'Unapproved suite was not rejected at intake.'
     'PASS unapproved request refused before scheduling'
+
+    # A released external connection must not turn an identical retry into a new test.
+    $occupied=[guid]::NewGuid().ToString('N')
+    $attempt=@{project='example';suite='first';requestId=$occupied}
+    [IO.File]::WriteAllText("$lab\external",'yes')
+    $rejected=Invoke-McpTestTool $one rdp_submit $attempt
+    [IO.File]::Delete("$lab\external")
+    $retry=Invoke-McpTestTool $two rdp_submit $attempt
+    $status=Invoke-McpTestTool $one rdp_status @{jobId=$occupied}
+    $wait=Invoke-McpTestTool $two rdp_wait @{jobId=$occupied;waitSeconds=1}
+    Assert-McpQueue ($rejected.isError -and $retry.isError -and !$status.isError -and !$wait.isError -and
+        (Test-Path "$inbox\$occupied.queue-end.json") -and !(Test-Path "$inbox\$occupied.turn.json") -and
+        !(Test-Path "$inbox\$occupied.json")) 'Blocked submit lost its receipt or entered the queue.'
+    foreach ($reply in $rejected,$retry,$status,$wait) {
+        $r=$reply.structuredContent
+        Assert-McpQueue ($r.id -ceq $occupied -and $r.state -ceq 'environmentFailed' -and $r.reason -ceq 'desktopUnavailable' -and
+            $r.exitCode -eq 1 -and !$r.dispatched -and $null -eq $r.session -and $r.desktopBlocker.session -eq 3 -and
+            $r.desktopBlocker.ownership -ceq 'external' -and $r.desktopBlocker.nextAction -ceq 'waitForSignOut' -and
+            ($reply|ConvertTo-Json -Depth 10) -notmatch 'private-name') 'Blocker changed or disclosed private details.'
+    }
+    'PASS external desktop diagnostics survive submit, retry, wait and status without redispatch'
 
     # Race identical submissions while a synthetic legacy participant holds the shared lock.
     $id=[guid]::NewGuid().ToString('N')

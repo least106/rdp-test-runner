@@ -16,7 +16,7 @@ function Initialize-IsolatedTestSessionApi {
         $clock=[Diagnostics.Stopwatch]::StartNew()
         while ($true) {
             if ([IO.File]::GetAttributes($dll) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked RdpCore.dll.' }
-            if ([Reflection.AssemblyName]::GetAssemblyName($dll).Version -eq [version]'0.3.14.0') { break }
+            if ([Reflection.AssemblyName]::GetAssemblyName($dll).Version -eq [version]'0.3.15.0') { break }
             if ($clock.ElapsedMilliseconds -ge 1500) { throw 'Unexpected RdpCore.dll. Check the installed runner.' }
             Start-Sleep -Milliseconds 50
         }
@@ -57,6 +57,57 @@ function Get-RdpLogonTime([int]$Session) {
 function Get-IsolatedConsoleSessionId {
     Initialize-IsolatedTestSessionApi
     [RdpTest.TestSessionApi]::ConsoleSessionId()
+}
+
+# This projection is advisory. Never feed it back into session selection. A
+# child pointer wins over unrelated RDP rows, but it alone is not identity.
+function Get-RdpDesktopBlocker($Config,$Identity,$Info) {
+    $unknown = [pscustomobject]@{session=$null;protocol='unknown';ownership='unknown';state='unknown';nextAction='checkDesktop'}
+    if ($Identity.UserSid -ne $Config.targetSid -or !(Test-IsolatedSessionSid $Identity.UserSid)) { return $unknown }
+    try {
+        if (!$Info) { $Info = Get-RdpDesktopInfo $Config $Identity }
+        $console = Get-IsolatedConsoleSessionId
+        $rows = @(ConvertTo-RdpSessionRows @(Get-IsolatedTestSessions))
+    } catch { return $unknown }
+    $child = if (!$Info.reserved -and $Info.childSessionId -gt 0) { $Info.childSessionId } else { -1 }
+    $pending = $Info.release.state -ceq 'pending'
+    if ($Info.release.state -ceq 'unknown') { return $unknown }
+    if ($pending -and $child -lt 1) { $child = $Info.release.session }
+    if ($child -gt 0) {
+        $candidates = @($rows | Where-Object Id -eq $child)
+    } else {
+        # An ordinary active RDP may also be a blocker under managed-only
+        # policy. Do not pick one arbitrary user from an ambiguous snapshot.
+        $candidates = @($rows | Where-Object {
+            $_.Id -gt 0 -and $_.Id -ne $Identity.Session -and $_.State -eq 0 -and
+                ($_.Error -or ($_.Protocol -eq 2 -and $_.UserSid -eq $Identity.UserSid))
+        })
+        if (!$candidates.Count -and !$pending) { return }
+    }
+    $row = $candidates[0]
+    if ($candidates.Count -ne 1 -or $row.Id -le 0 -or $row.Id -eq $console -or $row.Id -eq $Identity.Session -or
+        $row.Error -or $row.UserSid -ne $Identity.UserSid -or $row.Protocol -ne 2) { return $unknown }
+    $state = switch ($row.State) { 0 { 'active' } 4 { 'disconnected' } default { 'unknown' } }
+    $owner = 'unknown'
+    $next = 'checkDesktop'
+    if ($pending -and $Info.release.session -eq $row.Id) {
+        $owner = 'managed'
+        $state = 'loggingOff'
+        $next = 'waitForRelease'
+    } elseif ($Info.managed -and $Info.childSessionId -eq $row.Id) {
+        $owner = 'managed'
+    } elseif ($Info.lifecycle -ceq 'external' -or ($child -lt 1 -and !$Info.managed)) {
+        $owner = 'external'
+        if ($state -ne 'unknown') { $next = 'waitForSignOut' }
+    }
+    [pscustomobject]@{session=$row.Id;protocol='rdp';ownership=$owner;state=$state;nextAction=$next}
+}
+
+function Set-RdpDesktopBlocker($Exception,$Config,$Identity) {
+    # Read only on a failed selection. A failed recheck must never turn the
+    # original refusal into a different error or create another desktop.
+    $detail = Get-RdpDesktopBlocker $Config $Identity
+    if ($detail) { $Exception.Data['desktopBlocker'] = $detail }
 }
 
 function Test-IsolatedSessionSid {

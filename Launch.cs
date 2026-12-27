@@ -15,7 +15,7 @@ using System.Security.Principal;
 using System.Threading;
 using System.Windows.Automation;
 
-[assembly: AssemblyVersion("0.3.14.0")]
+[assembly: AssemblyVersion("0.3.15.0")]
 [assembly: AssemblyTitle("RdpLaunch")]
 namespace RdpTest {
     [DataContract]
@@ -44,12 +44,30 @@ namespace RdpTest {
         [DataMember(IsRequired=true)] public long issued { get; set; }
         [DataMember(IsRequired=true)] public bool foregroundLast { get; set; }
         [DataMember(IsRequired=true)] public LaunchImage[] targets { get; set; }
+        [DataMember(IsRequired=true)] public LaunchImage[] cleanupTargets { get; set; }
+
+        // Both lists are embedded in the one-shot helper. Cleanup-only
+        // entries may be verified but can never reach Process.Start.
+        internal bool ValidSelection() {
+            if (targets==null || targets.Length<1 || targets.Length>2 ||
+                cleanupTargets==null || cleanupTargets.Length<targets.Length || cleanupTargets.Length>16) return false;
+            var seen=new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int next=0;
+            foreach (var item in cleanupTargets) {
+                if (item==null || String.IsNullOrEmpty(item.image) || !seen.Add(item.image)) return false;
+                if (next==targets.Length) continue;
+                var selected=targets[next];
+                if (selected==null) return false;
+                if (item.image==selected.image && item.path==selected.path && item.sha256==selected.sha256) next++;
+            }
+            return next==targets.Length;
+        }
 
         public bool Route(int here, int console, string account, long source, long target, long now) {
             return origin > 0 && origin == console && session > 0 && session != origin &&
                 (here == origin || here == session) && sid == account && originTime == source &&
                 sessionTime == target && source > 0 && target > 0 && observerTime > 0 && observer > 0 &&
-                targets != null && targets.Length >= 1 && targets.Length <= 2 &&
+                ValidSelection() &&
                 issued > 0 && now >= issued && now - issued < TimeSpan.TicksPerSecond * 60;
         }
     }
@@ -293,10 +311,10 @@ namespace RdpTest {
         }
 
         // Only the reviewed, embedded images can be started. No shell or
-        // arguments. Keep both files locked against replacement until launch.
+        // arguments. Pin both lists until the requested launches complete.
         static int StartInSession() {
             int count=0;
-            var handles=new FileStream[plan.targets.Length];
+            var handles=new FileStream[plan.cleanupTargets.Length];
             try {
                 Recheck();
                 Demand(Here==plan.session && Held(FileIn("live")));
@@ -304,7 +322,7 @@ namespace RdpTest {
                 Demand(WaitFor("removed",12000) && Held(FileIn("live")));
                 Mark("spent");
                 for (int i=0;i<handles.Length;i++) {
-                    var app=plan.targets[i];
+                    var app=plan.cleanupTargets[i];
                     handles[i]=File.Open(app.path,FileMode.Open,FileAccess.Read,FileShare.Read);
                     Verify(app,handles[i]);
                 }
@@ -323,7 +341,7 @@ namespace RdpTest {
                     }
                     using (var p=instance) {
                         Demand(p!=null && p.SessionId==plan.session);
-                        if (count<handles.Length) {
+                        if (count<plan.targets.Length) {
                             Demand(WaitForFirstWindow(p.WaitForExit,delegate {
                                 p.Refresh();
                                 return p.MainWindowHandle;

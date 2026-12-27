@@ -163,6 +163,41 @@ Require ((Submit).Id -eq 9 -and (Submit).Id -eq 9 -and $attempts -eq 2) 'Login v
 $managed = $false
 $rows = @($console,(Row 7))
 Reject { Submit -ManagedOnly } '*untouched*'
+try { Submit -ManagedOnly; throw 'An external desktop was accepted.' }
+catch { $blocked=$_.Exception.Data['desktopBlocker'] }
+Require ($blocked.session -eq 7 -and $blocked.protocol -ceq 'rdp' -and $blocked.state -ceq 'active' -and
+    $blocked.ownership -ceq 'external' -and $blocked.nextAction -ceq 'waitForSignOut') 'Lost active external RDP evidence.'
+$rows+=Row 12
+$outside=@{childSessionId=12;lifecycle='external';managed=$false}
+$blocked=Get-RdpDesktopBlocker $config $caller $outside
+Require ($blocked.session -eq 12 -and ($blocked|ConvertTo-Json -Compress) -notmatch 'Test|PC|S-1-') 'Unrelated RDP, account or SID leaked.'
+$ambiguous=Get-RdpDesktopBlocker $config $caller @{childSessionId=-1}
+Require ($null -eq $ambiguous.session -and $ambiguous.nextAction -ceq 'checkDesktop') 'Guessed one of several users.'
+$rows[2].State=4
+$blocked=Get-RdpDesktopBlocker $config $caller $outside
+Require ($blocked.session -eq 12 -and $blocked.state -ceq 'disconnected' -and $blocked.nextAction -ceq 'waitForSignOut') 'Disconnected desktop treated as released.'
+$rows[2].State=1
+$blocked=Get-RdpDesktopBlocker $config $caller $outside
+Require ($blocked.state -ceq 'unknown' -and $blocked.nextAction -ceq 'checkDesktop') 'Unknown WTS state treated as an active connection.'
+$rows[2].State=0
+$owned=Get-RdpDesktopBlocker $config $caller @{childSessionId=12;managed=$true;lifecycle='managed'}
+Require ($owned.ownership -ceq 'managed' -and $owned.nextAction -ceq 'checkDesktop') 'Live managed host treated as external.'
+$badRow=Row 12
+$badRow.Error='Example private WTS error'
+foreach ($bad in @((Row 12 2 $other),(Row 12 0),$badRow,$null)) {
+    $rows=@($console,(Row 7))
+    if ($bad) { $rows+=$bad }
+    $masked=Get-RdpDesktopBlocker $config $caller $outside
+    Require ($null -eq $masked.session -and $masked.protocol -ceq 'unknown' -and $masked.ownership -ceq 'unknown' -and
+        $masked.state -ceq 'unknown' -and $masked.nextAction -ceq 'checkDesktop') 'Unverified or foreign desktop identified.'
+}
+$rows=@((Row 1),(Row 7))
+Require ($null -eq (Get-RdpDesktopBlocker $config $caller @{childSessionId=1}).session) 'Console exposed as blocker.'
+$rows=@([pscustomobject]@{Id=12})
+$unknownBlock=Get-RdpDesktopBlocker $config $caller $outside
+Require ($unknownBlock.nextAction -ceq 'checkDesktop' -and $null -eq $unknownBlock.session) 'Broken WTS rows leaked or masked the refusal.'
+$rows=@($console,(Row 7))
+'PASS desktop diagnosis verifies exact child, external and managed ownership, WTS state and identity without exposing other accounts'
 Reject { Submit -ManagedOnly -Id 7 } '*Invalid managed*'
 Require ($attempts -eq 2) 'Launched over an existing user session.'
 $rows = @($console)
@@ -254,6 +289,9 @@ public static class ReceiptLock {
     $info = & $actualDesktopInfo $config $caller
     Require (!$info.managed -and !$info.canCreate -and $info.release.state -ceq 'pending' -and $info.release.rechecked) 'Active release reused.'
     Require ($info.lifecycle -ceq 'releasing' -and $null -eq $info.cleanup) 'Pending release misreported.'
+    $blocked=Get-RdpDesktopBlocker $config $caller $info
+    Require ($blocked.session -eq 9 -and $blocked.ownership -ceq 'managed' -and $blocked.state -ceq 'loggingOff' -and
+        $blocked.nextAction -ceq 'waitForRelease') 'Suggested manual intervention during logoff.'
     Reject { Submit 9 } '*logging off*'
     $rows[1].State = 4
     $rows[1].Protocol = 0

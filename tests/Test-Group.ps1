@@ -32,6 +32,10 @@ function Exit-RdpLifecycle {
     $fixture.locked=$false
 }
 function Get-IsolatedConsoleSessionId { 1 }
+function Get-RdpDesktopInfo {
+    [pscustomobject]@{childSessionId=3;managed=($fixture.which -ne 'external')
+        lifecycle=if ($fixture.which -eq 'external') { 'external' } else { 'managed' }}
+}
 function Get-IsolatedTestSessions {
     [pscustomobject]@{Id=3;UserSid=$sid;Account='lab\test';UserName='test';Protocol=2;State=0;Error=''}
 }
@@ -151,6 +155,10 @@ try {
         Assert-GroupTest ($g.exitCode -ne 0 -and $g.items[0].dispatched -and $g.items[1].state -ceq 'skipped' -and !$g.items[1].dispatched) "Unsafe continuation after $scenario."
         if ($scenario -eq 'badSession') { Assert-GroupTest ($g.items[0].state -ceq 'unknown') 'Unbound result was trusted.' }
         if ($scenario -eq 'late') { Assert-GroupTest ($g.reason -ceq 'groupTimeout') 'Late result did not stop the group.' }
+        if ($scenario -eq 'replaced') {
+            Assert-GroupTest ($g.reason -ceq 'dispatchRejected' -and $g.desktopBlocker.ownership -ceq 'managed' -and
+                $g.desktopBlocker.nextAction -ceq 'checkDesktop') 'Managed ownership change misreported.'
+        }
     }
     $path="$inbox\$($g.id).group.json"
     $aborted=Read-RdpJson $path
@@ -167,6 +175,10 @@ try {
     foreach ($scenario in 'denied','admin','manual','external') {
         $g=Invoke-GroupTest $scenario
         Assert-GroupTest ($g.state -ceq 'environmentFailed' -and !($g.items.dispatched -contains $true)) "Unsafe preflight for $scenario."
+        if ($scenario -eq 'external') {
+            Assert-GroupTest ($g.reason -ceq 'desktopUnavailable' -and $null -eq $g.session -and
+                $g.desktopBlocker.session -eq 3 -and $g.desktopBlocker.nextAction -ceq 'waitForSignOut') 'Missing external RDP details.'
+        } else { Assert-GroupTest (!$g.desktopBlocker) 'Unapproved group disclosed a desktop.' }
     }
     $id=[guid]::NewGuid().ToString('N')
     foreach ($names in 'only','first,@probe','@probe,@probe','first,,second','first,-set','first, second','a,b,c,d,e,f,g,h,i') {

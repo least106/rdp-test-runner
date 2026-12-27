@@ -118,24 +118,27 @@ foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManage
 
 仅适用于从普通权限的本机控制台调度到同账号、可见、专用的 RDP。先 `probe` 核对会话，再 `inspect` 核对受信任、无 `cleanupTarget`、明确 `requiresInteraction=true` 的普通权限观察用例。自动桌面、自动审批和要求管理员权限的套件均不支持。先确认没有同名测试进程。工作桌面的同名程序不纳入启动或退出范围，但应用自身仍可能共享配置、占用 GPU 或激活其他实例。
 
-核对一个或两个本机可信 EXE 的完整路径、版本、签名和依赖目录。它们将以管理员身份无参数运行，不能用脚本、解释器、安装器或来历不明的下载。哈希只检查选中的 EXE，不能证明程序及其依赖安全。同账号下的脚本、安装目录及项目须可信，不能用作不可信代码的安全隔离环境。
+核对每个本机可信 EXE 的完整路径、版本、签名和依赖目录。启动助手直接启动的程序将以管理员身份无参数运行，不能用脚本、解释器、安装器或来历不明的下载。文件摘要无法证明依赖安全。同账号下的脚本、安装目录及项目须可信。
+
+v0.3.15 起，可从本轮退出清单按原顺序选出 1 至 2 个直接启动项。下例只启动第一个程序，第二个由第一个联动打开。若两者都应由助手直接启动，改用 `$direct = $files`。交接保护必须覆盖全部程序。两份清单绑定同一快照和本次预览，不能中途新增目标。
 
 ```powershell
-# $paths 是分别审核过的 EXE 路径数组。保护清单中已在套件声明的名称可省略。
+# $paths 是分别审核过的两个 EXE 的完整路径数组。
 $files = $paths -join '|'
+$direct = $paths[0]
 $names = ($paths | ForEach-Object { [IO.Path]::GetFileName($_) }) -join '|'
 $job = & $entry -Action run -Project $project -Suite $suite -Mode interactive `
   -SessionId $session -RequestId $key -HighLoadApps $names -CleanupPaths $files `
-  -CleanupDescription 'Exit this test pair after observation' -WaitSeconds 0 | ConvertFrom-Json
+  -CleanupDescription 'Exit this test pair after observation' -TrackDelivery -WaitSeconds 0 | ConvertFrom-Json
 # 等到 status 为 running 且 activity.rootPid 已出现，观察用例需要保持运行。
-$preview = & $entry -Action prepareLaunch -JobId $job.id -LaunchPaths $files | ConvertFrom-Json
-$preview | Format-List session, targets, expiresAt
+$preview = & $entry -Action prepareLaunch -JobId $job.id -LaunchPaths $direct | ConvertFrom-Json
+$preview | Format-List session, targets, cleanupOnly, expiresAt
 ```
 
-在这里停下。预览只核对路径、SHA-256、原任务、快照、观察进程及两端登录。向用户列出程序、风险和所选桌面。只有用户明确要求本次启动并愿意被打断，才在预览有效的五分钟内执行下一条命令。
+在这里停下。复核 `targets` 中直接启动的程序和 `cleanupOnly` 中只登记退出的程序。向用户分别说明两者、风险和所选桌面。只有用户明确要求本次启动并愿意被打断，才在预览有效的五分钟内执行下一条命令。
 
 ```powershell
-& $entry -Action launch -JobId $job.id -LaunchPaths $files -LaunchId $preview.launchId
+& $entry -Action launch -JobId $job.id -LaunchPaths $direct -LaunchId $preview.launchId
 ```
 
 本人在主桌面核对 Windows 显示的 `RdpLaunch.exe`，请在 60 秒内处理。启动助手由本机 .NET Framework 按本轮清单临时生成，没有发布者签名。命令行不接受目标程序参数。Windows 任务计划程序只在本人同意后用于选择 RDP 会话。临时任务没有触发器和密码，权限限管理员和系统。核实任务已删除后才按顺序启动。两个程序时，最多等首个主窗口稳定 8 秒，未出现便停止并报告部分启动。默认不切换前台，需要最后一个程序获得焦点时见下节。启动助手随后退出，不改变原执行器的权限。系统策略限制时停止，不降低 UAC 防护。
@@ -164,6 +167,8 @@ $key = [guid]::NewGuid().ToString('N')
 `$sid` 是当前同账号的 SID，`$session` 是已探测且由本人指定的可见测试 RDP。`observe` 需要 `requiresInteraction=true`，测试入口本身仍须以普通权限运行。登记时固定原路径和文件哈希，清单不能自行声明此能力。重新登记需再次指定，自动刷新不会继承。调用方可在 `resume` 时传同样的参数。原生命令用 `--cleanup confirm --cleanup-app TestWindow.exe --cleanup-description "Test settings window"`。说明为 4 至 80 个字符的单行文字，只用于展示。不要包含敏感信息、命令或换行。
 
 #### 本轮退出清单
+
+交互任务的 `launch.launchImages` 和 `launch.cleanupOnlyImages` 记录本次提交给助手的范围，进程是否出现以实际观测为准。仅凭父子进程关系不能申请退出。每个目标都须是这次测试中新出现、仍具备可核对身份的实例。缺项、路径变化或归属不清时保留程序，按手动核对流程处理。启动同意不含退出授权。
 
 若交互套件没有登记退出目标，可在提交或恢复测试时声明本轮专用的管理员程序。AI 从可信的测试配置核实完整路径，无需把应用复制到快照、变更项目登记或让用户手动填写 PID。路径只用于比对，不会启动程序或授予退出权限。
 

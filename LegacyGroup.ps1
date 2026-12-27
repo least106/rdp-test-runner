@@ -207,10 +207,7 @@ function Invoke-RdpLegacyGroup($Config,$Identity,$Inbox,$Adapter,$Items,[int]$Bu
         }
         if ($expired) { Complete-RdpGroup $group 'timedOut' 124 'groupTimeout' }
         elseif ($batch.failure -ceq 'queuePaused') { Complete-RdpGroup $group 'cancelled' 125 'queuePaused' }
-        else {
-            Complete-RdpGroup $group 'environmentFailed' 1 $batch.failure
-            [Console]::Error.WriteLine($_.Exception.Message)
-        }
+        else { Set-RdpGroupFailure $group $batch.failure $_.Exception $Config $Identity }
     } finally {
         try { Write-RdpJson $path $group -Replace }
         finally { Exit-RdpLocalTurn $turn }
