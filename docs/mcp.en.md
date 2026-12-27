@@ -2,11 +2,11 @@
 
 [Home](../README.en.md) · [Permissions and consent](security.en.md) · [中文](mcp.md)
 
-Codex talks to the local runner over standard input and output (stdio). MCP and the CLI share one queue and the same job IDs. MCP submits only preapproved, standard-user suites on a managed test desktop. Use the existing workflow for manual RDP sessions, administrator apps and UAC.
+Codex talks to the local runner over standard input and output (stdio). MCP and the CLI share one queue and the same job IDs. MCP submits preapproved standard-user suites and [separately approved FrameRai comparisons](#framerai-reimportmonitor) on managed desktops. Use the existing workflow for manual RDP sessions, administrator apps and UAC.
 
 ## Setup
 
-[Install or upgrade to v0.3.13](installation.en.md) and [register a project](usage.en.md#register-your-own-suite). For the viewer and exit summary, update both the adapter and the runner and start a new chat. Adding the server grants no test permissions.
+[Install or upgrade both the Skill and runner to v0.3.14](installation.en.md), then start a new chat. For ordinary suites, [register a project](usage.en.md#register-your-own-suite) first. Adding the server grants no test permissions.
 
 Run Codex without elevation and add this section to `~/.codex/config.toml`. Replace `C:\CodexHome` with the full path to your Codex home directory, normally `%USERPROFILE%\.codex`. Use 64-bit PowerShell 7.6 or a later 7.x release. See [Codex MCP configuration](https://developers.openai.com/codex/mcp/) for more options.
 
@@ -38,6 +38,7 @@ Submit only if `recommendedMode=auto` and `autoApproval.approved=true`. If appro
 | `rdp_inspect(project, suite)` | Check the snapshot, desktop mode and approval. |
 | `rdp_queue()` | View the current queue. |
 | `rdp_submit(project, suite, requestId)` | Equivalent to `run -RequireAutoApproval -WaitSeconds 0`. Returns without waiting for completion. |
+| `rdp_compare(prebuiltSnapshot, onDemandSnapshot, budgetSeconds, requestId)` | Queue an approved FrameRai comparison and use the original ID to check progress or wait. |
 | `rdp_status(jobId)` | Check status and any available estimates. |
 | `rdp_observe(jobId, screenshot?)` | Inspect a running job's foreground and visible windows. Only an explicit `true` requests a single image. |
 | `rdp_view(jobId)` | Open or reuse a local read-only viewer only at the user's explicit request. The reply contains no images. |
@@ -46,16 +47,24 @@ Submit only if `recommendedMode=auto` and `autoApproval.approved=true`. If appro
 
 Generate and save a new `requestId` for each new test. Use `[guid]::NewGuid().ToString('N')` for 32 lowercase hexadecimal characters. The same value is the `jobId`. If the reply is lost, look up that ID first. If a retry is necessary, reuse the ID and original request to avoid a second run.
 
-MCP submits one job at a time. For consecutive runs in one queue slot, use `group` via the CLI or Skill. All suites must belong to one registered project and have approval for unattended, standard-user execution.
+For a group of ordinary registered suites, use [`group -Suites`](usage.en.md#compare-runs) via the CLI or Skill.
 
-Submit and status accept optional `impact` (`background` or `blocking`) and `neededBy` including seconds and a time zone (for example, `2030-05-01T16:00:00+08:00`). Hints affect only the current [estimate](usage.en.md#quiet-time-estimates) and leave queue order unchanged.
+For ordinary suites, submit and status accept optional `impact` (`background` or `blocking`) and `neededBy` including seconds and a time zone (for example, `2030-05-01T16:00:00+08:00`). Hints affect only the current [estimate](usage.en.md#quiet-time-estimates) and leave queue order unchanged.
 
 Tools return filtered results as both `structuredContent` and JSON text, omitting runner accounts, internal paths and grant IDs. Images use a separate [MCP content block](https://modelcontextprotocol.io/specification/2025-11-25/server/tools).
 
 - `waitExpired=true` ends only the current wait. The job can still run. Wait again with the same ID.
 - Closing the client or cancelling a wait does not undo a submit or cancel request already in progress. After `cancellationRequested=true`, check the final state using the original ID.
 - `approvalRequired` means approval is missing. Stop submitting and check permissions.
-- `isError=false` means the tool returned a result. A successful test requires `state=passed` with `exitCode=0`. For jobs submitted through MCP, verify `managed=true` and `autoApproved=true`. [Check the local result](usage.en.md#retrieve-results) and expected artifacts using the original ID.
+- `isError=false` means the tool returned a result. A successful test requires `state=passed` with `exitCode=0`. For `rdp_submit` jobs, verify `managed=true` and `autoApproved=true`. [Check the local result](usage.en.md#retrieve-results) and expected artifacts using the original ID.
+
+## FrameRai ReimportMonitor
+
+Use `rdp_compare` only when the user explicitly requests a comparison and has [approved the snapshot pair and budget cap](installation.en.md#framerai-reimportmonitor). The project is fixed to `framerai`. All four arguments are required. Paths, scripts, session IDs and additional options are rejected.
+
+- Use distinct nonzero 32-character lowercase hex directory IDs for `prebuiltSnapshot` and `onDemandSnapshot`, in that order. Set `budgetSeconds` to an integer from 30 to 1800 within the approved cap. Generate a fresh group ID for `requestId`.
+- Stop on `approvalRequired`. MCP cannot grant approval. Do not switch entry points to retry.
+- Call `rdp_status` or `rdp_wait` with the original group ID. A `waitExpired=true` reply ends only the wait. Check each entry in `items` for `probe`, `prebuilt` and `ondemand` against [local receipts](usage.en.md#framerai-reimportmonitor). Groups do not support cancellation, observation or viewing.
 
 ## Observe a running test
 

@@ -88,7 +88,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.13.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.14.0') { throw "Unexpected version of $name" }
 }
 & .\scripts\Invoke-RdpTest.ps1 -Action desktop -InstallRoot $runner
 ~~~
@@ -383,6 +383,19 @@ text(output)
 ~~~
 
 保留本轮调用。用 `functions.wait` 收取同一调用的完整结果，没有其他工作时可以直接挂起等待。核对命令退出码及 JSON 中的 ID、状态、审批和结果文件，`unverified` 需要排查命令错误。这里的空输入只收取同一进程的输出。旧入口和 `refresh` 可以用相同方式等待原提交命令返回，不能对这两类任务另发 `wait`。若宿主没有后台通知接口，直接等待同一条 PowerShell 命令返回。工具中断时保留 ID，恢复后再等同一个任务。关闭对话或结束本轮后不会自动发起新对话。不要为此添加定时任务、弹窗或跨对话消息。
+
+### FrameRai 对照授权
+
+v0.3.14 起，`rdp_compare` 仅提交已适配的 FrameRai 旧入口对照。必须由用户明确授权具体的预建和按需快照及预算上限。授权脚本位于对应版本的源码仓库，使用普通提交账号，不能通过 MCP 授权。下列变量分别为已核对的两个快照目录 ID。
+
+~~~powershell
+$approval = '.\projects\framerai\Set-ComparisonApproval.ps1'
+& $approval -PrebuiltSnapshot $prebuiltId -OnDemandSnapshot $onDemandId -MaxBudgetSeconds 1200
+# 撤销时使用原来的一对 ID
+# & $approval -PrebuiltSnapshot $prebuiltId -OnDemandSnapshot $onDemandId -Revoke
+~~~
+
+同一安装的当前账号一次只保留一对授权。快照、旧入口部署或预算上限改变时，先撤销原授权，再由用户明确批准新范围。收到 `approvalRequired` 不自动改授权或改用同步入口。已提交的对照组用原组 ID 调用 `rdp_status`、`rdp_wait`，等待到期不会取消任务。
 
 ### 接入已有调度器
 

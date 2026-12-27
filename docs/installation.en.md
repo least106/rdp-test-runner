@@ -93,7 +93,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.13.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.14.0') { throw "Unexpected version of $name" }
 }
 ~~~
 
@@ -143,7 +143,7 @@ To switch an existing installation, wait for the queue and managed desktop to fi
 
 ## FrameRai ReimportMonitor
 
-Only [FrameRai's legacy comparison](usage.en.md#framerai-reimportmonitor) needs this extra installation. Registered suites can already run in groups. Update the runner and Skill to v0.3.13 or later. The current account's `FrameRai-IsolatedTests` task must already share the runner queue through `.jobs\dispatch.lock` under the test root.
+Only [FrameRai's legacy comparison](usage.en.md#framerai-reimportmonitor) needs this extra installation. Registered suites can already run in groups. The synchronous CLI requires v0.3.13 or later. MCP comparisons require both the runner and Skill at v0.3.14 or later. The current account's `FrameRai-IsolatedTests` task must already share the runner queue through `.jobs\dispatch.lock` under the test root.
 
 Run this once from the root of the [matching source checkout](../projects/framerai/). The Skill ZIP excludes this optional adapter. Use ordinary privileges and 64-bit PowerShell 7.6 or a newer 7.x release when both scheduled tasks are idle.
 
@@ -157,6 +157,19 @@ $adapter = '.\projects\framerai\Install-Comparison.ps1'
 ~~~
 
 Under the shared lock the installer backs up the dispatcher and worker, adds group support and installs a separate copy of the test script. The regular test script, global snapshot and scheduled tasks stay unchanged. See `backup` for the original files. A failed write triggers rollback. Restore refuses to overwrite external changes. Restore before replacing project scripts or uninstalling.
+
+### Optional MCP comparison approval
+
+With explicit consent, the submitting account can approve one snapshot pair at a time per installation for [`rdp_compare`](mcp.en.md#framerai-reimportmonitor), with a budget cap of 30–1800 seconds. Run these commands from the same source checkout. Revoke the original pair before approving changes to the snapshots, legacy deployment or cap. Skip this step for the synchronous CLI.
+
+~~~powershell
+$approval = '.\projects\framerai\Set-ComparisonApproval.ps1'
+$prebuilt = Read-Host 'Prebuilt snapshot ID'
+$onDemand = Read-Host 'On-demand snapshot ID'
+& $approval -PrebuiltSnapshot $prebuilt -OnDemandSnapshot $onDemand -MaxBudgetSeconds 1200
+# To revoke, use the same pair of IDs
+# & $approval -PrebuiltSnapshot $prebuilt -OnDemandSnapshot $onDemand -Revoke
+~~~
 
 ## Uninstall
 

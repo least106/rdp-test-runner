@@ -7,6 +7,10 @@ $source = Split-Path $PSScriptRoot -Parent
 . "$PSScriptRoot\McpTestClient.ps1"
 
 function Assert-Mcp($Ok, $Detail) { if (!$Ok) { throw $Detail } }
+function Get-ComparisonId([string]$Case) { 'ce' + $Case + ('a' * 28) }
+function Assert-ComparisonPrivacy($Reply) {
+    Assert-Mcp (($Reply | ConvertTo-Json -Depth 12) -notmatch 'private-|manifestHash|originSessionId|"snapshot"|4{32}|5{32}') 'Leaked comparison inputs or private runner data.'
+}
 function Send-Call($Id, $Tool, $Arguments) {
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/call';id=$Id;params=@{name=$Tool;arguments=$Arguments}}
 }
@@ -32,11 +36,72 @@ try {
     [IO.Compression.ZipFile]::ExtractToDirectory("$homeDir\kit.zip","$homeDir\kit [test]")
     $entry = "$homeDir\kit [test]\rdp-test-runner\scripts\Start-RdpMcp.ps1"
     New-RdpCoreBinary "$lab\RdpCore.dll"
-    [IO.File]::WriteAllText("$lab\runner.json",'{}')
+    [IO.File]::WriteAllText("$lab\runner.json",(@{stateRoot=$lab} | ConvertTo-Json))
+    [void][IO.Directory]::CreateDirectory("$lab\inbox\$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)")
     [IO.File]::WriteAllText("$lab\rdp-test.ps1",@'
 $action=$args[0]
+if ($action -eq 'cancel' -and $args[1].StartsWith('ce')) { [Console]::Error.WriteLine('A group summary is read-only'); exit 1 }
 [IO.File]::WriteAllText("$PSScriptRoot\$action.called",'yes')
 [Console]::Error.WriteLine('private-debug')
+function Write-Comparison($Key, $Budget) {
+    # Model one atomic group summary per request. The case code selects its current generation.
+    $case=$Key.Substring(2,2)
+    $start=[DateTimeOffset]::Parse('2030-01-02T12:00:00Z')
+    $items=foreach ($i in 0..2) {
+        $probe=$i -eq 0
+        @{id=([string]($i+1))*32;role=('probe','prebuilt','ondemand')[$i];mode=$(if ($probe) {'Probe'} else {'ReimportMonitor'})
+            snapshot=($null,('4'*32),('5'*32))[$i];manifestHash=$(if (!$probe) {'a'*64});path='private-path'
+            state='passed';reason=$null;dispatched=$true;exitCode=0;session=4;checks=$(if (!$probe) {16})
+            started=$start.AddSeconds(2*$i).ToString('o');finished=$start.AddSeconds(2*$i+1).ToString('o');workerPowerShell='7.6.11'}
+    }
+    $g=@{id=$Key;mode='group';legacy=$true;project='framerai';sequence=1;state='passed';exitCode=0;reason=$null
+        budgetSeconds=$Budget;queuedAt=$start.AddSeconds(-1).ToString('o');started=$start.ToString('o')
+        deadlineUtc=$start.AddSeconds($Budget).ToString('o');finished=$start.AddSeconds(6).ToString('o')
+        autoApproved=$true;managed=$true;session=4;originSessionId=1;intent='private-intent';approvalId='private-grant';items=$items}
+    if ($case -in '00','01','03','08') {
+        foreach ($item in $items) {
+            if ($case -ne '00' -and $item.role -ne 'ondemand') { continue }
+            $item.state='pending';$item.dispatched=$false
+            foreach ($name in 'id','exitCode','session','started','finished','checks','workerPowerShell') { $item[$name]=$null }
+        }
+    }
+    switch ($case) {
+        '00' { $g.state='queued'; $g.managed=$false
+            foreach ($name in 'sequence','started','deadlineUtc','finished','session','exitCode') { $g[$name]=$null } }
+        {$_ -in '01','08'} {
+            $g.state='running'; $g.finished=$g.exitCode=$null
+            $items[1].state='running'
+            foreach ($name in 'exitCode','started','finished','checks','workerPowerShell') { $items[1][$name]=$null }
+        }
+        '03' { $g.state='timedOut'; $g.exitCode=124; $g.finished=$g.deadlineUtc
+            $items[2].state='skipped'; $items[2].reason=$g.reason='groupTimeout' }
+        '04' { $g.state=$items[1].state='testFailed'; $items[1].exitCode=$g.exitCode=19; $g.reason='childFailed' }
+        '05' { [Console]::Error.WriteLine('Comparison approval required.'); exit 1 }
+        '06' { $g.Remove('autoApproved'); $g.Remove('managed') }
+        '07' { [Console]::Error.WriteLine('Reserved request ID.'); exit 1 }
+        '08' { $g.state='environmentFailed'; $g.exitCode=1; $g.reason='coordinatorStopped'; $g.finished=$start.AddSeconds(3).ToString('o')
+            $items[1].state='unknown'; $items[1].reason='private-error'; $items[2].state='skipped'; $items[2].reason=$g.reason }
+        '10' { $g.autoApproved=$false }
+        '11' { $g.managed=$false }
+        '12' { $g.id='f'*32 }
+        '13' { $items[1].role='ondemand' }
+        '14' { $items[0].mode='ReimportMonitor' }
+        '15' { $items[2].snapshot='6'*32 }
+        '16' { $items[2].id=$items[1].id }
+        '17' { $items[1].checks=0 }
+        '18' { $items[2].dispatched=$false }
+        '19' { $g.budgetSeconds++ }
+        '20' { $g.items=$items[0..1] }
+        '21' { $g.legacy=$false }
+        '22' { $g.project='another' }
+        '23' { $items[0].started='private-time' }
+        '24' { $items[1].workerPowerShell='private-version' }
+        '25' { $items[0].session=2 }
+        '26' { $items[1].snapshot='6'*32 }
+    }
+    ConvertTo-Json -InputObject $g -Depth 6 -Compress
+    exit ([int]$g.exitCode)
+}
 switch ($action) {
     projects { '[]'; exit 0 }
     view {
@@ -101,8 +166,14 @@ switch ($action) {
         ConvertTo-Json -Compress -InputObject @{id=$key;state='queued';project='demo';suite='smoke'}
         exit 0
     }
+    compare {
+        $key=$args[8];$budget=[int]$args[6]
+        if (($args -join ' ') -cne "compare --prebuilt-snapshot $('4'*32) --on-demand-snapshot $('5'*32) --budget-seconds $budget --request-id $key") { exit 1 }
+        Write-Comparison $key $budget
+    }
     status {
         $key=$args[1]
+        if ($key.StartsWith('ce')) { Write-Comparison $key 120 }
         if ($key.StartsWith('a')) {
             [IO.File]::WriteAllText("$PSScriptRoot\$key.waiting","$PID")
             Start-Sleep -Seconds 12
@@ -156,13 +227,21 @@ switch ($action) {
     Send-McpTestMessage $server $init
     $reply = Read-McpTestReply $server
     Assert-Mcp ($reply.result.protocolVersion -ceq '2025-11-25') 'Failed version negotiation.'
-    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.13') 'Stale MCP package version.'
+    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.14') 'Stale MCP package version.'
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/list","id":1}' -32600
     Send-McpTestMessage $server @{jsonrpc='2.0';method='notifications/initialized'}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/list';id=2}
     $tools = (Read-McpTestReply $server).result.tools
-    Assert-Mcp ($tools.Count -eq 9 -and !($tools | Where-Object { $_.inputSchema.additionalProperties -ne $false }) -and
-        ($tools | Where-Object { $_.annotations.destructiveHint }).Count -eq 2) 'Check tool schemas.'
+    Assert-Mcp ($tools.Count -eq 10 -and !($tools | Where-Object { $_.inputSchema.additionalProperties -ne $false }) -and
+        ($tools | Where-Object { $_.annotations.destructiveHint }).Count -eq 3) 'Check tool schemas.'
+    $comparison=$tools | Where-Object name -CEQ rdp_compare
+    $schema=$comparison.inputSchema
+    $fields='budgetSeconds onDemandSnapshot prebuiltSnapshot requestId'
+    Assert-Mcp ($comparison.annotations.destructiveHint -and !$comparison.annotations.readOnlyHint -and $comparison.annotations.idempotentHint -and
+        ($schema.required | Sort-Object) -join ' ' -ceq $fields -and
+        ($schema.properties.PSObject.Properties.Name | Sort-Object) -join ' ' -ceq $fields -and
+        $schema.properties.budgetSeconds.type -ceq 'integer' -and $schema.properties.budgetSeconds.minimum -eq 30 -and
+        $schema.properties.budgetSeconds.maximum -eq 1800) 'Unsafe comparison schema.'
     $watch = $tools | Where-Object name -CEQ rdp_observe
     Assert-Mcp ($watch.annotations.readOnlyHint -and $watch.inputSchema.properties.screenshot.type -ceq 'boolean' -and
         $watch.inputSchema.properties.screenshot.default -is [bool] -and !$watch.inputSchema.properties.screenshot.default -and
@@ -177,9 +256,26 @@ switch ($action) {
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/call","id":4,"params":{"name":"rdp_launch"}}' -32602
     $id='b'*32
     $submit=@{requestId=$id;project='demo';suite='smoke'}
+    $compare=@{prebuiltSnapshot='4'*32;onDemandSnapshot='5'*32;budgetSeconds=120;requestId=(Get-ComparisonId '00')}
+    Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/call';params=@{name='rdp_compare';arguments=$compare}}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/call';params=@{name='rdp_submit';arguments=$submit}}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/call';params=@{name='rdp_view';arguments=@{jobId=$id}}}
     Assert-Ping 'ignore notifications'
+    foreach ($field in $compare.Keys) {
+        $bad=$compare.Clone(); $bad.Remove($field)
+        $r=Invoke-McpTestTool $server rdp_compare $bad
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidArguments') "Missing comparison field $field accepted."
+    }
+    foreach ($invalid in @(@{budgetSeconds=29},@{budgetSeconds=1801},@{budgetSeconds='120'},@{budgetSeconds=31.5},@{budgetSeconds=$true},
+        @{prebuiltSnapshot=$compare.onDemandSnapshot},@{prebuiltSnapshot='0'*32},@{prebuiltSnapshot='A'*32},@{prebuiltSnapshot=@($id)},
+        @{onDemandSnapshot='..\snapshot'},@{onDemandSnapshot='0'*32},@{onDemandSnapshot='A'*32},@{onDemandSnapshot=$id+[char]10},
+        @{requestId='0'*32},@{requestId='A'*32},@{project='framerai'},@{sessionId=4},@{mode='group'},@{installRoot='elsewhere'},
+        @{approvalId='grant'},@{requireAutoApproval=$false},@{managed=$false},@{suites='smoke'})) {
+        $bad=$compare.Clone()
+        foreach ($field in $invalid.Keys) { $bad[$field]=$invalid[$field] }
+        $r=Invoke-McpTestTool $server rdp_compare $bad
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidArguments') "Unsafe comparison parameter $($invalid.Keys) accepted."
+    }
     foreach ($invalid in @(@{},@{jobId=$id},@{sessionId=1},@{installRoot='elsewhere'},@{mode='interactive'},
         @{project='..\demo'},@{suite='NUL'},@{requestId='0'*32},@{requestId='F'*32},@{impact='urgent'},
         @{neededBy='2030-01-02'},@{project=@('demo')},@{suite="smoke"+[char]10})) {
@@ -226,6 +322,73 @@ switch ($action) {
         Assert-Mcp ($r.isError -and ($r|ConvertTo-Json -Depth 10) -notmatch 'private-') 'Invalid receipt or raw CLI error exposed.'
     }
     'PASS guarded runner arguments, redaction, arrays, nonzero job outcomes and receipt identity'
+
+    foreach ($budget in 30,1800) {
+        $request=$compare.Clone(); $request.budgetSeconds=$budget
+        if ($budget -eq 1800) { $request.requestId=$request.requestId.Replace('a','b') }
+        $r=Invoke-McpTestTool $server rdp_compare $request
+        $group=$r.structuredContent
+        Assert-Mcp (!$r.isError -and $group.id -ceq $request.requestId -and $group.mode -ceq 'group' -and $group.legacy -and
+            $group.project -ceq 'framerai' -and $group.budgetSeconds -eq $budget -and $group.state -ceq 'queued' -and
+            $group.autoApproved -and $group.managed -eq $false -and ($group.items.role -join ' ') -ceq 'probe prebuilt ondemand' -and
+            !($group.items | Where-Object { $_.id -or $_.dispatched -or $_.state -cne 'pending' })) "Bad queued comparison at $budget seconds."
+        Assert-ComparisonPrivacy $r
+    }
+    foreach ($case in '05','07') {
+        $request=$compare.Clone(); $request.requestId=Get-ComparisonId $case
+        $r=Invoke-McpTestTool $server rdp_compare $request
+        $reason=if ($case -eq '05') { 'approvalRequired' } else { 'requestConflict' }
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq $reason -and $r.structuredContent.id -ceq $request.requestId) "Expected $reason."
+        Assert-ComparisonPrivacy $r
+    }
+    $running=Get-ComparisonId '01'
+    $r=Invoke-McpTestTool $server rdp_wait @{jobId=$running;until='started';waitSeconds=2}
+    Assert-Mcp (!$r.isError -and $r.structuredContent.state -ceq 'running' -and !$r.structuredContent.waitExpired -and
+        ($r.structuredContent.items.state -join ' ') -ceq 'passed running pending') 'Lost comparison progress on wait for start.'
+    Assert-ComparisonPrivacy $r
+    $r=Invoke-McpTestTool $server rdp_wait @{jobId=$running;waitSeconds=1}
+    Assert-Mcp (!$r.isError -and $r.structuredContent.waitExpired -and $r.structuredContent.state -ceq 'running' -and
+        $r.structuredContent.items[1].dispatched) 'Local wait expiry changed the group outcome.'
+    Assert-ComparisonPrivacy $r
+    $r=Invoke-McpTestTool $server rdp_cancel @{jobId=$running}
+    Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'groupReadOnly') 'Group cancellation appeared successful.'
+    Assert-ComparisonPrivacy $r
+    'PASS guarded comparison submission, approval and conflict refusal, start, wait expiry and read-only group cancellation'
+
+    $request=$compare.Clone(); $request.requestId=Get-ComparisonId '02'
+    foreach ($r in @((Invoke-McpTestTool $server rdp_compare $request),(Invoke-McpTestTool $server rdp_wait @{jobId=$request.requestId}))) {
+        $group=$r.structuredContent
+        Assert-Mcp (!$r.isError -and $group.state -ceq 'passed' -and $group.exitCode -eq 0 -and $group.managed -and $group.autoApproved -and
+            ($group.items.mode -join ' ') -ceq 'Probe ReimportMonitor ReimportMonitor' -and $group.items[0].id -ceq ('1'*32) -and
+            $group.items[1].checks -eq 16 -and $group.items[2].checks -eq 16 -and $group.items[2].workerPowerShell -ceq '7.6.11' -and
+            ($r.content[0].text | ConvertFrom-Json).items[2].id -ceq ('3'*32)) 'Replay or wait lost verified comparison results.'
+        Assert-ComparisonPrivacy $r
+    }
+    $r=Invoke-McpTestTool $server rdp_status @{jobId=(Get-ComparisonId '03')}
+    $group=$r.structuredContent
+    Assert-Mcp (!$r.isError -and $group.state -ceq 'timedOut' -and $group.reason -ceq 'groupTimeout' -and $group.exitCode -eq 124 -and
+        $group.items[2].state -ceq 'skipped' -and !$group.items[2].dispatched -and !$group.items[2].id) 'Lost group timeout or skipped item.'
+    Assert-ComparisonPrivacy $r
+    $r=Invoke-McpTestTool $server rdp_wait @{jobId=(Get-ComparisonId '04')}
+    Assert-Mcp (!$r.isError -and $r.structuredContent.exitCode -eq 19 -and $r.structuredContent.items[1].exitCode -eq 19 -and
+        $r.structuredContent.items[2].state -ceq 'passed') 'Child failure obscured the next comparison result.'
+    Assert-ComparisonPrivacy $r
+    $r=Invoke-McpTestTool $server rdp_status @{jobId=(Get-ComparisonId '06')}
+    Assert-Mcp (!$r.isError -and $r.structuredContent.items.Count -eq 3 -and
+        !($r.structuredContent.PSObject.Properties.Name -match '^(autoApproved|managed)$')) 'Old group became unreadable or gained approval.'
+    Assert-ComparisonPrivacy $r
+    $request.requestId=Get-ComparisonId '08'
+    $r=Invoke-McpTestTool $server rdp_compare $request
+    Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'coordinatorStopped' -and
+        ($r.structuredContent.items.state -join ' ') -ceq 'passed unknown skipped') 'Lost interrupted coordinator or ambiguous child receipt.'
+    Assert-ComparisonPrivacy $r
+    foreach ($case in @(6)+(10..26)) {
+        $request.requestId=Get-ComparisonId $case.ToString('D2')
+        $r=Invoke-McpTestTool $server rdp_compare $request
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidReceipt') "Malformed comparison $case accepted."
+        Assert-ComparisonPrivacy $r
+    }
+    'PASS comparison replay, child results, timeout, old summaries, receipt binding and private input filtering'
 
     $exits=$content.exitReceipt
     Assert-Mcp ($exits.windowsRequest -ceq 'attempted' -and $exits.stage -ceq 'completed' -and $exits.remaining -eq 1 -and

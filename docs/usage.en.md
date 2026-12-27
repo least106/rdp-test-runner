@@ -62,7 +62,7 @@ $id = [guid]::NewGuid().ToString('N')
 
 Keep the submitting process running. The group holds one queue position until it finishes. From a second terminal, query the group ID for progress and each `items[].id` for its own result and artifacts. Repeating the original ID and arguments returns the existing summary. After an interruption, check the original IDs before starting a new run.
 
-- List 2–8 entries separated by commas. Repeats are allowed. An optional leading `@probe` counts as one entry. Each suite must use the same snapshot and managed desktop. The runner rechecks authorization before dispatch. Registered projects use `-Suites` without an adapter. MCP cannot submit groups directly.
+- List 2–8 entries separated by commas. Repeats are allowed. An optional leading `@probe` counts as one entry. Each suite must use the same snapshot and managed desktop. The runner rechecks authorization before dispatch. Registered projects use `-Suites` via the CLI or Skill without an adapter.
 - The 5–1800 second budget starts at admission and includes desktop setup and handoffs. Individual timeouts still apply. At the deadline the worker stops the active step and the group skips remaining steps. Cleanup and result reporting can take a few extra seconds.
 - A test failure allows the comparison to continue. The group returns the first failing test's exit code. An environment failure, authorization change, queue pause or timeout stops further dispatch. Unstarted items are marked `skipped`. Other jobs cannot interleave, though machine load and cache state can still change.
 
@@ -70,7 +70,7 @@ Keep the submitting process running. The group holds one queue position until it
 
 For FrameRai's legacy entry point, [install the adapter once](installation.en.md#framerai-reimportmonitor). Prepare two trusted dynamic scaling snapshots with the same build, media, dependencies and arguments. Add `-PrepareScale` only to the prebuilt variant. Both require scaler reuse, the helper thread, fast seek and pressure sampling. Leave fixed zoom and queue stall injection off. If your staging command changes the global manifest, wait until other tests finish before staging.
 
-Use the two distinct directory names under `.deps\reimport-monitor-snapshots\` in the test root. Each ID consists of 32 lowercase hex digits. Submission leaves the global selection alone.
+Use the two distinct directory names under `.deps\reimport-monitor-snapshots` in the test root. Each ID must be nonzero and contain 32 lowercase hex digits. With [separate approval for this pair](installation.en.md#optional-mcp-comparison-approval), you can [submit and wait through MCP](mcp.en.md#framerai-reimportmonitor). The synchronous commands below leave the global selection alone.
 
 ~~~powershell
 $prebuilt = Read-Host 'Prebuilt snapshot ID'

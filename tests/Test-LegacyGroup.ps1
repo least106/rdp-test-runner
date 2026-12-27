@@ -92,6 +92,14 @@ try {
         'wrongSession' { $request.targetSessionId=1 }
         'wrongTicket' { $request.sequence++ }
         'expired' { $RdpLegacyBatch.deadline=[DateTimeOffset]::UtcNow.AddSeconds(-1) }
+        'revoked' { if ($case.calls -eq 1) { [IO.File]::Delete($permitFile) } }
+        'replaced' {
+            if ($case.calls -eq 1) {
+                $other=Read-RdpJson $permitFile
+                $other.grantId=[guid]::NewGuid().ToString('N')
+                Write-RdpJson $permitFile $other -Replace
+            }
+        }
         'stolen' {
             $ticketFile="$inbox\$($slot.groupId).turn.json"
             $ticket=Read-RdpJson $ticketFile
@@ -235,6 +243,36 @@ try {
     Confirm-Test (![IO.File]::Exists("$inbox\$new.group.json")) 'Invalid input consumed a ticket.'
     Set-FakeSnapshot $demand $false
     'PASS original request is idempotent, role swaps and input drift are rejected before admission'
+    $permitFile="$inbox\framerai-comparison.approval.json"
+    $permit=New-RdpComparisonApproval $config $identity $pre $demand 60
+    Confirm-Rejected { Invoke-RdpFrameComparison $config $identity $inbox $pre $demand 30 $new -ExpectedGrant $permit.grantId }
+    Write-RdpJson $permitFile $permit
+    Confirm-Rejected { Invoke-RdpFrameComparison $config $identity $inbox $pre $demand 61 $new -Background }
+    Confirm-Rejected { Invoke-RdpFrameComparison $config $identity $inbox $pre $demand 30 $new -ExpectedGrant ('d'*32) }
+    Confirm-Rejected { Invoke-RdpFrameComparison $config $identity $inbox $pre $demand 30 $g.id -Background }
+    foreach ($change in @{maxBudgetSeconds=90},@{prebuilt=$demand},@{binding=('C'*64)},@{userSid='other'},@{version='1'}) {
+        $bad=$permit.psobject.Copy()
+        foreach ($field in $change.Keys) { $bad.$field=$change.$field }
+        Write-RdpJson $permitFile $bad -Replace
+        Confirm-Rejected { Invoke-RdpFrameComparison $config $identity $inbox $pre $demand 30 $new -ExpectedGrant $permit.grantId }
+    }
+    Confirm-Test (![IO.File]::Exists("$inbox\$new.group.json")) 'Rejected pair took a ticket.'
+    'PASS comparison requires a matching local grant, exact deployment, budget and identity, separate from manual groups'
+    foreach ($n in 'approved','revoked','replaced') {
+        Write-RdpJson $permitFile $permit -Replace:([IO.File]::Exists($permitFile))
+        $case=@{name=$n;calls=0;selected=0;id=[guid]::NewGuid().ToString('N');locked=$false;busy=$false}
+        $approved=Invoke-RdpFrameComparison $config $identity $inbox $pre $demand 30 $case.id -ExpectedGrant $permit.grantId
+        if ($n -eq 'approved') {
+            Confirm-Test ($approved.autoApproved -and $approved.managed -and $approved.state -ceq 'passed' -and $case.calls -eq 3) 'Approved group failed.'
+            [IO.File]::Delete($permitFile)
+            $replay=Invoke-RdpFrameComparison $config $identity $inbox $pre $demand 30 $case.id -Background
+            Confirm-Test ($replay.id -ceq $approved.id -and $replay.items[2].id -ceq $approved.items[2].id -and $case.calls -eq 3) 'Client replay started work.'
+        } else {
+            Confirm-Test ($approved.reason -ceq 'approvalRequired' -and $case.calls -eq 1 -and !$approved.items[1].dispatched -and
+                $approved.items[2].state -ceq 'skipped' -and ![IO.File]::Exists("$inbox\$($case.id).turn.json")) 'Revoked consent accepted.'
+        }
+    }
+    'PASS idempotent client recovery, deletion and replacement at the shared dispatch lock'
     $g=Invoke-Scenario 'assertion'
     Confirm-Test ($g.state -ceq 'testFailed' -and $g.exitCode -eq 8 -and $g.items[2].state -ceq 'passed') 'Assertion discarded comparison.'
     $g=Invoke-Scenario 'probeFailed'

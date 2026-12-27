@@ -218,6 +218,14 @@ exit 0
     New-RdpFrameworkImage "$runner\RdpCore.dll" @('[assembly:System.Reflection.AssemblyVersion("0.3.12.0")] public class PriorCore {}') -Target library
     $detail=Call-Entry ($pairArgs+@('-BudgetSeconds','30')) 1
     Require ($detail -like '*Update the runner to v0.3.13*') 'A comparison reached an incompatible runner.'
+    $async=@('-Action','compare','-RequestId',('d'*32),'-BudgetSeconds','30')+$prebuilt+$onDemand
+    $detail=Call-Entry $async 1
+    Require ($detail -like '*Update the runner to v0.3.14*') 'MCP could use a runner without pair approval checks.'
+    foreach ($extra in @('-Project','framerai'),@('-SessionId','2'),@('-Suites','a,b'),@('-WaitSeconds','0')) {
+        $detail=Call-Entry ($async+$extra) 1
+        Require ($detail -notlike '*Update the runner*') 'Unexpected comparison options reached the runner.'
+    }
+    'PASS approved comparisons reject older runners and extra parameters'
     $reply=Call-Entry $view 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "view $id") 'Viewer changed the job ID or leaked options.'
     'PASS opening the viewer forwards only the original ID to a compatible runner'

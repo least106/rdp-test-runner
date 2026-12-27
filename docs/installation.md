@@ -124,7 +124,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.13.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.14.0') { throw "Unexpected version of $name" }
 }
 ~~~
 
@@ -148,7 +148,7 @@ foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManage
 
 ## FrameRai ReimportMonitor
 
-仅使用 [FrameRai 旧入口连续对照](usage.md#framerai-reimportmonitor)时需要额外安装。普通登记项目可直接分组。先将执行器和 Skill 升级到 v0.3.13 或更高版本。确认当前账号的 `FrameRai-IsolatedTests` 已通过测试根目录下的 `.jobs\dispatch.lock` 接入本机队列。
+仅使用 [FrameRai 旧入口连续对照](usage.md#framerai-reimportmonitor)时需要额外安装。普通登记项目可直接分组。同步 CLI 需要 v0.3.13+，MCP 对照需要 v0.3.14+ 的执行器和 Skill。确认当前账号的 `FrameRai-IsolatedTests` 已通过测试根目录下的 `.jobs\dispatch.lock` 接入本机队列。
 
 在与执行器版本匹配的[源码仓库](../projects/framerai/)根目录执行一次。适配器不在 Skill 压缩包内。使用普通权限 64 位 PowerShell 7.6 或更新的 7.x，两个计划任务均需空闲。
 
@@ -162,6 +162,19 @@ $adapter = '.\projects\framerai\Install-Comparison.ps1'
 ~~~
 
 安装器取得共享锁后备份旧调度和执行脚本，添加分组入口及独立的测试脚本副本。原单项脚本、全局快照和计划任务保持不变。备份见返回的 `backup` 路径。写入失败会尝试回滚，恢复时发现外部改动会停止。更换项目端脚本或卸载前先恢复。
+
+### 可选的 MCP 对照授权
+
+只有本人明确同意后，才在同一源码仓库根目录为 [`rdp_compare`](mcp.md#framerai-reimportmonitor) 授权。同一安装的当前账号只保留一对快照及其预算上限（30 至 1800 秒）。更换快照、旧入口部署或上限时，先撤销原授权，再确认新范围。仅用同步 CLI 时无需此步骤。
+
+~~~powershell
+$approval = '.\projects\framerai\Set-ComparisonApproval.ps1'
+$prebuilt = Read-Host '预建快照 ID'
+$onDemand = Read-Host '按需快照 ID'
+& $approval -PrebuiltSnapshot $prebuilt -OnDemandSnapshot $onDemand -MaxBudgetSeconds 1200
+# 撤销时使用同一对 ID
+# & $approval -PrebuiltSnapshot $prebuilt -OnDemandSnapshot $onDemand -Revoke
+~~~
 
 ## 卸载
 

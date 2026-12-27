@@ -128,7 +128,7 @@ v0.3.6 支持[更新排队](references/setup.md#升级执行器)。仅在用户�
 
 ## 同组连续测试
 
-仅在用户需要同一项目的用例连续运行时用 Skill 或 CLI。MCP 不提交组。不要为组切换到手动 RDP、修改授权或传入覆盖参数。
+同一项目的普通用例连续运行用 Skill 或 CLI。MCP 仅支持下方的 FrameRai 专用对照组。不要为分组切换到手动 RDP、修改授权或传入覆盖参数。
 
 ### 已登记用例
 
@@ -145,14 +145,20 @@ $groupId = [guid]::NewGuid().ToString('N')
 
 仅在用户明确要求比较预建和按需两种方式时使用 v0.3.13+。旧入口需要单独适配一次。仅在用户已授权更新该项目的旧入口时，从对应版本的 GitHub 源码运行 `projects/framerai/Install-Comparison.ps1 -TestRoot $testRoot -SourceRoot $frameRaiCheckout`。安装 Skill 不会自动改动项目。不要因检测到候选快照就安装或提交。
 
-先核对已批准的两份快照及各自用途。`$prebuiltId` 和 `$onDemandId` 是两个不同的快照目录名，均为 32 位小写十六进制。不可传路径、按目录时间猜选或混用 `-Suites`。
+先核对两份快照及各自用途。`$prebuiltId` 和 `$onDemandId` 是两个不同的快照目录名，均为非零的 32 位小写十六进制 ID。不可传路径、按目录时间猜选或混用 `-Suites`。
+
+**MCP（v0.3.14+）**　仅在用户明确要求且[已授权该快照对和预算](references/setup.md#framerai-对照授权)时，用 `rdp_compare(prebuiltSnapshot, onDemandSnapshot, budgetSeconds, requestId)`。四项必填，项目固定为 `framerai`。预算为 30 至 1800 秒的整数，不能超过已批上限。先生成并保存组 ID 作为 `requestId`。收到 `approvalRequired` 就停止，不自动授权、不换同步入口重试。
+
+用原组 ID 调用 `rdp_status` 或 `rdp_wait`。`waitExpired` 只表示本次等待到期，继续等原组。分别按 `items` 中的 `probe`、`prebuilt`、`ondemand` 核对结果。组不支持取消、观察或打开查看器。
+
+**同步 CLI（v0.3.13+）**　保留调用进程直到命令返回。
 
 ~~~powershell
 $groupId = [guid]::NewGuid().ToString('N')
 & $shell -NoProfile -NonInteractive -File $entry -Action group -Project framerai -PrebuiltSnapshot $prebuiltId -OnDemandSnapshot $onDemandId -BudgetSeconds 1800 -RequestId $groupId
 ~~~
 
-一组只排一次队，依次执行 Probe、预建和按需，入场后共享 30 至 1800 秒预算。保留提交进程和组 ID。中断时用 `-Action status -JobId $groupId` 核对原组，再按已派发的子任务 ID 查旧入口的 `.jobs/<ID>/result.json` 与项目产物。超时停止后续派发，不强杀已开始的旧任务。待任务安全结束、共享锁释放后才交接。不可因超时重提或将跳过项计为通过。
+一组只排一次队，依次执行 Probe、预建和按需，入场后共享 30 至 1800 秒预算。中断时用原组 ID 查状态，再按已派发的子任务 ID 查旧入口的 `.jobs/<ID>/result.json` 与项目产物。超时停止后续派发，不强杀已开始的旧任务。待任务安全结束、共享锁释放后才交接。不可因超时重提或将跳过项计为通过。
 
 ## 已授权项目的重新构建
 

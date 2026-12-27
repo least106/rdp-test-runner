@@ -69,7 +69,13 @@ foreach ($name in 'Core','Estimates','LegacyTiming','Queue','Worker','Launch','E
 
 在 PowerShell 7.6 及以上的 7.x 版本运行 `tests/Test-Observation.ps1`、`tests/Test-WindowCapture.ps1` 和 `tests/Test-JobView.ps1`，检查临时管道、授权撤销、进程归属、图像边界和无激活窗口。`tests/Test-Group.ps1` 验证同组串行派发、授权变更和时限。真实验收在受管测试桌面进行，检查按需显示、关闭查看器、任务结束后拒绝查看、独立回执和组外交接。
 
-`tests/Test-LegacyGroup.ps1` 验证旧入口的队列交接、预算与独立回执。`tests/Test-ComparisonAdapter.ps1` 在临时目录模拟计划任务，核对安装、失败回滚、快照绑定和保留外部改动。两者用 64 位 PowerShell 7.6 或更新的 7.x 运行。真实验收按[连续对照说明](usage.md#framerai-reimportmonitor)核对三项同一组 ID、队列序号和受管会话，子任务 ID 各异。超时后等待旧任务和共享锁释放，禁止重放仍在执行的子项。
+用 64 位 PowerShell 7.6 或更新的 7.x 运行以下旧入口回归。
+
+- `tests/Test-LegacyGroup.ps1` 验证交接、预算、独立回执及派发前撤销或更换授权。
+- `tests/Test-ComparisonAdapter.ps1` 在临时目录模拟计划任务，核对安装、失败回滚、快照绑定和保留外部改动。
+- `tests/Test-ComparisonApproval.ps1` 验证本机授权、撤销、并发写入及权限范围。
+
+真实验收按[连续对照说明](usage.md#framerai-reimportmonitor)核对三项共用同一组 ID、队列序号和受管会话，子任务 ID 各异。通过 MCP 提交时，先验证未授权拒绝，再用已获授权的一对快照提交，换客户端按原 ID 等待。回执应与原任务逐项一致。超时后等待旧任务和共享锁释放，禁止重放仍在执行的子项。
 
 `Test-Queue.ps1 -FullGrace` 另测完整的 60 秒等待期。分别运行 `Test-ExitReview.ps1 -SlowDispatch` 和 `Test-ExitReview.ps1 -SlowPreparation`，用真实文件锁模拟约 30 秒接单和 24 秒校验。两项都不请求提升权限。
 

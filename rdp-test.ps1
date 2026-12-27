@@ -199,7 +199,7 @@ try {
         Write-RdpReply @{state='verified';version=[RdpTest.QueueStore].Assembly.GetName().Version.ToString()}
         exit 0
     }
-    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumequeue','allowhandoff','run','resume','status','observe','view','group','cancel','stop','review','remind','claim','recover','delivered','drain','preparelaunch','launch') {
+    if ($command -notin 'sessions','projects','desktop','release','probe','inspect','refresh','queue','resources','pause','resumequeue','allowhandoff','run','resume','status','observe','view','group','compare','compare-worker','cancel','stop','review','remind','claim','recover','delivered','drain','preparelaunch','launch') {
         throw 'Usage: rdp-test sessions | projects | desktop | queue | resources | pause | resumeQueue | allowHandoff ID | release | probe [--session N] [--desktop managed|existing|auto] [--request-id ID] | refresh --project MANIFEST --suite NAME | inspect|run --project NAME|MANIFEST --suite NAME [--mode auto|interactive|assisted] [--approval auto] [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300] [--delivery tracked]] [--session N] [--wait SECONDS] [--set NAME=VALUE] | resume ID --session N [--high-load-apps NAMES] [--cleanup prompt|confirm|paths [--cleanup-app NAME | --cleanup-paths PATHS] --cleanup-description PURPOSE [--cleanup-grace 0-300] [--delivery tracked]] | prepareLaunch ID --paths PATHS [--foreground-last] | launch ID --paths PATHS --launch-id DIGEST [--foreground-last] | group --project NAME --suites CSV --budget-seconds N --request-id ID | view ID | observe ID [--screenshot] | status ID [--impact blocking|background] [--needed-by ISO8601] | cancel ID | stop ID | claim ID | remind ID --wait SECONDS | recover --wait SECONDS | delivered ID --offer ID | review ID --offer ID --choice keep|showUac|showConsoleUac [--batch ID]'
     }
     $identity = Get-RdpExecutionIdentity
@@ -240,6 +240,28 @@ try {
         exit 0
     }
     $inbox = Join-Path $config.stateRoot ('inbox\' + $identity.UserSid)
+    if ($command -in 'compare','compare-worker') {
+        . "$PSScriptRoot\Group.ps1"
+        . "$PSScriptRoot\LegacyGroup.ps1"
+        try {
+            if ($command -eq 'compare-worker') {
+                if ($args.Count -ne 6 -or ![RdpTest.QueueStore]::ValidId($args[5])) { throw 'Invalid comparison worker arguments.' }
+                $null=Invoke-RdpFrameComparison $config $identity $inbox $args[1] $args[2] ([int]$args[3]) $args[4] -ExpectedGrant $args[5]
+                exit 0
+            }
+            if ($args.Count -ne 9 -or $args[1] -cne '--prebuilt-snapshot' -or $args[3] -cne '--on-demand-snapshot' -or
+                $args[5] -cne '--budget-seconds' -or $args[6] -cnotmatch '\A[1-9][0-9]{0,3}\z' -or $args[7] -cne '--request-id') {
+                throw 'Expected compare --prebuilt-snapshot ID --on-demand-snapshot ID --budget-seconds N --request-id ID'
+            }
+            $reply=Invoke-RdpFrameComparison $config $identity $inbox $args[2] $args[4] ([int]$args[6]) $args[8] -Background
+            Write-RdpReply $reply
+            exit ([int]$reply.exitCode)
+        } catch {
+            if ($_.Exception.Message -cne 'Comparison approval required.') { throw }
+            [Console]::Error.WriteLine('Comparison approval required.')
+            exit 6
+        }
+    }
     if ($command -eq 'group') {
         if ($args.Count -eq 11 -and $args[1] -ceq '--project' -and $args[2] -ceq 'framerai' -and
             $args[3] -ceq '--prebuilt-snapshot' -and $args[5] -ceq '--on-demand-snapshot' -and

@@ -2,11 +2,11 @@
 
 [首页](../README.md) · [权限与安全](security.md) · [English](mcp.en.md)
 
-Codex 通过标准输入输出（stdio）调用本机执行器，与命令行共用队列和任务 ID。只提交已获[自动审批](security.md#自动审批)的普通权限用例，测试在工具管理的独立桌面运行。手动 RDP、管理员程序和 UAC 仍走原有流程。
+Codex 通过标准输入输出（stdio）调用本机执行器，与命令行共用队列和任务 ID。仅在受管桌面提交已获[自动审批](security.md#自动审批)的普通权限用例或[单独授权的 FrameRai 对照](#framerai-reimportmonitor)。手动 RDP、管理员程序和 UAC 仍走原有流程。
 
 ## 接入
 
-先[安装或升级到 v0.3.13](installation.md) 并[登记项目](usage.md#登记项目)。查看器和退出摘要需要同时更新适配器和执行器，再开启新对话。配置 MCP 不会自动授予用例权限。
+先将 Skill 和执行器都[升级到 v0.3.14](installation.md)，再开启新对话。普通项目需先[登记用例](usage.md#登记项目)。配置 MCP 不会自动授权。
 
 用普通权限启动 Codex，在 `~/.codex/config.toml` 添加以下配置。先把示例中的 `C:\CodexHome` 换成实际的 Codex 主目录，默认是 `%USERPROFILE%\.codex`。填写完整的绝对路径，使用 64 位 PowerShell 7.6 或更高的 7.x 版本。配置选项见 [Codex MCP 文档](https://developers.openai.com/codex/mcp/)。
 
@@ -40,6 +40,7 @@ approval_mode = "prompt"
 | `rdp_inspect(project, suite)` | 核对快照、运行模式和现有授权。 |
 | `rdp_queue()` | 查看当前队列。 |
 | `rdp_submit(project, suite, requestId)` | 等同于 `run -RequireAutoApproval -WaitSeconds 0`，入队后无需等待测试结束。 |
+| `rdp_compare(prebuiltSnapshot, onDemandSnapshot, budgetSeconds, requestId)` | 提交已授权的 FrameRai 对照组，入队后用原 ID 查询或等待。 |
 | `rdp_status(jobId)` | 查看当前状态和可用的时间估算。 |
 | `rdp_observe(jobId, screenshot?)` | 查询运行中任务的前台窗口和可见窗口。仅显式传 `true` 时请求一张图。 |
 | `rdp_view(jobId)` | 仅在用户明确要求打开查看器时调用。打开或复用本机只读窗口，回执不含画面。 |
@@ -48,16 +49,24 @@ approval_mode = "prompt"
 
 每次新测试先生成并保存 `requestId`，例如用 `[guid]::NewGuid().ToString('N')` 生成 32 位小写十六进制字符串。它也是 `jobId`。提交回执丢失时先查原 ID，若需重发，保持同一 ID 和原请求，避免重复运行。
 
-MCP 每次提交一项。需要同一项目的一组用例连续运行时，用 CLI 或 Skill 的 `group` 入口。仅支持已登记、已自动授权的普通权限非交互用例。
+普通登记用例仍由 CLI 或 Skill 的 [`group -Suites`](usage.md#连续对照测试) 连续提交。
 
-提交和查询可选传入 `impact`（`background` 或 `blocking`）和带秒及时区的 `neededBy`（如 `2030-05-01T16:00:00+08:00`）。提示只影响当次[估算](usage.md#静默估时)，不改变排位。
+普通用例的提交和查询可选传入 `impact`（`background` 或 `blocking`）和带秒及时区的 `neededBy`（如 `2030-05-01T16:00:00+08:00`）。提示只影响当次[估算](usage.md#静默估时)，不改变排位。
 
 工具在 `structuredContent` 和 JSON 文本中返回经过筛选的结果，省略执行账号、内部路径和授权编号。图片按 [MCP 工具协议](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) 单独返回。
 
 - `waitExpired=true` 表示本次等待到期。任务不会因此取消，可用原 ID 继续等。
 - 断开客户端或停止等待不会撤销已发出的提交或取消请求。若返回 `cancellationRequested=true`，仍需用原 ID 核对最终状态。
 - `approvalRequired` 表示缺少授权。停止提交，核对权限。
-- `isError=false` 只说明工具成功返回结果。测试通过需 `state=passed` 且 `exitCode=0`。通过 MCP 自动提交的任务还要核对 `managed=true` 和 `autoApproved=true`，按原 ID [核对本机结果](usage.md#查询结果)及用例产物。
+- `isError=false` 只说明工具成功返回结果。测试通过需 `state=passed` 且 `exitCode=0`。`rdp_submit` 提交的任务还要核对 `managed=true` 和 `autoApproved=true`，按原 ID [核对本机结果](usage.md#查询结果)及用例产物。
+
+## FrameRai ReimportMonitor
+
+仅在用户明确要求对照且已[授权这一对快照和预算上限](installation.md#framerai-reimportmonitor)时使用 `rdp_compare`。项目固定为 `framerai`，四个参数均必填，不接受路径、脚本、会话号或额外选项。
+
+- `prebuiltSnapshot` 与 `onDemandSnapshot` 分别为预建和按需快照目录名，均为非零的 32 位小写十六进制 ID，必须不同。`budgetSeconds` 为 30 至 1800 的整数，不能超过授权上限。`requestId` 是新生成的组 ID。
+- 返回 `approvalRequired` 时停止提交。MCP 不授予权限，不切换入口重试。
+- 用原组 ID 调用 `rdp_status` 或 `rdp_wait`。`waitExpired=true` 只结束本次等待。按 `items` 分别核对 `probe`、`prebuilt`、`ondemand` 和[本机回执](usage.md#framerai-reimportmonitor)。组不支持取消、观察或打开查看器。
 
 ## 观察运行中的测试
 

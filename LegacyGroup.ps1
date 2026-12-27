@@ -15,6 +15,11 @@ function Assert-RdpLegacyBudget($Batch,[int]$Minimum=0) {
 function Assert-RdpLegacyTicket($Batch) {
     $g=$Batch.group
     $inbox=$Batch.inbox
+    if ($Batch.approval) {
+        # A queued grant can be revoked or replaced. Never adopt a new grant.
+        try { $null=Confirm-RdpComparisonApproval $inbox $Batch.approval $g.budgetSeconds }
+        catch { $Batch.failure='approvalRequired'; throw }
+    }
     if (Test-RdpQueuePaused $inbox) { $Batch.failure='queuePaused'; throw 'Queue paused.' }
     $head=@(Get-RdpTurns $Batch.config $Batch.identity $inbox)[0]
     if (!$head -or $head.id -cne $g.id -or $head.kind -cne 'legacy' -or !$head.queueTicket.Local -or
@@ -39,6 +44,7 @@ function Wait-RdpLegacySlot($Batch) {
                     $Batch.desktop=Get-RdpGroupTarget $Batch.config $Batch.identity $gate
                     $Batch.group.session=$Batch.desktop.session
                     Assert-RdpLegacyTicket $Batch
+                    if ($Batch.approval) { $Batch.group.managed=$true }
                 }
                 return
             }
@@ -82,6 +88,7 @@ function Set-RdpLegacyGroupRequest($Turn,$Request) {
     $gate=Enter-RdpLifecycle
     try {
         Assert-RdpLegacyTicket $b
+        if ($b.approval) { Assert-RdpComparisonFiles $b.adapter $item }
         $Request | Add-Member NoteProperty groupId $g.id
         $Request | Add-Member NoteProperty groupDeadlineUtc $g.deadlineUtc
         $Request | Add-Member NoteProperty groupRole $item.role
@@ -139,11 +146,17 @@ function Invoke-RdpLegacyGroup($Config,$Identity,$Inbox,$Adapter,$Items,[int]$Bu
             state='queued';reason=$null;exitCode=$null;budgetSeconds=$BudgetSeconds;queuedAt=[DateTimeOffset]::UtcNow.ToString('o')
             started=$null;deadlineUtc=$null;finished=$null;session=$null;items=$Items;originSessionId=$Identity.Session
             intent=$Intent;owner=(Get-RdpQueueOwner ([Diagnostics.Process]::GetCurrentProcess()))}
+        if ($Adapter.approval) {
+            $null=Confirm-RdpComparisonApproval $Inbox $Adapter.approval $BudgetSeconds
+            $group|Add-Member NoteProperty autoApproved $true
+            $group|Add-Member NoteProperty managed $false
+        }
         Write-RdpJson $path $group
     } finally { Exit-RdpLifecycle $gate }
     $turn=$null
     $RdpLegacyBatch=$null
     $batch=@{config=$Config;identity=$Identity;group=$group;inbox=$Inbox;path=$path
+        approval=$Adapter.approval;adapter=$Adapter
         taskName=$Adapter.taskName;root=$Adapter.root;shell=$Adapter.shell;verify=$Adapter.verify;failure='queueFailed'}
     try {
         $turn=Enter-RdpLocalTurn $Config $Identity $Id 'legacy' $Adapter.project 'group' $Adapter.taskName
@@ -306,13 +319,11 @@ function Get-RdpComparisonSnapshot($Root,$Id,$Prebuilt) {
     @{hash=$hash;binding=Get-RdpIntent $parts}
 }
 
-function Invoke-RdpFrameComparison($Config,$Identity,$Inbox,$Prebuilt,$OnDemand,[int]$BudgetSeconds,$Id) {
+function New-RdpComparisonPlan($Config,$Identity,$Prebuilt,$OnDemand,[int]$BudgetSeconds) {
     if ($Identity.Elevated -or $Identity.Session -le 0 -or $Identity.UserSid -cne $Config.targetSid -or
         $Config.submitterSids -notcontains $Identity.UserSid -or $BudgetSeconds -lt 30 -or $BudgetSeconds -gt 1800 -or
         $Prebuilt -ceq $OnDemand -or ![RdpTest.QueueStore]::ValidId($Prebuilt) -or
-        ![RdpTest.QueueStore]::ValidId($OnDemand) -or ![RdpTest.QueueStore]::ValidId($Id)) { throw 'Invalid comparison request.' }
-    $intent=Get-RdpIntent @($Identity.Session,'legacyComparison','framerai',$Prebuilt,$OnDemand,$BudgetSeconds)
-    if ([IO.File]::Exists("$Inbox\$Id.group.json")) { return Get-RdpGroupStatus $Config $Identity $Inbox $Id $intent }
+        ![RdpTest.QueueStore]::ValidId($OnDemand)) { throw 'Invalid comparison request.' }
     $adapter=Get-RdpComparisonAdapter $Config
     $plans=@{prebuilt=Get-RdpComparisonSnapshot $adapter.root $Prebuilt $true
         ondemand=Get-RdpComparisonSnapshot $adapter.root $OnDemand $false}
@@ -323,5 +334,88 @@ function Invoke-RdpFrameComparison($Config,$Identity,$Inbox,$Prebuilt,$OnDemand,
             snapshot=$(if ($role -eq 'prebuilt') { $Prebuilt } elseif ($role -eq 'ondemand') { $OnDemand })
             manifestHash=$plans[$role].hash;session=$null;started=$null;finished=$null;workerPowerShell=$null;checks=$null}
     }
-    Invoke-RdpLegacyGroup $Config $Identity $Inbox $adapter $items $BudgetSeconds $Id $intent
+    $files=[ordered]@{}
+    foreach ($n in ($adapter.files.Keys|Sort-Object -CaseSensitive)) { $files[$n]=$adapter.files[$n] }
+    $binding=Get-RdpIntent @('FrameRai-V1',$Identity.UserSid,$adapter.root,$adapter.taskName,$adapter.shell,
+        $files,$Prebuilt,$plans.prebuilt.hash,$OnDemand,$plans.ondemand.hash)
+    @{adapter=$adapter;items=$items;binding=$binding;userSid=$Identity.UserSid;prebuilt=$Prebuilt;ondemand=$OnDemand}
+}
+
+# Only the local, interactive setup script writes this record. The MCP
+# protocol has no tool to mint, modify, enumerate or revoke permissions.
+function New-RdpComparisonApproval($Config,$Identity,$Prebuilt,$OnDemand,[int]$MaxBudgetSeconds) {
+    $plan=New-RdpComparisonPlan $Config $Identity $Prebuilt $OnDemand $MaxBudgetSeconds
+    [pscustomobject]@{version=1;grantId=[guid]::NewGuid().ToString('N');userSid=$Identity.UserSid
+        prebuilt=$Prebuilt;ondemand=$OnDemand;maxBudgetSeconds=$MaxBudgetSeconds
+        binding=(Get-RdpIntent @($plan.binding,$MaxBudgetSeconds))}
+}
+
+function Confirm-RdpComparisonApproval($Inbox,$Expected,[int]$BudgetSeconds) {
+    $path="$Inbox\framerai-comparison.approval.json"
+    try {
+        if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw 'Link' }
+        $grant=ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path)) -DateKind String -NoEnumerate
+        if ($grant -isnot [pscustomobject] -or !(Test-IsolatedInteger $grant.maxBudgetSeconds)) { throw 'Invalid record' }
+        $binding=if ($Expected.grantId) { $Expected.binding } else { Get-RdpIntent @($Expected.binding,$grant.maxBudgetSeconds) }
+        if ($grant.version -eq 1 -and (Test-IsolatedInteger $grant.version) -and
+            (Test-IsolatedInteger $grant.maxBudgetSeconds) -and $grant.maxBudgetSeconds -ge $BudgetSeconds -and
+            $grant.maxBudgetSeconds -le 1800 -and $grant.grantId -is [string] -and [RdpTest.QueueStore]::ValidId($grant.grantId) -and
+            (!$Expected.grantId -or ($Expected.grantId -ceq $grant.grantId -and $Expected.maxBudgetSeconds -eq $grant.maxBudgetSeconds)) -and
+            $grant.userSid -is [string] -and $grant.prebuilt -is [string] -and $grant.ondemand -is [string] -and
+            $grant.binding -is [string] -and $Expected.userSid -ceq $grant.userSid -and $Expected.prebuilt -ceq $grant.prebuilt -and
+            $Expected.ondemand -ceq $grant.ondemand -and $binding -ceq $grant.binding) { return $grant }
+    } catch { }
+    throw 'Comparison approval required.'
+}
+
+function Start-RdpComparisonCoordinator($Inbox,$Prebuilt,$OnDemand,$BudgetSeconds,$Id,$Intent,$GrantId,$Config,$Identity) {
+    # Use the same short-lived, hidden PowerShell host as the FIFO drainer.
+    # No dependency on the lifetime of the chat, MCP pipes or wait calls.
+    $start=[Diagnostics.ProcessStartInfo]::new((Get-RdpPowerShell))
+    $start.UseShellExecute=$true
+    $start.WindowStyle='Hidden'
+    $start.WorkingDirectory=$PSScriptRoot
+    foreach ($arg in '-NoLogo','-NoProfile','-NonInteractive','-WindowStyle','Hidden','-File',
+        "$PSScriptRoot\rdp-test.ps1",'compare-worker',$Prebuilt,$OnDemand,$BudgetSeconds,$Id,$GrantId) {
+        $start.ArgumentList.Add([string]$arg)
+    }
+    $p=[Diagnostics.Process]::Start($start)
+    try {
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        do {
+            if ([IO.File]::Exists("$Inbox\$Id.group.json")) {
+                return Get-RdpGroupStatus $Config $Identity $Inbox $Id $Intent
+            }
+            if ($p.WaitForExit(60) -and ![IO.File]::Exists("$Inbox\$Id.group.json")) {
+                if ($p.ExitCode -eq 6) { throw 'Comparison approval required.' }
+                throw 'Comparison coordinator stopped before admission.'
+            }
+        } while ($clock.Elapsed.TotalSeconds -lt 45)
+        throw 'Comparison admission still pending. Query the original request ID.'
+    } finally { $p.Dispose() }
+}
+
+function Invoke-RdpFrameComparison($Config,$Identity,$Inbox,$Prebuilt,$OnDemand,[int]$BudgetSeconds,$Id,
+        [switch]$Background,[string]$ExpectedGrant) {
+    if (![RdpTest.QueueStore]::ValidId($Id) -or $Identity.Elevated -or $Identity.Session -le 0 -or
+        $Identity.UserSid -cne $Config.targetSid -or $Config.submitterSids -notcontains $Identity.UserSid) { throw 'Invalid comparison request.' }
+    $kind=if ($Background -or $ExpectedGrant) { 'approvedComparison' } else { 'legacyComparison' }
+    $intent=Get-RdpIntent @($Identity.Session,$kind,'framerai',$Prebuilt,$OnDemand,$BudgetSeconds)
+    if ([IO.File]::Exists("$Inbox\$Id.group.json")) { return Get-RdpGroupStatus $Config $Identity $Inbox $Id $intent }
+    $plan=New-RdpComparisonPlan $Config $Identity $Prebuilt $OnDemand $BudgetSeconds
+    if ($Background -or $ExpectedGrant) {
+        $grant=Confirm-RdpComparisonApproval $Inbox $plan $BudgetSeconds
+        if ($ExpectedGrant -and $ExpectedGrant -cne $grant.grantId) { throw 'Comparison approval required.' }
+        if ($Background) {
+            foreach ($suffix in 'json','turn.json','intake.json','queue-end.json','cancel','local') {
+                if ([IO.File]::Exists("$Inbox\$Id.$suffix")) {
+                    if ([IO.File]::Exists("$Inbox\$Id.group.json")) { return Get-RdpGroupStatus $Config $Identity $Inbox $Id $intent }
+                    throw 'Reserved request ID.'
+                }
+            }
+            return Start-RdpComparisonCoordinator $Inbox $Prebuilt $OnDemand $BudgetSeconds $Id $intent $grant.grantId $Config $Identity
+        }
+        $plan.adapter.approval=$grant
+    }
+    Invoke-RdpLegacyGroup $Config $Identity $Inbox $plan.adapter $plan.items $BudgetSeconds $Id $intent
 }
