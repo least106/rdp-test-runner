@@ -133,6 +133,40 @@ internal static class CoreTests {
             "invalid elapsed times suppress predictions and queries never mutate history");
     }
 
+    static void QueueOverheads() {
+        var history = new DurationHistory();
+        for (int i = 0; i < 10; ++i) {
+            history.AddOverhead(false, 0.4, 0.3, Now.AddSeconds(-i));
+            history.AddOverhead(true, 15.0, 7.0, Now.AddSeconds(-i));
+        }
+        var start = history.Startup(false, 0.1, Now);
+        var gap = history.Handoff(false, Now);
+        var total = new QueueTimeline();
+        total.Add(start);
+        total.Add(gap);
+        total.Add(history.Startup(false, 0, Now));
+        Check(start.scope == "startup" && gap.scope == "handoff" && start.samples == 10 &&
+            total.Typical == 1 && total.Slow == 1 && total.Confidence == "high" &&
+            history.Startup(true, 4, Now).medianSeconds == 11 && history.Handoff(true, Now).medianSeconds == 7,
+            "separate desktop populations, conditional startup and a single rounding step");
+        history.AddOverhead(false, 22.14, null, Now);
+        var variable = new QueueTimeline();
+        variable.Add(history.Startup(false, 0, Now));
+        Check(variable.Confidence == "low" && variable.Explanation == "variableHistory" &&
+            variable.Typical == 1 && variable.Slow == 1 && history.Handoff(false, Now).samples == 10,
+            "a single slow start reduces confidence even when it is invisible at P80");
+        var overdue = history.Startup(false, 12, Now);
+        total.Add(overdue);
+        total.Add(gap);
+        Check(overdue.samples == 1 && total.Confidence == "low" && total.Reason == "startupOverdue" &&
+            !total.Typical.HasValue && !total.Slow.HasValue, "overdue worker suppresses all downstream totals");
+        var blank = new QueueTimeline();
+        blank.Add(new DurationHistory().Handoff(false, Now));
+        blank.Add(start);
+        Check(blank.Confidence == "unknown" && blank.Reason == "insufficientHistory" &&
+            !blank.Typical.HasValue, "no invented handoff time for a new installation");
+    }
+
     static void Urgency() {
         var empty = new TimingContext(null, null);
         Check(empty.Assess(Now, 6000, 7000, 20, 30, null).level == "unknown",
@@ -142,6 +176,10 @@ internal static class CoreTests {
             empty.Assess(Now, 100, 199, 1, 1, boundary).reason == "noContext" &&
             empty.Assess(Now, null, null, 1, 1, boundary).level == "unknown",
             "risk when waiting can exceed the FIFO admission timeout, with no partial wait");
+        Check(empty.Assess(Now, 190, 210, 10, 10, boundary, 199).reason == "noContext" &&
+            empty.Assess(Now, 190, 210, 10, 10, boundary, 200).reason == "queueTimeoutRisk" &&
+            new TimingContext(null, Now.AddSeconds(200).ToString("o")).Assess(Now,190,210,10,10,boundary,199)
+                .reason == "deadlineLikelyMissed", "admission stops at dispatch while completion includes startup");
         var tight = new TimingContext("background", Now.AddSeconds(120).ToOffset(TimeSpan.FromHours(8)).ToString("o"));
         var risk = tight.Assess(Now, 40, 65, 60, 60, null);
         Check(risk.level == "elevated" && risk.reason == "deadlineAtRisk" && risk.slackSeconds == 20 &&
@@ -224,6 +262,7 @@ internal static class CoreTests {
             Sessions();
             StateMachine(Environment.CurrentDirectory);
             DurationPredictions();
+            QueueOverheads();
             Urgency();
             Persistence(Environment.CurrentDirectory);
             return 0;

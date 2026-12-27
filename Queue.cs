@@ -66,6 +66,12 @@ namespace RdpTest {
         public string scope, reason;
         public int samples;
         public int? medianSeconds, p80Seconds;
+        // Round only the displayed totals. Several short startups can fit in a second.
+        internal double Median, P80;
+        internal bool Unstable;
+        internal bool IsOutlier(double seconds) {
+            return medianSeconds.HasValue && seconds > Math.Max(Median * 3, Median + 2);
+        }
     }
 
     public sealed class DurationHistory {
@@ -82,6 +88,28 @@ namespace RdpTest {
                 Seconds = seconds, Finished = finished });
         }
 
+        // Ordinary runs and probes share the same worker. Never combine the
+        // external and managed desktop populations or pool test execution time.
+        public void AddOverhead(bool managed, double startup, double? handoff, DateTimeOffset finished) {
+            var desktop = managed ? "managed" : "existing";
+            Add(desktop, "", "startup", "", startup, finished);
+            if (handoff.HasValue) Add(desktop, "", "handoff", "", handoff.Value, finished);
+        }
+
+        public DurationEstimate Startup(bool managed, double elapsed, DateTimeOffset now) {
+            var result = Predict(managed ? "managed" : "existing", "", "startup", "", elapsed, now);
+            if (result.reason == "elapsedBeyondHistory") result.reason = "startupOverdue";
+            return result;
+        }
+
+        public DurationEstimate Handoff(bool managed, DateTimeOffset now) {
+            return Predict(managed ? "managed" : "existing", "", "handoff", "", 0, now);
+        }
+
+        public bool SlowStartup(bool managed, double seconds, DateTimeOffset now) {
+            return Startup(managed, 0, now).IsOutlier(seconds);
+        }
+
         public DurationEstimate Predict(string project, string suite, string mode, string snapshot,
                                         double elapsedSeconds, DateTimeOffset now) {
             const int minimum = 3;
@@ -94,7 +122,8 @@ namespace RdpTest {
                 s.Finished <= now && now - s.Finished <= TimeSpan.FromDays(30));
             matches.Sort((a, b) => b.Finished.CompareTo(a.Finished));
             if (matches.Count > 20) matches.RemoveRange(20, matches.Count - 20);
-            estimate.scope = mode == "legacy" || mode == "probe" ? mode : "suite";
+            estimate.scope = mode == "legacy" || mode == "probe" || mode == "startup" || mode == "handoff"
+                ? mode : "suite";
             if (!String.IsNullOrEmpty(snapshot) && estimate.scope == "suite") {
                 var same = matches.FindAll(s => s.Snapshot == snapshot);
                 if (same.Count >= minimum) {
@@ -114,9 +143,43 @@ namespace RdpTest {
             }
             remaining.Sort();
             int n = remaining.Count;
-            estimate.medianSeconds = (int)Math.Ceiling((remaining[(n-1)/2] + remaining[n/2]) / 2);
-            estimate.p80Seconds = (int)Math.Ceiling(remaining[(4*n+4)/5-1]);
+            estimate.Median = (remaining[(n-1)/2] + remaining[n/2]) / 2;
+            estimate.P80 = remaining[(4*n+4)/5-1];
+            estimate.medianSeconds = (int)Math.Ceiling(estimate.Median);
+            estimate.p80Seconds = (int)Math.Ceiling(estimate.P80);
+            // P80 alone can hide a single long stall. Allow for sub-second jitter.
+            estimate.Unstable = estimate.IsOutlier(remaining[n-1]);
             return estimate;
+        }
+    }
+
+    // A prefix of the FIFO view, never written back to a ticket. Preserve the
+    // first unknown boundary; subsequent stages cannot turn a partial sum into an ETA.
+    public sealed class QueueTimeline {
+        double typical, slow;
+        string level = "high", detail = "consistentHistory";
+        public string Reason { get; private set; }
+        public long? Typical { get { return Reason == null ? (long?)Math.Ceiling(typical) : null; } }
+        public long? Slow { get { return Reason == null ? (long?)Math.Ceiling(slow) : null; } }
+        public string Confidence { get { return Reason == null ? level :
+            (Reason == "startupOverdue" || Reason == "slowStartup" || Reason == "elapsedBeyondHistory" ? "low" : "unknown"); } }
+        public string Explanation { get { return Reason ?? detail; } }
+
+        public void Block(string reason) {
+            if (Reason == null) Reason = reason;
+        }
+
+        public void Add(DurationEstimate stage) {
+            if (Reason != null) return;
+            if (stage.reason != null) { Block(stage.reason); return; }
+            typical += stage.Median;
+            slow += stage.P80;
+            if (stage.Unstable) { level = "low"; detail = "variableHistory"; }
+            else if (stage.samples < 5 && level != "low") { level = "low"; detail = "fewSamples"; }
+            else if (level == "high" && (stage.samples < 10 || stage.scope == "suite")) {
+                level = "medium";
+                detail = stage.scope == "suite" ? "suiteFallback" : "limitedHistory";
+            }
         }
     }
 
@@ -151,6 +214,12 @@ namespace RdpTest {
 
         public UrgencyEstimate Assess(DateTimeOffset now, long? wait, long? slowWait,
                                       int? execution, int? slowExecution, DateTimeOffset? queuedAt) {
+            return Assess(now, wait, slowWait, execution, slowExecution, queuedAt, slowWait);
+        }
+
+        // A deadline includes the job's startup. The FIFO timeout ends at dispatch.
+        public UrgencyEstimate Assess(DateTimeOffset now, long? wait, long? slowWait,
+                                      int? execution, int? slowExecution, DateTimeOffset? queuedAt, long? untilDispatch) {
             long? budget = neededBy.HasValue ? (long?)Math.Floor((neededBy.Value - now).TotalSeconds) : null;
             long? slack = budget - wait - execution;
             long? slowSlack = budget - slowWait - slowExecution;
@@ -161,7 +230,7 @@ namespace RdpTest {
                 result = new UrgencyEstimate("high", "deadlineLikelyMissed");
             else if (slowSlack <= 0)
                 result = new UrgencyEstimate("elevated", "deadlineAtRisk");
-            else if (queuedAt <= now && slowWait >= (QueueStore.Timeout - (now - queuedAt.Value)).TotalSeconds)
+            else if (queuedAt <= now && untilDispatch >= (QueueStore.Timeout - (now - queuedAt.Value)).TotalSeconds)
                 result = new UrgencyEstimate("elevated", "queueTimeoutRisk");
             else if (impact == "blocking")
                 result = new UrgencyEstimate("elevated", "blockingNextStep");

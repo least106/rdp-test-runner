@@ -88,7 +88,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.8.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.9.0') { throw "Unexpected version of $name" }
 }
 & .\scripts\Invoke-RdpTest.ps1 -Action desktop -InstallRoot $runner
 ~~~
@@ -312,7 +312,11 @@ if ($notice.reminderClaimed) {
 
 `estimate.urgency.level` 可为 `high`、`elevated`、`normal`、`low` 或 `unknown`。`reason` 说明判断依据。`slackSeconds`、`slowSlackSeconds` 分别表示按典型和偏慢耗时计算的剩余余量，可以为负或未知。已到期或典型估算会用尽时间时为高，偏慢情形有风险、预计可能排队超时或阻塞后续步骤时为较高。没有期限、依赖或排队超时风险等依据时保留未知。
 
-执行器 v0.3.8 起，`queue` 各项以及 `run`、`probe`、`resume`、`status` 的进行中回执可含 `estimate`。`wait.typicalSeconds` 与 `wait.slowSeconds` 分别累加前序任务的中位数和 P80，后者是偏慢情形。`execution` 给出本任务的 `samples`、`scope`、`medianSeconds`、`p80Seconds`。`scope=suite` 表示相同快照不足，参考了同用例的其他构建。`elapsedSeconds` 只算实际运行时间。运行中只统计比本次已用时间更长的样本。队首等待派发、人工处理、交接受阻或历史不足时，不用部分总和猜测启动时间。此数据不会唤醒会话或触发提醒。
+执行器 v0.3.8 起，`queue` 各项以及 `run`、`probe`、`resume`、`status` 的进行中回执可含 `estimate`。`execution` 给出本任务的 `samples`、`scope`、`medianSeconds` 和 `p80Seconds`。`scope=suite` 表示相同快照不足，参考了同用例的其他构建。`elapsedSeconds` 只算执行时间。运行中只统计比本次已用时间更长的样本。
+
+v0.3.9 起，`wait.typicalSeconds` 与 `wait.slowSeconds` 从查询时刻算到执行器启动，包含前序剩余时间、必要交接和本次启动。两者分别累加各阶段中位数与 P80。v0.3.8 仅估计前序执行耗时。查看 `startup`、`startupElapsedSeconds` 和 `handoff` 可区分执行器启动与相邻任务交接。启动超出可估范围时 `wait.reason=startupOverdue`。队首等待派发、人工处理、交接受阻或历史不足时，等待时间也可能为空。保留原请求并照常等待。
+
+`confidence.level` 取 `high`、`medium`、`low` 或 `unknown`。这是对时间估算的定性判断，和紧急程度相互独立。用户主动询问时，低可信度数字须注明不确定性，空值只说明原因。估算不会唤醒会话或触发提醒。
 
 ### 提交与等待
 

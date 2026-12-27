@@ -62,7 +62,9 @@ Only contention starts a temporary hidden PowerShell coordinator. It exits after
 
 Queue entries and active submission or status replies may include `estimate`. Long waits never trigger a prompt, reorder jobs or move a test to your work desktop.
 
-- `wait.typicalSeconds` and `wait.slowSeconds` add the median and P80 durations of preceding jobs, respectively. The slow scenario is a guide. Desktop startup and handoff overhead are excluded.
+- As of v0.3.9, `wait.typicalSeconds` and `wait.slowSeconds` estimate the remaining time until this job starts. They sum the medians and P80s of the remaining stages, respectively. Desktop creation before admission is excluded.
+- `handoff` covers the previous job finishing to this job being dispatched. `startup` covers the remaining time from dispatch to worker start. Both are already included in the wait. `startupElapsedSeconds` shows how long a dispatched job has waited for its worker.
+- `confidence.level` rates the timing estimate as high, medium, low or unknown. Treat low-confidence numbers as rough guidance. If a worker takes longer to start than the history can predict, `startupOverdue` replaces the wait times for that job and its followers. After an unusually slow start, `slowStartup` withholds the remaining execution time and downstream waits.
 - `execution` reports `samples`, `scope`, `medianSeconds` and `p80Seconds` for this job. For a running test only samples longer than `elapsedSeconds` contribute to the remaining time.
 - Comparisons use the same project, suite and execution mode. With fewer than three matching snapshots, the estimate can include other builds (`scope=suite`). Legacy entries start collecting slot occupancy times after upgrade.
 - Fewer than three comparable samples, manual steps or a blocked handoff can leave values empty. Check `reason`. Estimates never change timeouts or approval deadlines.

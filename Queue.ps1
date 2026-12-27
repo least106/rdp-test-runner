@@ -437,16 +437,33 @@ function Get-RdpDurationHistory($Config,$Inbox,$Sid,$Turns,$Now) {
     $order=@{Property='LastWriteTimeUtc';Descending=$true}
     if ($PSVersionTable.PSVersion.Major -ge 7) { $order.Top=128 }
     if ([IO.File]::GetAttributes($Inbox) -band [IO.FileAttributes]::ReparsePoint) { return $history }
-    $recent=[IO.DirectoryInfo]::new($Inbox).EnumerateFiles(('?'*32)+'.json') |
+    $recent=@([IO.DirectoryInfo]::new($Inbox).EnumerateFiles(('?'*32)+'.json') |
         Where-Object { $_.LastWriteTimeUtc -ge $since -and [RdpTest.QueueStore]::ValidId($_.BaseName) } |
-        Sort-Object @order | Select-Object -First 128
-    foreach ($entry in $recent) {
+        Sort-Object @order | Select-Object -First 128)
+    # File times bound the scan, but a copied file or a tie must not move
+    # a failed job out of sequence. Keep a barrier for unreadable requests.
+    $culture=[Globalization.CultureInfo]::InvariantCulture
+    $publications=foreach ($entry in $recent) {
         try {
             $r=Read-RdpTimingRecord $entry.FullName
-            if (!$r -or $r.id -isnot [string] -or $r.id -cne $entry.BaseName -or $r.targetUserSid -cne $Config.targetSid -or
-                $r.mode -isnot [string] -or ($r.mode -ceq 'run' -and
-                    ($r.project -isnot [string] -or $r.suite -isnot [string] -or $r.snapshot -isnot [string])) -or
-                !$wanted["$($r.mode)/$($r.project)/$($r.suite)"]) { continue }
+            if ($r.id -isnot [string] -or $r.id -cne $entry.BaseName) { throw 'Missing timing request' }
+            $dispatch=[DateTimeOffset]::ParseExact($r.requestedAt,'o',$culture)
+            $sequence=if (Test-IsolatedInteger $r.sequence) { $r.sequence } else { 0L }
+            [pscustomobject]@{dispatch=$dispatch;sequence=$sequence;request=$r}
+        } catch {
+            [pscustomobject]@{dispatch=[DateTimeOffset]$entry.LastWriteTimeUtc;sequence=0L;request=$null}
+        }
+    }
+    $previous=$null
+    foreach ($publication in $publications | Sort-Object dispatch,sequence) {
+        $prior=$previous
+        $previous=$null
+        try {
+            $r=$publication.request
+            if (!$r -or $r.targetUserSid -cne $Config.targetSid -or
+                $r.mode -isnot [string] -or $r.managed -isnot [bool] -or $r.interactive -isnot [bool] -or
+                ($r.mode -ceq 'run' -and ($r.project -isnot [string] -or $r.suite -isnot [string] -or
+                    $r.snapshot -isnot [string]))) { continue }
             $mode=Get-RdpTimingMode $r
             if (!$mode) { continue }
             $result=Read-RdpTimingRecord "$jobs\$($r.id)\result.json"
@@ -455,16 +472,57 @@ function Get-RdpDurationHistory($Config,$Inbox,$Sid,$Turns,$Now) {
                 $result.exitCode -ne 0 -or $result.managed -ne $r.managed -or $result.interactive -ne $r.interactive -or
                 $result.requestedAt -cne $r.requestedAt) { continue }
             Assert-RdpRecordBinding $result $r $Sid
-            $start=[DateTimeOffset]::ParseExact($result.started,'o',[Globalization.CultureInfo]::InvariantCulture)
-            $end=[DateTimeOffset]::ParseExact($result.finished,'o',[Globalization.CultureInfo]::InvariantCulture)
-            if ($start -lt [DateTimeOffset]$r.requestedAt) { continue }
-            $history.Add($r.project,$r.suite,$mode,$r.snapshot,($end-$start).TotalSeconds,$end)
+            $dispatch=$publication.dispatch
+            $start=[DateTimeOffset]::ParseExact($result.started,'o',$culture)
+            $end=[DateTimeOffset]::ParseExact($result.finished,'o',$culture)
+            if ($start -lt $dispatch -or $end -le $start -or $end -gt $Now -or
+                ($end-$start).TotalDays -gt 1 -or ($Now-$end).TotalDays -gt 30) { continue }
+            if ($wanted["$($r.mode)/$($r.project)/$($r.suite)"]) {
+                $history.Add($r.project,$r.suite,$mode,$r.snapshot,($end-$start).TotalSeconds,$end)
+            }
+            if ($r.interactive -or $result.handoffGuard -or $result.exitReview) { continue }
+            $gap=$null
+            if ((Test-IsolatedInteger $r.sequence) -and (Test-IsolatedInteger $result.sequence) -and
+                $r.sequence -gt 0 -and $r.sequence -eq $result.sequence -and $r.queuedAt -is [string] -and
+                $r.queuedAt -ceq $result.queuedAt) {
+                $queued=[DateTimeOffset]::ParseExact($r.queuedAt,'o',$culture)
+                if ($queued -gt $dispatch) { continue }
+                # The successor must already be waiting when its predecessor
+                # finishes. Idle time between two submissions is not a handoff.
+                if ($prior -and $prior.sequence -lt $r.sequence -and $prior.queued -le $queued -and
+                    $queued -le $prior.end -and $prior.end -lt $dispatch -and
+                    $prior.session -eq $result.session -and $prior.origin -eq $result.originSessionId -and
+                    $prior.managed -eq $r.managed) {
+                    $gap=($dispatch-$prior.end).TotalSeconds
+                }
+                $previous=@{sequence=$r.sequence;queued=$queued;end=$end;session=$result.session
+                    origin=$result.originSessionId;managed=$r.managed}
+            }
+            $history.AddOverhead($r.managed,($start-$dispatch).TotalSeconds,$gap,$end)
         } catch { continue }
     }
     $history
 }
 
-function Get-RdpElapsedSeconds($Config,$Inbox,$Sid,$Turn,$Now) {
+function Get-RdpStartupElapsed($Inbox,$Turn,$Now) {
+    if ($Turn.queueTicket.State -cne 'dispatched') { return 0 }
+    try {
+        # The queued envelope predates publication. Only the immutable published
+        # request contains the dispatch clock, including for a queue-wide view.
+        $r=Read-RdpTimingRecord "$Inbox\$($Turn.id).json"
+        if ($r.id -cne $Turn.id -or $r.mode -cne $Turn.kind -or $r.targetUserSid -cne $Turn.request.targetUserSid -or
+            $r.project -cne $Turn.request.project -or $r.suite -cne $Turn.request.suite -or
+            $r.sequence -ne $Turn.request.sequence -or $r.queuedAt -cne $Turn.request.queuedAt -or
+            $r.managed -isnot [bool] -or $r.managed -ne $Turn.request.managed -or
+            $r.targetSessionId -ne $Turn.request.targetSessionId -or $r.snapshot -cne $Turn.request.snapshot -or
+            $r.originSessionId -ne $Turn.request.originSessionId) { return -1 }
+        $stamp=[DateTimeOffset]::ParseExact($r.requestedAt,'o',[Globalization.CultureInfo]::InvariantCulture)
+        if ($r.queuedAt -and $stamp -lt [DateTimeOffset]$r.queuedAt) { return -1 }
+        ($Now-$stamp).TotalSeconds
+    } catch { -1 }
+}
+
+function Get-RdpElapsedSeconds($Config,$Inbox,$Sid,$Turn,$Now,[ref]$StartupSeconds) {
     if ($Turn.queueTicket.State -cne 'running') { return 0 }
     try {
         if ($Turn.kind -ceq 'legacy') {
@@ -478,23 +536,28 @@ function Get-RdpElapsedSeconds($Config,$Inbox,$Sid,$Turn,$Now) {
             Assert-RdpRecordBinding $started $Turn.request $Sid
             if ($started.state -cne 'running' -or $started.id -cne $Turn.id) { return -1 }
             $start=[DateTimeOffset]::ParseExact($started.started,'o',[Globalization.CultureInfo]::InvariantCulture)
+            if ($null -ne $StartupSeconds -and $started.requestedAt) {
+                $dispatch=[DateTimeOffset]::ParseExact($started.requestedAt,'o',[Globalization.CultureInfo]::InvariantCulture)
+                if ($start -lt $dispatch) { return -1 }
+                $StartupSeconds.Value=($start-$dispatch).TotalSeconds
+            }
         }
         ($Now-$start).TotalSeconds
     } catch { -1 }
 }
 
-function Add-RdpQueueEstimates($Config,$Inbox,$Sid,$Turns,$Items,[bool]$Paused,$Timing) {
+function Add-RdpQueueEstimates($Config,$Inbox,$Sid,$Turns,$Items,[bool]$Paused,$Timing,
+                               [DateTimeOffset]$Now=[DateTimeOffset]::UtcNow) {
     if (!$Turns.Count -or !$Items.Count) { return }
     try {
-        $now=[DateTimeOffset]::UtcNow
         if (!$Timing) { $Timing=[RdpTest.TimingContext]::new('','') }
         $history=Get-RdpDurationHistory $Config $Inbox $Sid $Turns $now
         $byId=@{}
         foreach ($item in $Items) { $byId[$item.id]=$item }
         $ahead=0
-        $typical=0L
-        $slow=0L
-        $unknown=$null
+        $timeline=[RdpTest.QueueTimeline]::new()
+        $previousMode=$null
+        $previousRequest=$null
         foreach ($turn in $Turns) {
             $state=$turn.queueTicket.State
             $mode=if ($turn.kind -ceq 'legacy') { 'legacy' } else { Get-RdpTimingMode $turn.request }
@@ -508,42 +571,76 @@ function Add-RdpQueueEstimates($Config,$Inbox,$Sid,$Turns,$Items,[bool]$Paused,$
             }
             $elapsed=$null
             $execution=$null
+            $startupElapsed=$null
             if (!$reason) {
-                $elapsed=Get-RdpElapsedSeconds $Config $Inbox $Sid $turn $now
+                $elapsed=Get-RdpElapsedSeconds $Config $Inbox $Sid $turn $now ([ref]$startupElapsed)
                 $execution=$history.Predict($turn.project,$turn.suite,$mode,$turn.request.snapshot,$elapsed,$now)
                 $reason=$execution.reason
+                # Preserve the measured startup anomaly after the worker claims
+                # the job. Never charge elapsed startup time a second time.
+                if (!$reason -and $null -ne $startupElapsed -and
+                    $history.SlowStartup($turn.request.managed,$startupElapsed,$now)) {
+                    $reason='slowStartup'
+                    $execution=$null
+                }
                 if ($elapsed -lt 0) { $elapsed=$null } else { $elapsed=[Math]::Floor($elapsed) }
             }
-            if ($Paused -and $state -ceq 'queued') { $unknown='paused' }
-            if (!$ahead -and !$unknown -and $state -ceq 'queued') { $unknown='dispatchPending' }
+            if ($Paused -and $state -ceq 'queued') { $timeline.Block('paused') }
+            if (!$ahead -and $state -ceq 'queued') { $timeline.Block('dispatchPending') }
+            $startup=$null
+            $handoff=$null
+            if ($ahead -and $state -ceq 'queued' -and !$timeline.Reason) {
+                if ($mode -ceq 'legacy' -or $previousMode -ceq 'legacy' -or !$mode -or
+                    $previousRequest.targetSessionId -ne $turn.request.targetSessionId -or
+                    $previousRequest.originSessionId -ne $turn.request.originSessionId -or
+                    $previousRequest.managed -ne $turn.request.managed) {
+                    $timeline.Block('unknownHandoff')
+                } else {
+                    $handoff=$history.Handoff($turn.request.managed,$now)
+                    $timeline.Add($handoff)
+                }
+            }
+            $untilDispatch=$timeline.Slow
+            if ($mode -and $mode -cne 'legacy' -and $state -cin 'queued','dispatched') {
+                $startupElapsed=Get-RdpStartupElapsed $Inbox $turn $now
+                $startup=$history.Startup($turn.request.managed,$startupElapsed,$now)
+                $timeline.Add($startup)
+                if ($startupElapsed -lt 0) { $startupElapsed=$null }
+            }
+            if ($null -ne $startupElapsed) { $startupElapsed=[Math]::Round([double]$startupElapsed,2) }
+            $wait=[ordered]@{typicalSeconds=$timeline.Typical;slowSeconds=$timeline.Slow;reason=$timeline.Reason}
+            # The test itself may have a usable estimate but its successors
+            # cannot predict when a human will finish the interactive step.
+            $manual=$mode -ceq 'interactive' -and $state -notin 'blockedByApps','awaitingExitChoice'
+            if ($manual -and $reason) { $timeline.Block('interactive') }
+            if ($execution) { $timeline.Add($execution) } else {
+                $timeline.Block($reason)
+                $execution=@{samples=0;scope=$null;medianSeconds=$null;p80Seconds=$null;reason=$reason}
+            }
             if ($byId.ContainsKey($turn.id)) {
-                $wait=[ordered]@{typicalSeconds=$null;slowSeconds=$null;reason=$unknown}
-                if (!$unknown) { $wait.typicalSeconds=$typical; $wait.slowSeconds=$slow }
-                if (!$execution) { $execution=@{samples=0;scope=$null;medianSeconds=$null;p80Seconds=$null;reason=$reason} }
                 # Only unpublished run/probe tickets have the built-in FIFO timeout.
                 $queuedAt=if ($state -ceq 'queued' -and $turn.kind -cin 'run','probe' -and $turn.queuedAt) {
                     [DateTimeOffset]$turn.queuedAt
                 }
                 $urgency=$Timing.Assess($now,$wait.typicalSeconds,$wait.slowSeconds,
-                    $execution.medianSeconds,$execution.p80Seconds,$queuedAt)
+                    $execution.medianSeconds,$execution.p80Seconds,$queuedAt,$untilDispatch)
                 $byId[$turn.id] | Add-Member NoteProperty estimate ([ordered]@{
                     urgency=$urgency
+                    confidence=@{level=$timeline.Confidence;reason=$timeline.Explanation}
+                    startup=$startup;startupElapsedSeconds=$startupElapsed;handoff=$handoff
                     ahead=$ahead;wait=$wait;elapsedSeconds=$elapsed;execution=$execution
                 })
             }
-            # The sum of per-job P80s is a slow scenario, not a percentile
-            # of the queue. Never add a partial total past an unknown handoff.
-            if (!$unknown) {
-                if ($mode -ceq 'interactive' -and $state -notin 'blockedByApps','awaitingExitChoice') { $unknown='interactive' }
-                elseif ($reason) { $unknown=$reason }
-                else { $typical+=$execution.medianSeconds; $slow+=$execution.p80Seconds }
-            }
+            if ($manual) { $timeline.Block('interactive') }
+            $previousMode=$mode
+            $previousRequest=$turn.request
             $ahead++
         }
     } catch {
         # Optional display data must not change a submission or its exit code.
         foreach ($item in $Items) {
-            $item | Add-Member NoteProperty estimate @{wait=@{reason='unavailable'};execution=@{reason='unavailable'}} -Force
+            $item | Add-Member NoteProperty estimate @{wait=@{reason='unavailable'};execution=@{reason='unavailable'}
+                confidence=@{level='unknown';reason='unavailable'}} -Force
         }
     }
 }
