@@ -6,7 +6,7 @@ Codex talks to the local runner over standard input and output (stdio). MCP and 
 
 ## Setup
 
-[Install or upgrade to v0.3.12](installation.en.md) and [register a project](usage.en.md#register-your-own-suite). For the viewer and exit summary, update both the adapter and the runner and start a new chat. Adding the server grants no test permissions.
+[Install or upgrade to v0.3.13](installation.en.md) and [register a project](usage.en.md#register-your-own-suite). For the viewer and exit summary, update both the adapter and the runner and start a new chat. Adding the server grants no test permissions.
 
 Run Codex without elevation and add this section to `~/.codex/config.toml`. Replace `C:\CodexHome` with the full path to your Codex home directory, normally `%USERPROFILE%\.codex`. Use 64-bit PowerShell 7.6 or a later 7.x release. See [Codex MCP configuration](https://developers.openai.com/codex/mcp/) for more options.
 

@@ -156,7 +156,7 @@ switch ($action) {
     Send-McpTestMessage $server $init
     $reply = Read-McpTestReply $server
     Assert-Mcp ($reply.result.protocolVersion -ceq '2025-11-25') 'Failed version negotiation.'
-    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.12') 'Stale MCP package version.'
+    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.13') 'Stale MCP package version.'
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/list","id":1}' -32600
     Send-McpTestMessage $server @{jsonrpc='2.0';method='notifications/initialized'}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/list';id=2}

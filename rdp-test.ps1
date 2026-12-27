@@ -241,10 +241,19 @@ try {
     }
     $inbox = Join-Path $config.stateRoot ('inbox\' + $identity.UserSid)
     if ($command -eq 'group') {
+        if ($args.Count -eq 11 -and $args[1] -ceq '--project' -and $args[2] -ceq 'framerai' -and
+            $args[3] -ceq '--prebuilt-snapshot' -and $args[5] -ceq '--on-demand-snapshot' -and
+            $args[7] -ceq '--budget-seconds' -and $args[8] -cmatch '\A[1-9][0-9]{0,3}\z' -and $args[9] -ceq '--request-id') {
+            . "$PSScriptRoot\Group.ps1"
+            . "$PSScriptRoot\LegacyGroup.ps1"
+            $reply=Invoke-RdpFrameComparison $config $identity $inbox $args[4] $args[6] ([int]$args[8]) $args[10]
+            Write-RdpReply $reply
+            exit ([int]$reply.exitCode)
+        }
         if ($args.Count -ne 9 -or $args[1] -cne '--project' -or $args[3] -cne '--suites' -or
             $args[5] -cne '--budget-seconds' -or $args[6] -cnotmatch '\A[1-9][0-9]{0,3}\z' -or
             $args[7] -cne '--request-id' -or ![RdpTest.QueueStore]::ValidId($args[8])) {
-            throw 'Usage: group --project NAME --suites CSV --budget-seconds N --request-id ID'
+            throw 'Usage: group --project NAME (--suites CSV | --prebuilt-snapshot ID --on-demand-snapshot ID) --budget-seconds N --request-id ID'
         }
         . "$PSScriptRoot\Group.ps1"
         $reply=Invoke-RdpGroup $config $identity $inbox $args[2] $args[4] ([int]$args[6]) $args[8]

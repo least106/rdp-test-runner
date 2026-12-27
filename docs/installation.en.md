@@ -93,7 +93,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.12.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.13.0') { throw "Unexpected version of $name" }
 }
 ~~~
 
@@ -140,6 +140,23 @@ To switch an existing installation, wait for the queue and managed desktop to fi
 ~~~powershell
 & "$kit\scripts\runner\Update-Runner.ps1" -InstallRoot $runner -WorkerHost Windowless
 ~~~
+
+## FrameRai ReimportMonitor
+
+Only [FrameRai's legacy comparison](usage.en.md#framerai-reimportmonitor) needs this extra installation. Registered suites can already run in groups. Update the runner and Skill to v0.3.13 or later. The current account's `FrameRai-IsolatedTests` task must already share the runner queue through `.jobs\dispatch.lock` under the test root.
+
+Run this once from the root of the [matching source checkout](../projects/framerai/). The Skill ZIP excludes this optional adapter. Use ordinary privileges and 64-bit PowerShell 7.6 or a newer 7.x release when both scheduled tasks are idle.
+
+~~~powershell
+$testRoot = Read-Host 'FrameRai deployment root containing Invoke-Tests.ps1'
+$sourceRoot = Read-Host 'FrameRai source root with scripts\Test-MixedTimeline.ps1 supporting scaler preparation'
+$adapter = '.\projects\framerai\Install-Comparison.ps1'
+& $adapter -TestRoot $testRoot -SourceRoot $sourceRoot
+# Run only to restore the original entry points
+# & $adapter -TestRoot $testRoot -Restore
+~~~
+
+Under the shared lock the installer backs up the dispatcher and worker, adds group support and installs a separate copy of the test script. The regular test script, global snapshot and scheduled tasks stay unchanged. See `backup` for the original files. A failed write triggers rollback. Restore refuses to overwrite external changes. Restore before replacing project scripts or uninstalling.
 
 ## Uninstall
 

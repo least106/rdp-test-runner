@@ -124,7 +124,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.12.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.13.0') { throw "Unexpected version of $name" }
 }
 ~~~
 
@@ -145,6 +145,23 @@ foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManage
 ~~~
 
 运行一次 `probe` 核对回执。`workerConsole=none` 表示执行器没有控制台，`detached` 表示从既有控制台脱离。
+
+## FrameRai ReimportMonitor
+
+仅使用 [FrameRai 旧入口连续对照](usage.md#framerai-reimportmonitor)时需要额外安装。普通登记项目可直接分组。先将执行器和 Skill 升级到 v0.3.13 或更高版本。确认当前账号的 `FrameRai-IsolatedTests` 已通过测试根目录下的 `.jobs\dispatch.lock` 接入本机队列。
+
+在与执行器版本匹配的[源码仓库](../projects/framerai/)根目录执行一次。适配器不在 Skill 压缩包内。使用普通权限 64 位 PowerShell 7.6 或更新的 7.x，两个计划任务均需空闲。
+
+~~~powershell
+$testRoot = Read-Host 'FrameRai 旧部署根目录，包含 Invoke-Tests.ps1'
+$sourceRoot = Read-Host 'FrameRai 源码根目录，包含支持动态缩放预建的 scripts\Test-MixedTimeline.ps1'
+$adapter = '.\projects\framerai\Install-Comparison.ps1'
+& $adapter -TestRoot $testRoot -SourceRoot $sourceRoot
+# 仅在需要恢复原入口时运行
+# & $adapter -TestRoot $testRoot -Restore
+~~~
+
+安装器取得共享锁后备份旧调度和执行脚本，添加分组入口及独立的测试脚本副本。原单项脚本、全局快照和计划任务保持不变。备份见返回的 `backup` 路径。写入失败会尝试回滚，恢复时发现外部改动会停止。更换项目端脚本或卸载前先恢复。
 
 ## 卸载
 

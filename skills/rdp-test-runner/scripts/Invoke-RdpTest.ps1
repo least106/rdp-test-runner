@@ -7,6 +7,8 @@ param(
     [ValidateNotNullOrEmpty()][string]$Manifest,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Suite,
     [ValidateNotNullOrEmpty()][string]$Suites,
+    [ValidateNotNullOrEmpty()][string]$PrebuiltSnapshot,
+    [ValidateNotNullOrEmpty()][string]$OnDemandSnapshot,
     [ValidateRange(5,1800)][int]$BudgetSeconds,
     [ValidateSet('auto','interactive','assisted')][string]$Mode,
     [ValidateSet('blocking','background')][string]$Impact,
@@ -113,28 +115,45 @@ function Wait-RdpReceipt {
 try {
     # Forward a closed argument list. Even a suite allowing the current RDP must use another session.
     $options = @($Action.ToLowerInvariant())
+    $comparison = $PSBoundParameters.ContainsKey('PrebuiltSnapshot') -or $PSBoundParameters.ContainsKey('OnDemandSnapshot')
     if ($Action -eq 'refresh' -and !$Manifest) { throw 'Refresh requires -Manifest and -Suite for an approved project.' }
     if ($Action -eq 'group') {
         foreach ($key in $PSBoundParameters.Keys) {
-            if ($key -notin 'Action','InstallRoot','Project','Suites','BudgetSeconds','RequestId') {
-                throw 'Group accepts only -Project, -Suites, -BudgetSeconds and -RequestId.'
+            if ($key -notin 'Action','InstallRoot','Project','Suites','BudgetSeconds','RequestId','PrebuiltSnapshot','OnDemandSnapshot') {
+                throw 'Group accepts only -Project, -BudgetSeconds, -RequestId and either -Suites or the two comparison snapshots.'
             }
         }
-        if (!$Project -or $Project -match '\A(CON|AUX|PRN|NUL|COM[0-9]|LPT[0-9])\z' -or !$RequestId -or !$Suites -or !$BudgetSeconds) {
-            throw 'Group requires a registered -Project, -Suites, -BudgetSeconds and -RequestId.'
+        if (!$Project -or $Project -match '\A(CON|AUX|PRN|NUL|COM[0-9]|LPT[0-9])\z' -or !$RequestId -or !$BudgetSeconds) {
+            throw 'Group requires -Project, -BudgetSeconds and -RequestId.'
         }
-        $names=$Suites.Split(',')
-        if ($names.Count -lt 2 -or $names.Count -gt 8) { throw 'Group requires 2 to 8 comma-separated entries.' }
-        for ($index=0; $index -lt $names.Count; $index++) {
-            if ($index -eq 0 -and $names[$index] -ceq '@probe') { continue }
-            if ($names[$index] -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z' -or
-                $names[$index] -match '\A(CON|AUX|PRN|NUL|COM[0-9]|LPT[0-9])\z') {
-                throw 'Specify registered suite names. Only the first entry may be @probe.'
+        $options += @('--project',$Project)
+        if ($comparison) {
+            if ($Project -cne 'framerai' -or $Suites -or $BudgetSeconds -lt 30) {
+                throw 'Comparison requires -Project framerai, a budget of 30 to 1800 seconds and no -Suites.'
             }
+            foreach ($snapshot in $PrebuiltSnapshot,$OnDemandSnapshot) {
+                if ($snapshot -cnotmatch '\A[0-9a-f]{32}\z' -or $snapshot -ceq ('0'*32)) {
+                    throw 'Specify both -PrebuiltSnapshot and -OnDemandSnapshot as nonzero IDs (32 lowercase hex digits).'
+                }
+            }
+            if ($PrebuiltSnapshot -ceq $OnDemandSnapshot) { throw 'Comparison requires distinct snapshot IDs.' }
+            $options += @('--prebuilt-snapshot',$PrebuiltSnapshot,'--on-demand-snapshot',$OnDemandSnapshot)
+        } else {
+            if (!$Suites) { throw 'Specify -Suites for registered test groups.' }
+            $names=$Suites.Split(',')
+            if ($names.Count -lt 2 -or $names.Count -gt 8) { throw 'Group requires 2 to 8 comma-separated entries.' }
+            for ($index=0; $index -lt $names.Count; $index++) {
+                if ($index -eq 0 -and $names[$index] -ceq '@probe') { continue }
+                if ($names[$index] -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z' -or
+                    $names[$index] -match '\A(CON|AUX|PRN|NUL|COM[0-9]|LPT[0-9])\z') {
+                    throw 'Specify registered suite names. Only the first entry may be @probe.'
+                }
+            }
+            $options += @('--suites',$Suites)
         }
-        $options += @('--project',$Project,'--suites',$Suites,'--budget-seconds',"$BudgetSeconds")
-    } elseif ($PSBoundParameters.ContainsKey('Suites') -or $PSBoundParameters.ContainsKey('BudgetSeconds')) {
-        throw '-Suites and -BudgetSeconds require -Action group.'
+        $options += @('--budget-seconds',"$BudgetSeconds")
+    } elseif ($comparison -or $PSBoundParameters.ContainsKey('Suites') -or $PSBoundParameters.ContainsKey('BudgetSeconds')) {
+        throw 'Suite groups, comparison snapshots and budgets require -Action group.'
     } elseif ($Action -in 'run','inspect','refresh') {
         if (!$Suite -or [bool]$Project -eq [bool]$Manifest) { throw 'Specify -Suite and exactly one of -Project or -Manifest.' }
         $selector = $Project
@@ -275,7 +294,7 @@ try {
     }
     if ($Action -in 'observe','view','group') {
         $core = Join-Path $InstallRoot 'RdpCore.dll'
-        $minimum=if ($Action -eq 'observe') { '0.3.11' } else { '0.3.12' }
+        $minimum=if ($comparison) { '0.3.13' } elseif ($Action -eq 'observe') { '0.3.11' } else { '0.3.12' }
         if (![IO.File]::Exists($core) -or [Reflection.AssemblyName]::GetAssemblyName($core).Version -lt [version]"$minimum.0") {
             throw "Update the runner to v$minimum or later for -Action $Action."
         }

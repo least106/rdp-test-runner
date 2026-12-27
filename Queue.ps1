@@ -227,7 +227,7 @@ function Get-RdpQueueView($Inbox,$Turns) {
         $wait = [Math]::Max(0,[int]([DateTimeOffset]::UtcNow - [DateTimeOffset]$turn.queuedAt).TotalSeconds)
         # Keep the on-disk refresh ticket readable by pre-upgrade dispatchers.
         $mode=if (Test-RdpUpdateTurn $turn) { 'update' }
-            elseif ($turn.kind -ceq 'refresh' -and $turn.suite -ceq 'group' -and [IO.File]::Exists("$Inbox\$id.group.json")) { 'group' }
+            elseif ($turn.kind -cin 'refresh','legacy' -and $turn.suite -ceq 'group' -and [IO.File]::Exists("$Inbox\$id.group.json")) { 'group' }
             else { $turn.kind }
         [pscustomobject]@{id=$id;position=$index;sequence=$turn.sequence;state=$state;mode=$mode
             project=$turn.project;suite=$turn.suite;queuedAt=$turn.queuedAt;ageSeconds=$wait;handoffUntil=$turn.handoffUntil}
@@ -329,6 +329,11 @@ function Enter-RdpLocalTurn($Config,$Identity,[string]$Id,[string]$Kind,[string]
         [string]$UpdateRoot,[ValidateRange(1,7200)][int]$TimeoutSeconds=7200) {
     if (![RdpTest.QueueStore]::ValidId($Id) -or $Kind -cnotin 'legacy','refresh' -or
         $Config.submitterSids -notcontains $Identity.UserSid -or $Identity.Elevated) { throw 'Invalid local queue participant.' }
+    # Only the synchronous, same-process adapter can lend its active ticket.
+    # No environment flag or on-disk request can turn a regular call into a child.
+    if ($Kind -ceq 'legacy' -and (Get-Variable -Name RdpLegacyBatch -ValueOnly -ErrorAction SilentlyContinue)) {
+        return Enter-RdpLegacyItem $RdpLegacyBatch $Config $Identity $Id $Project $Suite $TaskName
+    }
     $inbox=Join-Path $Config.stateRoot "inbox\$($Identity.UserSid)"
     $join=@{id=$Id;kind=$Kind;project=$Project;suite=$Suite;taskName=$TaskName;joined=$false}
     if ($UpdateRoot) {
@@ -361,9 +366,19 @@ function Enter-RdpLocalTurn($Config,$Identity,[string]$Id,[string]$Kind,[string]
 
 function Exit-RdpLocalTurn($Turn) {
     if (!$Turn) { return }
+    if ($Turn.PSObject.Properties['groupId']) { return }
     $gate=Enter-RdpLifecycle
     try {
         $base="$($Turn.inbox)\$($Turn.id)"
+        if ($Turn.PSObject.Properties['groupOrigin']) {
+            # Do not retire a replacement reservation after losing ownership.
+            if (![IO.File]::Exists("$base.turn.json")) { return }
+            $record=Read-RdpJson "$base.turn.json"
+            $self=Get-RdpQueueOwner ([Diagnostics.Process]::GetCurrentProcess())
+            if ($record.id -cne $Turn.id -or $record.sequence -ne $Turn.sequence -or
+                $record.originSessionId -ne $Turn.groupOrigin -or $record.owner.pid -ne $self.pid -or
+                $record.owner.start -ne $self.start -or $record.taskName -cne $Turn.taskName) { return }
+        }
         if ($Turn.taskName) {
             $service=New-Object -ComObject Schedule.Service
             $service.Connect()

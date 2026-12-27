@@ -62,9 +62,27 @@ $id = [guid]::NewGuid().ToString('N')
 
 Keep the submitting process running. The group holds one queue position until it finishes. From a second terminal, query the group ID for progress and each `items[].id` for its own result and artifacts. Repeating the original ID and arguments returns the existing summary. After an interruption, check the original IDs before starting a new run.
 
-- List 2–8 entries separated by commas. Repeats are allowed. An optional leading `@probe` counts as one entry. Each suite must use the same snapshot and managed desktop. The runner rechecks authorization before dispatch. Legacy entry points and MCP cannot submit groups directly.
+- List 2–8 entries separated by commas. Repeats are allowed. An optional leading `@probe` counts as one entry. Each suite must use the same snapshot and managed desktop. The runner rechecks authorization before dispatch. Registered projects use `-Suites` without an adapter. MCP cannot submit groups directly.
 - The 5–1800 second budget starts at admission and includes desktop setup and handoffs. Individual timeouts still apply. At the deadline the worker stops the active step and the group skips remaining steps. Cleanup and result reporting can take a few extra seconds.
 - A test failure allows the comparison to continue. The group returns the first failing test's exit code. An environment failure, authorization change, queue pause or timeout stops further dispatch. Unstarted items are marked `skipped`. Other jobs cannot interleave, though machine load and cache state can still change.
+
+### FrameRai ReimportMonitor
+
+For FrameRai's legacy entry point, [install the adapter once](installation.en.md#framerai-reimportmonitor). Prepare two trusted dynamic scaling snapshots with the same build, media, dependencies and arguments. Add `-PrepareScale` only to the prebuilt variant. Both require scaler reuse, the helper thread, fast seek and pressure sampling. Leave fixed zoom and queue stall injection off. If your staging command changes the global manifest, wait until other tests finish before staging.
+
+Use the two distinct directory names under `.deps\reimport-monitor-snapshots\` in the test root. Each ID consists of 32 lowercase hex digits. Submission leaves the global selection alone.
+
+~~~powershell
+$prebuilt = Read-Host 'Prebuilt snapshot ID'
+$onDemand = Read-Host 'On-demand snapshot ID'
+$id = [guid]::NewGuid().ToString('N')
+& $entry -Action group -Project framerai -PrebuiltSnapshot $prebuilt -OnDemandSnapshot $onDemand -BudgetSeconds 1200 -RequestId $id
+& $entry -Action status -JobId $id
+~~~
+
+Keep the submitting process running. The probe, prebuilt run and on-demand run share one queue position and one managed desktop, in that order. The 30–1800 second budget starts at admission. A test failure can still allow the comparison to proceed. A failed probe, environment change or pause stops dispatch. Insufficient time skips the remaining steps and returns 124. An active legacy worker can continue past the deadline. Handoff waits for it to stop and release the shared lock.
+
+Query the group ID to find `items[].role` and `items[].id`. Each dispatched step writes `.jobs\<child ID>\result.json` under the test root. In that child's directory, look for `probe.json` or `.deps\reimport-monitor-results\<child ID>\job.json`. If a step is `unknown`, check its original receipt and scheduled task before retrying.
 
 ## Watch a running job
 

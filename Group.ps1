@@ -32,7 +32,7 @@ function Get-RdpGroupStatus($Config,$Identity,$Inbox,[string]$Id,[string]$Intent
         # finishing. Its own protected result remains authoritative.
         foreach ($child in $group.items) {
             if ($child.state -cin 'pending','queued','running' -and [RdpTest.QueueStore]::ValidId($child.id) -and
-                [IO.File]::Exists("$Inbox\$($child.id).json")) {
+                ([IO.File]::Exists("$Inbox\$($child.id).json") -or ($group.legacy -and $child.dispatched))) {
                 $child.dispatched=$true
                 $child.state='unknown'
             }

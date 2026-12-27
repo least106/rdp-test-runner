@@ -128,7 +128,11 @@ v0.3.6 支持[更新排队](references/setup.md#升级执行器)。仅在用户�
 
 ## 同组连续测试
 
-仅在用户需要同一项目的用例连续运行时，用 v0.3.12+ 的 Skill 或 CLI。MCP 不提交组。先逐一 `inspect`，要求同一已登记快照、普通权限、非交互且全部命中自动授权。不要为组切换到手动 RDP、修改授权或传入覆盖参数。
+仅在用户需要同一项目的用例连续运行时用 Skill 或 CLI。MCP 不提交组。不要为组切换到手动 RDP、修改授权或传入覆盖参数。
+
+### 已登记用例
+
+用 v0.3.12+ 逐一 `inspect`，要求同一已登记快照、普通权限、非交互且全部命中自动授权。
 
 ~~~powershell
 $groupId = [guid]::NewGuid().ToString('N')
@@ -136,6 +140,19 @@ $groupId = [guid]::NewGuid().ToString('N')
 ~~~
 
 示例中 `smoke` 换成已核对的登记名。逗号分隔 2 至 8 项，可重复，首项可为 `@probe`。同组共用一个排位和受管桌面，从轮到该组开始共用 5 至 1800 秒预算。等待原命令返回，中断后用 `-Action status -JobId $groupId` 查原组，不重提。逐项按 `items[].id` 核对状态和产物，查看画面也用运行中的子任务 ID。普通测试失败可继续执行下一项，整组仍未通过。超时、环境错误或状态不明时检查已派发项，不把跳过项当作已执行。
+
+### FrameRai 旧入口的 ReimportMonitor 对照
+
+仅在用户明确要求比较预建和按需两种方式时使用 v0.3.13+。旧入口需要单独适配一次。仅在用户已授权更新该项目的旧入口时，从对应版本的 GitHub 源码运行 `projects/framerai/Install-Comparison.ps1 -TestRoot $testRoot -SourceRoot $frameRaiCheckout`。安装 Skill 不会自动改动项目。不要因检测到候选快照就安装或提交。
+
+先核对已批准的两份快照及各自用途。`$prebuiltId` 和 `$onDemandId` 是两个不同的快照目录名，均为 32 位小写十六进制。不可传路径、按目录时间猜选或混用 `-Suites`。
+
+~~~powershell
+$groupId = [guid]::NewGuid().ToString('N')
+& $shell -NoProfile -NonInteractive -File $entry -Action group -Project framerai -PrebuiltSnapshot $prebuiltId -OnDemandSnapshot $onDemandId -BudgetSeconds 1800 -RequestId $groupId
+~~~
+
+一组只排一次队，依次执行 Probe、预建和按需，入场后共享 30 至 1800 秒预算。保留提交进程和组 ID。中断时用 `-Action status -JobId $groupId` 核对原组，再按已派发的子任务 ID 查旧入口的 `.jobs/<ID>/result.json` 与项目产物。超时停止后续派发，不强杀已开始的旧任务。待任务安全结束、共享锁释放后才交接。不可因超时重提或将跳过项计为通过。
 
 ## 已授权项目的重新构建
 

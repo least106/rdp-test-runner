@@ -73,9 +73,27 @@ $id = [guid]::NewGuid().ToString('N')
 
 组占一个队列位置，命令会一直等到完成。请保留调用进程。在另一个终端用组 ID 查进度，用 `items[].id` 查各项的回执和产物。相同 ID 和参数只返回现有摘要。中断后先查原 ID，不自动重放。
 
-- 2 至 8 项，逗号分隔，允许重复。可在首位加 `@probe`，计入总数。只允许同一受管桌面、同一快照的无人值守用例，每项派发前复核授权。旧项目脚本和 MCP 暂不直接提交组。
+- 2 至 8 项，逗号分隔，允许重复。可在首位加 `@probe`，计入总数。只允许同一受管桌面、同一快照的无人值守用例，每项派发前复核授权。普通登记项目直接使用 `-Suites`，无需适配。MCP 暂不直接提交组。
 - 总预算 5 至 1800 秒，从轮到该组时起算，含桌面创建和交接。单项超时仍然有效。达到组上限时停止继续派发，执行端按截止时间结束当前项，回收和写回执可能多花几秒。
 - 普通测试失败后继续对照，整组返回首个测试失败码。环境异常、授权变动、暂停或超时会阻止后续派发，未派发项记为 `skipped`。组内没有其他队列任务插入，机器负载和缓存仍可能变化。
+
+### FrameRai ReimportMonitor
+
+仅使用 FrameRai 旧入口时需[一次性安装适配器](installation.md#framerai-reimportmonitor)。先按项目的动态缩放对照流程准备两份可信快照。使用相同的构建、素材、依赖和参数，仅预建组加 `-PrepareScale`。两组都要启用缩放器复用、分片线程、快速定位和压力采样，不能启用固定缩放或排队停顿注入。若使用会切换全局清单的 `-Stage`，先等其他测试结束。
+
+分别记下测试根目录下 `.deps\reimport-monitor-snapshots\` 中两份快照的目录名（各 32 位小写十六进制）。以下命令只接受这两个不同的 ID，无需切换全局清单或指定会话。
+
+~~~powershell
+$prebuilt = Read-Host '预建快照 ID'
+$onDemand = Read-Host '按需快照 ID'
+$id = [guid]::NewGuid().ToString('N')
+& $entry -Action group -Project framerai -PrebuiltSnapshot $prebuilt -OnDemandSnapshot $onDemand -BudgetSeconds 1200 -RequestId $id
+& $entry -Action status -JobId $id
+~~~
+
+保留提交进程。探测、预建、按需在同一受管桌面顺序执行，只排一次队。从组入场起共用 30 至 1800 秒预算。普通测试失败仍可继续对照，探测失败、环境变化或暂停则不再派发。预算不足时跳过余项，整组返回 124。已启动的旧任务可能继续运行，队列等它退出并释放共享锁后才交接。
+
+用组 ID 查 `items[].role` 和 `items[].id`。每个已派发项的回执在测试根目录的 `.jobs\<子任务 ID>\result.json`。探测另有 `probe.json`，两组明细分别在各自任务目录的 `.deps\reimport-monitor-results\<子任务 ID>\job.json`。若状态为 `unknown`，先核对原回执和计划任务状态，避免重复启动。
 
 ## 查看运行中的窗口
 

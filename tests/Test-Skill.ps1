@@ -29,11 +29,11 @@ try {
     $kit = "$root\portable\rdp-test-runner"
     $entry = "$kit\scripts\Invoke-RdpTest.ps1"
     $all = @(Get-ChildItem -LiteralPath "$root\portable" -Recurse -File -Force)
-    Require ($all.Count -eq 49) 'Unexpected kit size.'
+    Require ($all.Count -eq 50) 'Unexpected kit size.'
     foreach ($file in 'StartupObservation.cs','StartupManager.cs','StartupFilter.cs','Set-PicPickStartup.ps1',
         'Restore-PicPickStartup.cmd','PicPickStartup.cs','Get-StartupDiagnostics.ps1','Viewer.cs','Set-DesktopIdle.ps1',
         'Dispatch.cs','Launch.cs','Queue.ps1','Set-AutoApproval.ps1','Install-Runner.ps1','ExitReview.cs',
-        'ProcessActivity.cs','Observation.cs','JobView.cs','ViewClient.cs','Group.ps1') {
+        'ProcessActivity.cs','Observation.cs','JobView.cs','ViewClient.cs','Group.ps1','LegacyGroup.ps1') {
         Require (Test-Path -LiteralPath "$kit\scripts\runner\$file" -PathType Leaf) "Missing runner file $file."
     }
     foreach ($script in 'Start-RdpMcp.ps1','McpServer.cs','McpTools.cs') {
@@ -211,7 +211,13 @@ exit 0
         $detail=Call-Entry $request 1
         Require ($detail -like '*Update the runner to v0.3.12*') 'Missing viewer or group support accepted.'
     }
-    New-RdpCoreBinary "$runner\RdpCore.dll"
+    $legacy=@('-Action','group','-Project','framerai','-RequestId',('d'*32))
+    $prebuilt=@('-PrebuiltSnapshot',('a'*32))
+    $onDemand=@('-OnDemandSnapshot',('e'*32))
+    $pairArgs=$legacy+$prebuilt+$onDemand
+    New-RdpFrameworkImage "$runner\RdpCore.dll" @('[assembly:System.Reflection.AssemblyVersion("0.3.12.0")] public class PriorCore {}') -Target library
+    $detail=Call-Entry ($pairArgs+@('-BudgetSeconds','30')) 1
+    Require ($detail -like '*Update the runner to v0.3.13*') 'A comparison reached an incompatible runner.'
     $reply=Call-Entry $view 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "view $id") 'Viewer changed the job ID or leaked options.'
     'PASS opening the viewer forwards only the original ID to a compatible runner'
@@ -220,6 +226,33 @@ exit 0
         Require (($reply.tokens -join ' ') -ceq "group --project example --suites $($request[7]) --budget-seconds $($request[9]) --request-id $($request[5])") 'Group identity, budget or suite order changed.'
     }
     'PASS groups retain repeated names, optional first probe, budget bounds and one request ID'
+    [IO.File]::Delete("$runner\RdpCore.dll")
+    New-RdpCoreBinary "$runner\RdpCore.dll"
+    [IO.File]::Delete("$runner\called")
+    $limit=@('-BudgetSeconds','1200')
+    foreach ($tokens in @(
+        ($legacy+$limit+$prebuilt),
+        ($legacy+$limit+$onDemand),
+        ($legacy+$limit+$prebuilt+@('-OnDemandSnapshot',$prebuilt[1])),
+        ($legacy+$limit+$prebuilt+@('-OnDemandSnapshot',('0'*32))),
+        ($legacy+$limit+$onDemand+@('-PrebuiltSnapshot',('A'*32))),
+        ($legacy+$limit+$onDemand+@('-PrebuiltSnapshot','..\sample')),
+        ($group+$limit+$prebuilt+$onDemand),
+        ($run+$prebuilt),
+        ($pairArgs+@('-BudgetSeconds','29')),
+        ($pairArgs+@('-BudgetSeconds','1801')),
+        ($pairArgs+$limit+@('-Suites','smoke,smoke')),
+        ($pairArgs+$limit+@('-SessionId',"$remote")),
+        ($pairArgs+$limit+@('-Mode','auto'))
+    )) {
+        $null=Call-Entry $tokens 1
+        Require (![IO.File]::Exists("$runner\called")) "Invalid comparison dispatched: $tokens"
+    }
+    foreach ($budget in '30','1800') {
+        $reply=Call-Entry ($legacy+$onDemand+$prebuilt+@('-BudgetSeconds',$budget)) 0 | ConvertFrom-Json
+        Require (($reply.tokens -join ' ') -ceq "group --project framerai --prebuilt-snapshot $($prebuilt[1]) --on-demand-snapshot $($onDemand[1]) --budget-seconds $budget --request-id $($legacy[5])") 'Comparison changed snapshot roles or dispatch options.'
+    }
+    'PASS legacy comparisons require support, two distinct bound IDs, a shared budget and no ordinary suite options'
     $reply=Call-Entry $observe 0 | ConvertFrom-Json
     Require (($reply.tokens -join ' ') -ceq "observe $id") 'Default observation requested a screenshot.'
     $reply=Call-Entry ($observe+@('-Screenshot')) 0 | ConvertFrom-Json
