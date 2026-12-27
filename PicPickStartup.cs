@@ -10,7 +10,7 @@ using System.Security.Principal;
 using System.Threading;
 
 #if !GENERIC
-[assembly: System.Reflection.AssemblyVersion("0.3.9.0")]
+[assembly: System.Reflection.AssemblyVersion("0.3.10.0")]
 #endif
 
 namespace RdpTest {

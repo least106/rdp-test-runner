@@ -41,7 +41,7 @@ function Start-FixtureUpdate($Path=$source,$Seconds=25) {
 function Receive-Update($item,[switch]$Failure) {
     Require ($item.work.AsyncWaitHandle.WaitOne(40000)) 'Test updater did not finish.'
     try { $lines=$item.ps.EndInvoke($item.work) }
-    catch { if ($Failure) { return }; throw }
+    catch { if ($Failure) { $item.failure=$_.Exception.Message; return }; throw }
     if ($Failure) { throw "Unexpected success: $lines" }
     if ($item.ps.HadErrors) { throw ($item.ps.Streams.Error -join ' ') }
     ConvertFrom-RdpJson ($lines -join ' ')
@@ -102,7 +102,10 @@ try {
         $timer=[Diagnostics.Stopwatch]::StartNew()
         do {
             Start-Sleep -Milliseconds 100
-            $rows=@(Get-RdpTurns $cfg $identity $inbox)
+            # Like the CLI, hold the queue gate while the updater can replace its ticket.
+            $gate=Enter-RdpLifecycle -QueueOnly
+            try { $rows=@(Get-RdpTurns $cfg $identity $inbox) }
+            finally { Exit-RdpLifecycle $gate }
         } while ($rows[0].id -ne $waiting -and $timer.Elapsed.TotalSeconds -lt 5)
         Require ($rows.Count -eq 2 -and $rows[0].id -ceq $waiting -and $rows[1].id -ceq $id -and
             !$signal.WaitOne(0)) 'Update blocked a bound viewer user or requested logoff.'
@@ -154,10 +157,12 @@ try {
     foreach ($name in $files+@('runner.json','RdpDesktop.exe','RdpCleanup.exe','RdpCore.dll','StartupManager.exe','StartupFilter.exe')) {
         if ($name -ne 'ExitChoices.ps1') { $originals[$name]=(Get-FileHash "$lab\$name").Hash }
     }
-    Receive-Update (Start-FixtureUpdate $copy) -Failure
+    $broken=Start-FixtureUpdate $copy
+    Receive-Update $broken -Failure
     $rolled=@(Get-ChildItem "$lab\state\updates\*\result.json"|ForEach-Object { Read-RdpJson $_.FullName }|Where-Object state -ceq 'rolledBack')
     Require ($rolled.Count -eq 1 -and $rolled[0].rolledBack -and !$rolled[0].selfCheck -and
-        !(Test-Path "$lab\ExitChoices.ps1") -and !(Test-Path "$inbox\*.turn.json") -and !(Test-RdpQueuePaused $inbox)) 'Rollback missing or blocked.'
+        $rolled[0].error -ceq 'Installed CLI failed its offline self-check.' -and
+        !(Test-Path "$lab\ExitChoices.ps1") -and !(Test-Path "$inbox\*.turn.json") -and !(Test-RdpQueuePaused $inbox)) "Unexpected rollback result. $($broken.failure)"
     foreach ($name in $originals.Keys) {
         Require ((Get-FileHash "$lab\$name").Hash -ceq $originals[$name]) "Rollback changed $name"
     }

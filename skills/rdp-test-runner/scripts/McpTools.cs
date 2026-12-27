@@ -1,0 +1,240 @@
+// The installed CLI owns authorization, the FIFO and request identity. No second job store.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using static RdpTest.McpServer;
+
+namespace RdpTest;
+
+internal sealed class McpTools(string shell, string entry, string root)
+{
+    record Tool(string Action, string Description, string[] Required, string[] Optional);
+    static readonly Dictionary<string, Tool> Catalog = new()
+    {
+        ["rdp_projects"] = new("projects", "List registered projects, snapshots and suites for this account.", [], []),
+        ["rdp_inspect"] = new("inspect", "Check the current snapshot, requirements and existing auto-approval before submitting.", ["project","suite"], []),
+        ["rdp_queue"] = new("queue", "Read FIFO positions, handoff blocks and timing estimates without changing order.", [], []),
+        ["rdp_submit"] = new("run", "Submit an already approved suite on a managed isolated desktop. Save a fresh requestId first. If interrupted, query that ID or reuse it for the identical submission. Never retry without approval.", ["project","suite","requestId"], ["impact","neededBy"]),
+        ["rdp_status"] = new("status", "Read the original job by ID. Only passed with exitCode 0 is a successful test.", ["jobId"], ["impact","neededBy"]),
+        ["rdp_wait"] = new("wait", "Wait for start or completion. waitExpired leaves the job active. Continue with the original ID.", ["jobId"], ["waitSeconds","until"]),
+        ["rdp_cancel"] = new("cancel", "Request cancellation of this exact job only with explicit user consent. May interrupt a running test. Verify final state with rdp_status.", ["jobId"], [])
+    };
+
+    const string NamePattern = "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$";
+    const string IdPattern = "^[a-f0-9]{32}$";
+    const string DatePattern = @"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,7})?(Z|[+-][0-9]{2}:[0-9]{2})$";
+
+    public static bool Known(string name) => Catalog.ContainsKey(name);
+
+    static object Field(string key) => key switch
+    {
+        "project" or "suite" => new { type = "string", pattern = NamePattern },
+        "jobId" or "requestId" => new { type = "string", pattern = IdPattern, description = "Nonzero lowercase GUID without dashes. Independent of the JSON-RPC message ID." },
+        "impact" => new { type = "string", @enum = new[] { "blocking", "background" }, description = "One-call estimate hint only." },
+        "neededBy" => new { type = "string", pattern = DatePattern, description = "Explicit deadline with seconds and Z or UTC offset. Omit if unknown." },
+        "waitSeconds" => new { type = "integer", minimum = 1, maximum = 45, @default = 30 },
+        "until" => new { type = "string", @enum = new[] { "started", "finished" }, @default = "finished" },
+        _ => throw new InvalidOperationException()
+    };
+
+    public static object List() => Catalog.Select(pair =>
+    {
+        var spec = pair.Value;
+        var fields = spec.Required.Concat(spec.Optional).ToDictionary(k => k, Field);
+        return new {
+            name = pair.Key, description = spec.Description,
+            inputSchema = new { type = "object", properties = fields, required = spec.Required, additionalProperties = false },
+            // Even status reads can reconcile stale tickets in the existing CLI.
+            annotations = new { readOnlyHint = spec.Action is "projects" or "inspect",
+                destructiveHint = spec.Action is "run" or "cancel", idempotentHint = true, openWorldHint = false }
+        };
+    });
+
+    static bool Valid(string key, JsonNode node)
+    {
+        if (key == "waitSeconds") return node is JsonValue v && v.TryGetValue<int>(out int n) && n is >= 1 and <= 45;
+        string s = Text(node);
+        if (string.IsNullOrEmpty(s) || s.Length > 64 || s.Contains('\n')) return false;
+        return key switch
+        {
+            "project" or "suite" => Regex.IsMatch(s, NamePattern) &&
+                !Regex.IsMatch(s.ToUpperInvariant(), "^(CON|AUX|PRN|NUL|COM[0-9]|LPT[0-9])$"),
+            "jobId" or "requestId" => Regex.IsMatch(s, IdPattern) && s != new string('0', 32),
+            "impact" => s is "blocking" or "background",
+            "neededBy" => Regex.IsMatch(s, DatePattern) &&
+                DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out _),
+            "until" => s is "started" or "finished",
+            _ => false
+        };
+    }
+
+    static (JsonObject, bool) Failure(string reason, string message, string id = null) =>
+        (new JsonObject { ["reason"] = reason, ["message"] = message, ["id"] = id }, true);
+
+    // Drain both pipes even on overflow so the CLI can finish publishing a receipt.
+    static async Task<string> ReadPipe(StreamReader reader, int limit, CancellationToken token)
+    {
+        var buffer = new char[4096];
+        var text = new StringBuilder();
+        int count;
+        while ((count = await reader.ReadAsync(buffer.AsMemory(), token)) > 0)
+            if (text.Length <= limit) text.Append(buffer, 0, count);
+        return text.Length <= limit ? text.ToString() : null;
+    }
+
+    public async Task<(JsonObject, bool)> Invoke(string name, JsonObject args, CancellationToken stop)
+    {
+        var spec = Catalog[name];
+        if (spec.Required.Any(k => !args.ContainsKey(k)) ||
+            args.Any(p => (!spec.Required.Contains(p.Key) && !spec.Optional.Contains(p.Key)) || !Valid(p.Key, p.Value)))
+            return Failure("invalidArguments", "Use the tool schema. IDs must be nonzero, 32 lowercase hex digits.");
+
+        var info = new ProcessStartInfo(shell) {
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(entry),
+            RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true,
+            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
+        };
+        var argv = info.ArgumentList;
+        foreach (var token in new[] { "-NoLogo","-NoProfile","-NonInteractive","-File",entry,"-InstallRoot",root,"-Action",spec.Action })
+            argv.Add(token);
+        foreach (string key in spec.Required.Concat(spec.Optional))
+            if (args.ContainsKey(key))
+            {
+                argv.Add("-" + key);
+                argv.Add(Text(args[key]) ?? args[key].ToJsonString());
+            }
+        if (spec.Action == "run")
+        {
+            argv.Add("-RequireAutoApproval");
+            argv.Add("-WaitSeconds");
+            argv.Add("0");
+        }
+        if (spec.Action == "wait" && !args.ContainsKey("waitSeconds")) { argv.Add("-WaitSeconds"); argv.Add("30"); }
+
+        string id = Text(args["requestId"] ?? args["jobId"]);
+        using var process = new Process { StartInfo = info };
+        // Detaching a client must not interrupt a lock holder while it is admitting a job.
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(
+            spec.Action is "run" or "cancel" ? CancellationToken.None : stop);
+        timeout.CancelAfter(TimeSpan.FromSeconds(spec.Action == "run" ? 180 : 60));
+        try
+        {
+            stop.ThrowIfCancellationRequested();
+            process.Start();
+            process.StandardInput.Close();
+            var errors = ReadPipe(process.StandardError, 16384, timeout.Token);
+            var stdout = ReadPipe(process.StandardOutput, 1024 * 1024, timeout.Token);
+            await process.WaitForExitAsync(timeout.Token);
+            string body = await stdout, error = await errors ?? "";
+            if (body == null) return Failure("receiptTooLarge", "Use the local CLI for this oversized reply.", id);
+            if (string.IsNullOrWhiteSpace(body))
+            {
+                if (error.Contains("different submission") || error.Contains("Reserved request ID") || error.Contains("already submitted"))
+                    return Failure("requestConflict", "Check the original job ID and submission. Do not resubmit automatically.", id);
+                return Failure("runnerUnavailable", "Check the installation, registered suite or job ID with the local CLI. For a lost reply query the original ID.", id);
+            }
+            return Receipt(spec.Action, args, id, body, process.ExitCode);
+        }
+        catch (OperationCanceledException)
+        {
+            // Never terminate a child tree. The coordinator can be shared with other projects.
+            try { if (!process.HasExited) process.Kill(); } catch (InvalidOperationException) { }
+            return Failure("clientTimeout", "The CLI did not reply in time. Query the original ID before retrying.", id);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or JsonException or InvalidDataException or ArgumentException)
+        {
+            return Failure("invalidReceipt", "Unexpected runner receipt. Check the original ID with the local CLI.", id);
+        }
+        catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception)
+        {
+            return Failure("runnerUnavailable", "Check the configured PowerShell and local runner.", id);
+        }
+    }
+
+    // Only protocol data crosses the boundary. Omit identities, paths, logs, grants,
+    // app observations, launch plans, exit offers and raw exception messages.
+    static JsonObject Select(JsonObject source, string fields)
+    {
+        var result = new JsonObject();
+        foreach (string key in fields.Split(' '))
+            if (source.TryGetPropertyValue(key, out var value) && value is null or JsonValue)
+                result[key] = value?.DeepClone();
+        return result;
+    }
+
+    static JsonObject Summary(JsonObject source)
+    {
+        var result = Select(source, "id state mode position sequence project suite snapshot queuedAt ageSeconds paused handoffBlocked handoffUntil " +
+            "exitCode stage reason dispatched session requestedAt started finished processExitCode probeExitCode workerPowerShell " +
+            "managed autoApproved approvalScope waitExpired cancellationRequested");
+        if (source["requirements"] is JsonObject requirements)
+            result["requirements"] = Select(requirements, "executionLevel uiAccess requiresAdministrator requiresInteraction script");
+        if (source["autoApproval"] is JsonObject approval)
+            result["autoApproval"] = Select(approval, "eligible approved reason scope");
+        if (source["estimate"] is JsonObject estimate)
+        {
+            var timing = Select(estimate, "ahead elapsedSeconds startupElapsedSeconds");
+            foreach (string part in new[] { "urgency","confidence","wait","startup","handoff","execution" })
+                if (estimate[part] is JsonObject values)
+                    timing[part] = Select(values, "level reason slackSeconds slowSlackSeconds samples scope medianSeconds p80Seconds typicalSeconds slowSeconds");
+                else if (estimate.ContainsKey(part)) timing[part] = null;
+            result["estimate"] = timing;
+        }
+        return result;
+    }
+
+    static (JsonObject, bool) Receipt(string action, JsonObject args, string id, string body, int code)
+    {
+        var data = JsonNode.Parse(body, documentOptions: new JsonDocumentOptions { MaxDepth = 24, AllowDuplicateProperties = false });
+        if (action == "projects" && code == 0 && data is JsonArray projects)
+        {
+            var rows = new JsonArray();
+            foreach (var item in projects)
+            {
+                if (item is not JsonObject p || !Valid("project", p["project"]) ||
+                    p["suites"] is not JsonArray suites || suites.Any(s => !Valid("suite", s))) throw new InvalidDataException();
+                var row = Select(p, "project snapshot");
+                row["suites"] = suites.DeepClone();
+                rows.Add(row);
+            }
+            return (new JsonObject { ["projects"] = rows }, false);
+        }
+        if (data is not JsonObject obj) throw new InvalidDataException();
+        if (action == "queue" && code == 0 && obj["items"] is JsonArray items)
+        {
+            var queue = Select(obj, "count paused handoffBlocked");
+            var rows = new JsonArray();
+            foreach (var item in items)
+            {
+                if (item is not JsonObject turn) throw new InvalidDataException();
+                // The review ticket uses a private one-time offer ID, not a test ID.
+                rows.Add(Text(turn["mode"]) == "review" ? Select(turn, "position state mode") : Summary(turn));
+            }
+            queue["items"] = rows;
+            return (queue, false);
+        }
+        if (action == "inspect" && code == 0 && Text(obj["project"]) == Text(args["project"]) && Text(obj["suite"]) == Text(args["suite"]))
+        {
+            var result = Summary(obj);
+            result["recommendedMode"] = Text(obj["recommendedMode"]);
+            return (result, false);
+        }
+        if (id == null || Text(obj["id"]) != id || Text(obj["state"]) is not string state ||
+            (state == "passed" && (code != 0 || obj["exitCode"]?.GetValue<int>() != 0))) throw new InvalidDataException();
+        if (action == "run" && ((obj["project"] != null && Text(obj["project"]) != Text(args["project"])) ||
+            (obj["suite"] != null && Text(obj["suite"]) != Text(args["suite"])) ||
+            (state == "passed" && (obj["autoApproved"]?.GetValue<bool>() != true ||
+                obj["managed"]?.GetValue<bool>() != true)))) throw new InvalidDataException();
+        // A nonzero CLI code can be a valid job result (including cancellation and wait timeout).
+        return (Summary(obj), action == "run" && state is "environmentFailed" or "waitingForUser");
+    }
+}

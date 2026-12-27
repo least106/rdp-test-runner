@@ -4,6 +4,8 @@
 
 ## Requirements
 
+Starting with v0.3.10, the package includes an [optional Codex MCP adapter](mcp.en.md). Configure it after installation or upgrade. Existing Skill and CLI calls work without MCP.
+
 For [exit questions across chats](security.en.md#recovery-across-chats), update both the runner and the Skill to v0.3.7 or later. Add `-TrackDelivery` to new interactive cleanup runs. Existing manifests remain valid and previous jobs do not generate new first questions.
 
 Use [PowerShell 7.6 or later in the 7.x series](https://learn.microsoft.com/en-us/powershell/scripting/install/install-powershell-on-windows) for Windows. Install the 64-bit version for all users in `%ProgramFiles%\PowerShell\7`. Windows PowerShell 5.1 is optional. The Windows .NET Framework compiler builds the local helpers without an SDK or package download.
@@ -91,7 +93,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.9.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.10.0') { throw "Unexpected version of $name" }
 }
 ~~~
 

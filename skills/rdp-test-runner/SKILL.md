@@ -7,6 +7,8 @@ description: "在 Windows 后台运行 GUI 测试，不抢工作桌面的鼠标�
 
 只从用户的工作会话调度。用本 Skill 目录中的 `scripts/Invoke-RdpTest.ps1`，下文以 `$entry` 表示它的绝对路径。保留项目的静音设置，禁止在工作桌面直接启动测试、点击、切换焦点或播放声音。
 
+如果已配置本地 MCP，可用 `rdp_projects`、`rdp_inspect` 和 `rdp_queue` 查看项目、权限和排位。仅在已明确要求测试、`recommendedMode=auto` 且 `autoApproval.approved=true` 时用 `rdp_submit` 提交。先保存新生成的 32 位小写十六进制 `requestId`。用同一 ID 调用 `rdp_status` 或 `rdp_wait`，收到 `waitExpired` 继续等待原任务。中断后先查原 ID，不自动换 ID、切换入口或放宽授权。仅经用户明确同意后用 `rdp_cancel` 取消指定任务。MCP 返回精简回执，终态和产物仍按下文核对。人工协作、授权和退出流程继续使用原入口。
+
 首选本机为所有用户安装的 PowerShell 7.6+（7.x），Windows PowerShell 5.1 可选。实际执行版本以回执 `workerPowerShell` 为准。下文用 `$shell` 表示已核对的解释器。在工作会话中先选定一次，使用绝对路径，不能依据 PATH、项目目录或项目输出选择解释器。
 
 ~~~powershell

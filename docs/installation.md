@@ -10,6 +10,8 @@
 
 ## 安装 Skill
 
+v0.3.10 起，安装包也提供[可选的 Codex MCP 接口](mcp.md)。先安装或升级，再按需配置。仅使用命令行或原有 Skill 无需增加 MCP 配置。
+
 v0.3.7 的[跨对话退出提醒](security.md#对话中断后继续处理)需要同时升级执行器和 Skill。已有项目清单无需修改。新交互任务加 `-TrackDelivery` 即可启用，旧任务不会补发首次提问。
 
 下载 `rdp-test-runner.zip` 和 `rdp-test-runner.zip.sha256`。安装目录名仍为 `rdp-test-runner`，已有的 `$rdp-test-runner` 调用无需修改。
@@ -122,7 +124,7 @@ $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
 if (!$?) { throw 'Runner upgrade failed' }
 foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManager.exe','StartupFilter.exe') {
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $runner $name)).Version
-    if ($version -ne [version]'0.3.9.0') { throw "Unexpected version of $name" }
+    if ($version -ne [version]'0.3.10.0') { throw "Unexpected version of $name" }
 }
 ~~~
 

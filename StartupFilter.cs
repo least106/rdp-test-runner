@@ -11,7 +11,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("0.3.9.0")]
+[assembly: System.Reflection.AssemblyVersion("0.3.10.0")]
 
 namespace RdpTest {
     [DataContract]

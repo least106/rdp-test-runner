@@ -9,7 +9,8 @@ $name = 'rdp-test-runner'
 # This allowlist is shared by the user installation and the portable zip.
 # Never archive an installed worker, credentials, job data or project snapshots.
 $files = [ordered]@{ 'LICENSE' = (Get-Item -LiteralPath "$PSScriptRoot\LICENSE").FullName }
-foreach ($path in 'SKILL.md','agents\openai.yaml','references\setup.md','scripts\Invoke-RdpTest.ps1') {
+foreach ($path in 'SKILL.md','agents\openai.yaml','references\setup.md','scripts\Invoke-RdpTest.ps1',
+    'scripts\Start-RdpMcp.ps1','scripts\McpServer.cs','scripts\McpTools.cs') {
     $files[$path] = (Get-Item -LiteralPath "$PSScriptRoot\skills\$name\$path").FullName
 }
 . "$PSScriptRoot\Common.ps1"

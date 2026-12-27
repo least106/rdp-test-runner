@@ -1,0 +1,151 @@
+#requires -Version 7.6
+# Two stdio clients, the production CLI, grants and FIFO, a private scheduler and no desktop.
+$ErrorActionPreference='Stop'
+$root=Split-Path $PSScriptRoot -Parent
+. "$root\Common.ps1"
+. "$root\AutoDesktop.ps1"
+. "$PSScriptRoot\McpTestClient.ps1"
+
+function Assert-McpQueue($Condition,[string]$Message) { if (!$Condition) { throw $Message } }
+$token=[guid]::NewGuid().ToString('N')
+$parent=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+$leaf="rdp-mcp-$token"
+$lab=Join-Path $parent $leaf
+$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$inbox="$lab\state\inbox\$sid"
+$one=$two=$lock=$stop=$refresh=$owner=$null
+$null=New-Item -ItemType Directory -Path $lab
+try {
+    foreach ($dir in $inbox,"$lab\state\jobs","$lab\registry","$lab\snapshots","$lab\fixture") {
+        [void][IO.Directory]::CreateDirectory($dir)
+    }
+    foreach ($file in 'Common.ps1','Session.ps1','JobProcess.cs','rdp-test.ps1','ExitChoices.ps1','Register-Project.ps1','Set-AutoApproval.ps1') {
+        [IO.File]::Copy("$root\$file","$lab\$file")
+    }
+    # Private event and mutex names keep the real queue and viewer idle policy untouched.
+    [IO.File]::WriteAllText("$lab\Queue.ps1",[IO.File]::ReadAllText("$root\Queue.ps1").Replace('Local\RdpTestRunner.QueueActive',"Local\$leaf.active"))
+    New-RdpCoreBinary "$lab\RdpCore.dll"
+    $stop=[Threading.EventWaitHandle]::new($false,'ManualReset',"Local\RdpTestRunner.Stop.$token")
+    $refresh=[Threading.EventWaitHandle]::new($false,'ManualReset',"Local\RdpTestRunner.Refresh.$token")
+    [IO.File]::WriteAllText("$lab\AutoDesktop.ps1",@'
+function Get-RdpExecutionIdentity { [pscustomobject]@{Session=1;UserSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value} }
+function Enter-RdpLifecycle {
+    $gate=[Threading.Mutex]::new($false,('Local\'+[IO.Path]::GetFileName($PSScriptRoot)))
+    try { if (!$gate.WaitOne(15000)) { throw 'Fixture mutex timeout.' } } catch [Threading.AbandonedMutexException] {}
+    $gate
+}
+function Exit-RdpLifecycle($gate) { $gate.ReleaseMutex(); $gate.Dispose() }
+function Get-IsolatedConsoleSessionId { 1 }
+function Get-IsolatedTestSessions {
+    [pscustomobject]@{Id=3;UserSid=$identity.UserSid;Account='lab\test';UserName='test';Protocol=2;State=0;Error=''}
+}
+function Get-RdpSubmissionTarget { Get-IsolatedTestSessions }
+function Get-RdpHostPath { $PSScriptRoot }
+function Get-RdpLiveHost { [pscustomobject]@{session=3;token=[IO.Path]::GetFileName($PSScriptRoot).Split('-')[-1]} }
+function Test-RdpTaskBusy { $false }
+function Get-RdpTask {
+    $stub=[pscustomobject]@{Root=$PSScriptRoot}
+    $stub | Add-Member ScriptMethod RunEx {
+        param($Job,$Flags,$Target,$User)
+        $r=Read-RdpJson "$($this.Root)\state\inbox\$User\$Job.json"
+        [IO.File]::AppendAllText("$($this.Root)\dispatch.log",$Job+[Environment]::NewLine)
+        if ($Flags -ne 12 -or $Target -ne 3 -or !$r.managed -or !$r.requireAutoApproval -or !$r.approvalId -or $r.interactive) {
+            throw 'Expected a guarded managed test.'
+        }
+        $dir="$($this.Root)\state\jobs\$Job"
+        [void][IO.Directory]::CreateDirectory($dir)
+        Write-RdpJson "$dir\result.json" @{id=$Job;session=3;userSid=$User;account=$r.targetAccount;submitterSid=$User
+            state='passed';exitCode=0;mode='run';project=$r.project;suite=$r.suite;snapshot=$r.snapshot;originSessionId=1
+            approvalId=$r.approvalId;managed=$r.managed;autoApproved=$r.requireAutoApproval;approvalScope='managed-default-args'}
+        [pscustomobject]@{InstanceGuid=[guid]::NewGuid()}
+    }
+    $stub
+}
+'@)
+    Write-RdpJson "$lab\runner.json" @{version=1;stateRoot="$lab\state";registryRoot="$lab\registry";snapshotRoot="$lab\snapshots"
+        targetSid=$sid;submitterSids=@($sid);taskName='unused';sharedLockFile="$lab\external.lock"}
+    New-RdpFrameworkImage "$lab\fixture\Sample.exe" @('class Sample { static int Main() { return 97; } }')
+    $suite=@{executable='Sample.exe';workingDirectory='.';timeoutSeconds=5}
+    Write-RdpJson "$lab\fixture\desktop-tests.json" @{version=1;project='example';suites=@{first=$suite;second=$suite;blocked=$suite}}
+    $reg=& "$lab\Register-Project.ps1" -Manifest "$lab\fixture\desktop-tests.json" -Submitter $sid | ConvertFrom-Json
+    foreach ($name in 'first','second') {
+        $null=& "$lab\Set-AutoApproval.ps1" -Action Grant -Project example -Suite $name -Snapshot $reg.snapshot
+    }
+    $lock=[IO.File]::Open("$lab\external.lock",'CreateNew','ReadWrite','None')
+    $one=Start-McpTestClient -InstallRoot $lab
+    $two=Start-McpTestClient -InstallRoot $lab
+    $projects=(Invoke-McpTestTool $one rdp_projects).structuredContent.projects
+    Assert-McpQueue ($projects.Count -eq 1 -and $projects[0].project -ceq 'example' -and $projects[0].suites.Count -eq 3) 'Fixture registration missing.'
+    $info=(Invoke-McpTestTool $one rdp_inspect @{project='example';suite='first'}).structuredContent
+    Assert-McpQueue ($info.autoApproval.approved -and $info.snapshot -ceq $reg.snapshot -and !$info.autoApproval.grantId) 'Missing approval or exposed internal grant.'
+    $blocked=[guid]::NewGuid().ToString('N')
+    $denied=(Invoke-McpTestTool $one rdp_submit @{project='example';suite='blocked';requestId=$blocked}).structuredContent
+    Assert-McpQueue ($denied.id -ceq $blocked -and $denied.state -ceq 'environmentFailed' -and $denied.reason -ceq 'approvalRequired' -and
+        !(Test-Path "$inbox\$blocked.turn.json") -and !(Test-Path "$inbox\$blocked.json")) 'Unapproved suite was not rejected at intake.'
+    'PASS unapproved request refused before scheduling'
+
+    # Race identical submissions while a synthetic legacy participant holds the shared lock.
+    $id=[guid]::NewGuid().ToString('N')
+    $submit=@{project='example';suite='first';requestId=$id}
+    foreach ($server in $one,$two) {
+        Send-McpTestMessage $server @{jsonrpc='2.0';id='race';method='tools/call';params=@{name='rdp_submit';arguments=$submit}}
+    }
+    foreach ($server in $one,$two) {
+        $reply=Read-McpTestReply $server
+        $job=$reply.result.structuredContent
+        Assert-McpQueue ($reply.id -ceq 'race' -and !$reply.result.isError -and $job.id -ceq $id -and $job.state -ceq 'queued') 'Duplicate request failed.'
+    }
+    $owner=(Read-RdpJson "$inbox\$id.turn.json").owner
+    $conflict=Invoke-McpTestTool $two rdp_submit @{project='example';suite='second';requestId=$id}
+    $queue=(Invoke-McpTestTool $one rdp_queue).structuredContent
+    Assert-McpQueue ($conflict.isError -and $conflict.structuredContent.reason -ceq 'requestConflict' -and
+        $queue.count -eq 1 -and $queue.items[0].id -ceq $id -and $queue.items[0].suite -ceq 'first') 'Request ID conflict changed the queue.'
+    'PASS concurrent retry across clients retains one ticket and conflicting reuse fails'
+
+    $wait=(Invoke-McpTestTool $two rdp_wait @{jobId=$id;waitSeconds=1}).structuredContent
+    Assert-McpQueue ($wait.waitExpired -and $wait.id -ceq $id -and $wait.state -ceq 'queued') 'Wait did not preserve the pending request.'
+    $other=[guid]::NewGuid().ToString('N')
+    $queued=(Invoke-McpTestTool $two rdp_submit @{project='example';suite='second';requestId=$other;impact='blocking'}).structuredContent
+    Assert-McpQueue ($queued.id -ceq $other -and $queued.position -eq 2 -and $queued.estimate.urgency.level -ceq 'elevated') 'Second request did not join the FIFO with its estimate.'
+    $cancel=(Invoke-McpTestTool $two rdp_cancel @{jobId=$other}).structuredContent
+    Assert-McpQueue ($cancel.id -ceq $other -and $cancel.state -ceq 'cancelled' -and $cancel.exitCode -eq 125) 'Cancellation did not yield a terminal receipt.'
+    'PASS wait timeout retains the first ticket and explicit cancellation removes the second'
+
+    $revoked=[guid]::NewGuid().ToString('N')
+    $pending=(Invoke-McpTestTool $one rdp_submit @{project='example';suite='second';requestId=$revoked}).structuredContent
+    Assert-McpQueue ($pending.id -ceq $revoked -and $pending.position -eq 2) 'Cancelled ticket still held its slot.'
+    $null=& "$lab\Set-AutoApproval.ps1" -Action Revoke -Project example -Suite second -Snapshot $reg.snapshot
+    Stop-McpTestClient $one
+    $one=$null
+    $lock.Dispose()
+    $lock=$null
+    $done=(Invoke-McpTestTool $two rdp_wait @{jobId=$id;waitSeconds=15}).structuredContent
+    $replay=(Invoke-McpTestTool $two rdp_submit $submit).structuredContent
+    foreach ($receipt in $done,$replay) {
+        Assert-McpQueue ($receipt.id -ceq $id -and $receipt.state -ceq 'passed' -and $receipt.exitCode -eq 0 -and
+            $receipt.autoApproved -and $receipt.managed -and !$receipt.userSid -and !$receipt.approvalId -and !$receipt.jobDirectory) 'Terminal receipt missing, mismatched or unfiltered.'
+    }
+    $refused=(Invoke-McpTestTool $two rdp_wait @{jobId=$revoked;waitSeconds=15}).structuredContent
+    Assert-McpQueue ($refused.id -ceq $revoked -and $refused.state -ceq 'environmentFailed' -and $refused.reason -ceq 'dispatchRejected' -and
+        !(Test-Path "$inbox\$revoked.json")) 'Queued job executed after approval was revoked.'
+    $again=(Invoke-McpTestTool $two rdp_status @{jobId=$other}).structuredContent
+    Assert-McpQueue ($again.state -ceq 'cancelled' -and $again.id -ceq $other) 'Cancelled job was revived.'
+    'PASS client disconnect preserves the queue and dispatch rechecks the grant'
+    Assert-McpQueue (([IO.File]::ReadAllLines("$lab\dispatch.log") -join ',') -ceq $id) 'Expected one dispatch for the original request only.'
+    'PASS shared terminal result, retry after completion and exactly one dispatch'
+} finally {
+    if ($lock) { $lock.Dispose() }
+    try { Stop-McpTestClient $one } finally { Stop-McpTestClient $two }
+    if ($owner) {
+        $process=Get-Process -Id $owner.pid -ErrorAction SilentlyContinue
+        if ($process -and $process.StartTime.ToUniversalTime().Ticks -eq $owner.start -and !$process.WaitForExit(5000)) {
+            throw "Coordinator still running. Preserving $lab."
+        }
+    }
+    if ($stop) { $stop.Dispose() }
+    if ($refresh) { $refresh.Dispose() }
+    $resolved=(Get-Item -LiteralPath $lab).FullName
+    if ([IO.Path]::GetDirectoryName($resolved) -ieq $parent -and [IO.Path]::GetFileName($resolved) -ceq $leaf) {
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
+}

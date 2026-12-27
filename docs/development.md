@@ -13,6 +13,7 @@
 | `Queue.ps1`、`Session.ps1` | 原调用接口、磁盘格式、项目权限复核和系统调用 |
 | `ExitChoices.ps1` | 一次性退出选择、跨对话提醒和送达确认 |
 | `AutoDesktop.ps1`、`WorkerSupport.ps1` | 连接生命周期、工作进程和产物验证 |
+| `skills/rdp-test-runner/scripts/McpServer.cs`、`McpTools.cs` | 可选的本地 stdio 接口。协议收发和并发控制与工具参数、回执筛选分开维护 |
 | `PicPickStartup.cs`、`Set-PicPickStartup.ps1` | 登录归属复核与旧版 PicPick 恢复支持 |
 | `Get-StartupDiagnostics.ps1` | 只读检查启动来源和受管会话的进程 |
 
@@ -41,6 +42,10 @@ CLI 在返回队列视图或未完成任务状态时计算估算。先在锁内�
 在源码根目录运行 `.\Install-Skill.ps1 -PackagePath .\rdp-test-runner.zip` 构建便携包。打包只收录指定的运行脚本、说明和许可证。
 
 ## 离线回归
+
+[本地 MCP](mcp.md) 仅用 64 位 PowerShell 7.6 及以上的 7.x 版本验证。在普通权限 PowerShell 7 中分别运行 `& "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -File .\tests\Test-Mcp.ps1` 和 `& "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -File .\tests\Test-McpQueue.ps1`。前者从临时 ZIP 启动服务并用模拟 CLI 验证协议边界。后者运行两个独立客户端，使用真实 CLI、临时项目和模拟调度器核对授权、去重、取消和交接。两者均不接触真实测试桌面。
+
+入口在启动时从源码加载适配器。`serverInfo.version` 表示适配器自身的接口版本。每个连接最多同时进行 4 次工具调用，其中等待最多占 2 次，状态与取消保留 1 个位置。输入每行最多 64 KiB，单次 CLI 回执上限为 1,048,576 个 UTF-16 代码单元。标准输出只传递 JSON-RPC，CLI 的标准错误与项目原始输出不会回传。适配器不保存任务状态。
 
 在仓库根目录的普通权限 PowerShell 运行下列命令。一次只用一个解释器，每个脚本在独立进程内执行。可换用 Windows PowerShell 5.1 验证兼容性。
 
