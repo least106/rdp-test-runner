@@ -239,6 +239,37 @@ function Test-RdpUpdateTurn($Turn) {
     $Turn.kind -ceq 'refresh' -and $Turn.project -ceq 'rdp-test-runner' -and $Turn.suite -ceq 'update'
 }
 
+function Read-RdpSharedReceipt([string]$Path,[switch]$OpenGroup) {
+    $share=[IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $stream=Invoke-RdpReceiptIO {
+        if ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked queue record.' }
+        [IO.File]::Open($Path,'Open','Read',$share)
+    } -OpenGroup:$OpenGroup
+    try {
+        $reader=[IO.StreamReader]::new($stream)
+        try { $text=$reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+    ConvertFrom-RdpJson $text
+}
+
+function Test-RdpGroupReceipt($Inbox,[string]$Id) {
+    $path="$Inbox\$Id.group.json"
+    if ([IO.File]::Exists($path)) { return $true }
+    if ([IO.File]::Exists("$Inbox\$Id.json")) { return $false }
+    # ReplaceFile can hide the summary name while a group owns its slot.
+    # A ticket only identifies the reader. Get-RdpGroupStatus still verifies
+    # the actual receipt, origin and (on replay) original submission intent.
+    $ticket="$Inbox\$Id.turn.json"
+    if ([IO.File]::Exists($ticket)) {
+        try {
+            $turn=Read-RdpSharedReceipt $ticket
+            if ($turn.id -ceq $Id -and $turn.kind -cin 'legacy','refresh' -and $turn.suite -ceq 'group') { return $true }
+        } catch [IO.FileNotFoundException] { } # Concurrent retirement or priority update.
+    }
+    # A finished group commits its last summary before retiring its ticket.
+    return [IO.File]::Exists($path)
+}
+
 function Get-RdpQueueView($Inbox,$Turns) {
     $index=0
     foreach ($turn in $Turns) {
@@ -815,10 +846,12 @@ function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
     }
     $managed=Test-RdpDispatchDesktop $Config $Identity $request $plan
     $Timing.sessionMs=$timer.ElapsedMilliseconds
+    $staged=Test-RdpDeploymentRequest $request
     if ($request.mode -eq 'run') {
         $timer.Restart()
         $suite=Resolve-RdpSuite $Config $request.project $request.suite $Identity.UserSid $request.overrides
         $Timing.snapshotMs=$timer.ElapsedMilliseconds
+        if ($staged) { Assert-RdpDeploymentBinding $Config $request $suite }
         if ($request.PSObject.Properties['externalLogon'] -and !(Test-RdpExternalRegistration $request $suite)) {
             $failure=[InvalidOperationException]::new('The external test registration changed while queued.')
             $failure.Data['rdpReason']='externalRegistrationChanged'

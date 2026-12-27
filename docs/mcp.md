@@ -6,7 +6,7 @@ Codex 通过标准输入输出（stdio）调用本机执行器，与命令行共
 
 ## 接入
 
-先将 Skill 和执行器都[升级到 v0.3.18](installation.md)，再开启新对话。普通项目需先[登记用例](usage.md#登记项目)。配置 MCP 不会自动授权。
+先将 Skill 和执行器都[升级到 v0.3.19](installation.md)，再开启新对话。普通项目需先[登记用例](usage.md#登记项目)。配置 MCP 不会自动授权。
 
 用普通权限启动 Codex，在 `~/.codex/config.toml` 添加以下配置。先把示例中的 `C:\CodexHome` 换成实际的 Codex 主目录，默认是 `%USERPROFILE%\.codex`。填写完整的绝对路径，使用 64 位 PowerShell 7.6 或更高的 7.x 版本。配置选项见 [Codex MCP 文档](https://developers.openai.com/codex/mcp/)。
 
@@ -95,6 +95,32 @@ approval_mode = "prompt"
 ~~~
 
 传入 2 至 7 项，可重复。执行器自动在首项前探测一次，整组共用一个排位、一个受管桌面和 5 至 1800 秒预算。不要另传 `@probe`、路径或覆盖参数。组回执中 `comparison=true`、`snapshot=null`，按 `items` 核对各项的项目、用例、快照与结果。每次派发前重新核对快照和授权。
+
+### 自定义阶段与部署复用
+
+要依次跑基线、新版本、原基线复测，可向 `rdp_compare` 传入 `stages`。它与 `runs`、旧版快照对三选一。提交前替换示例摘要和请求 ID。
+
+~~~json
+{
+  "stages": [
+    {"name":"baseline","project":"app-a","snapshot":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","suites":["smoke","scan"],"onFailure":"stop"},
+    {"name":"candidate","project":"app-b","snapshot":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","suites":["scan"]},
+    {"name":"repeat","reuse":"baseline","suites":["scan"]}
+  ],
+  "budgetSeconds":300,
+  "requestId":"d2aca06646bd4e0db1ff637f3355afc9"
+}
+~~~
+
+每组 2 至 7 个阶段，各阶段至少一个用例，合计最多 7 项，另有一次自动探测。阶段名遵守用例命名规则，不能重名。阶段可明确指定项目与快照，或用 `reuse` 精确引用前面直接指定部署的阶段名，不能链式引用。同一组中一个项目只对应一份部署。每个用例都要单独命中授权。
+
+整组排队一次，入场后共享 5 至 1800 秒预算。探测前重新核对登记，组内保持登记和清单只读，每项启动前复核快照内容与授权。每项单独生成任务 ID 和输出目录。复用已有部署不会继承测试输出或授权，桌面和用户配置仍然共享。
+
+断言失败默认记下失败并继续。`onFailure: "stop"` 表示跑完本阶段后，如本阶段有失败就跳过后续阶段。授权失效、部署变化或超时始终停止。组回执含 `staged`，按各项的 `stage`、`reuse`、`deploymentVerified`、任务 ID 和结果核对。部署已验证仍需检查测试结论。
+
+本机入口支持 `-Action stages -Stages "base:app-a:${hash}:smoke+scan:stop,repeat:@base:scan:continue" -BudgetSeconds 300 -RequestId $id`。
+
+遇到 `runnerUnavailable` 时，用 `failureStage` 区分启动（`cliStart`）、管道（`cliPipe`）、无输出（`cliOutput`）和组回执读取（`groupReceiptRead`）。读取失败不代表任务已取消，用原 ID 查询 `rdp_status`，不要换 ID 重提。
 
 ## 指定外部 RDP
 

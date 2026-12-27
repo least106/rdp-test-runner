@@ -147,6 +147,10 @@ v0.3.6 支持[更新排队](references/setup.md#升级执行器)。仅在用户�
 
 同一登记项目的一份快照用分组，跨项目或版本用通用对照。不要为分组切换到手动 RDP、修改授权或传入覆盖参数。
 
+### 自定义阶段（MCP v0.3.19+）
+
+用户需要分阶段复测或复用已登记部署时，用 `rdp_compare(stages, budgetSeconds, requestId)`，不混用 `runs` 或旧入口参数。逐一核对 `rdp_inspect` 与授权。传入 2 至 7 个阶段，每段为 `{name,project,snapshot,suites}` 或 `{name,reuse,suites}`，后者精确引用前面直接指定部署的阶段名，授权仍逐项检查。每段至少一项，合计最多 7 项，自动探测一次。阶段名唯一，沿用用例名规则。共享 5 至 1800 秒预算。默认保留断言失败并继续，需要失败即阻止后续阶段时给本段加 `onFailure:"stop"`。按 `items` 的 `stage`、`reuse`、`deploymentVerified` 和独立任务结果核对。遇到 `runnerUnavailable` 要保留 `failureStage`，先按原 ID 查状态，禁止自动重提。
+
 ### 通用对照（MCP v0.3.17+）
 
 先按顺序逐项 `rdp_inspect`，核对均为已获自动授权的普通用例。不同版本需已有各自的项目登记名。保存组 ID，调用 `rdp_compare(runs, budgetSeconds, requestId)`，传入 2 至 7 个 `{project, suite, snapshot}`，快照用完整的 64 位小写十六进制值。可重复，自动在首项前探测一次。总预算 5 至 1800 秒。按 `items` 逐项核对任务 ID、项目、用例、快照、退出码和项目产物。不要从执行器通过与否推断业务指标。旧入口参数不能与 `runs` 混用。

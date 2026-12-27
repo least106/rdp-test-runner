@@ -1,13 +1,14 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','preflight','preview','authorizeExternal','submitExternal','refresh','queue','resources','pause','resumeQueue','allowHandoff','prioritize','run','group','submitGroup','compare','compareSuites','resume','status','observe','view','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','preflight','preview','authorizeExternal','submitExternal','refresh','queue','resources','pause','resumeQueue','allowHandoff','prioritize','run','group','submitGroup','compare','compareSuites','stages','resume','status','observe','view','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
     [string]$InstallRoot = $env:RDP_TEST_RUNNER_HOME,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Project,
     [ValidateNotNullOrEmpty()][string]$Manifest,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Suite,
     [ValidateNotNullOrEmpty()][string]$Suites,
     [ValidateNotNullOrEmpty()][string]$Runs,
+    [ValidateNotNullOrEmpty()][string]$Stages,
     [ValidateNotNullOrEmpty()][string]$Snapshot,
     [ValidateNotNullOrEmpty()][string]$PrebuiltSnapshot,
     [ValidateNotNullOrEmpty()][string]$OnDemandSnapshot,
@@ -127,7 +128,7 @@ try {
         }
         if (!$JobId -or $JobId -ceq ('0'*32)) { throw 'Prioritize requires the original job ID.' }
     }
-    if ($Action -in 'preflight','preview','authorizeExternal','submitExternal','compareSuites') {
+    if ($Action -in 'preflight','preview','authorizeExternal','submitExternal','compareSuites','stages') {
         if ($PSVersionTable.PSVersion -lt [version]'7.6' -or $PSVersionTable.PSVersion.Major -ne 7 -or ![Environment]::Is64BitProcess) {
             throw 'Use 64-bit PowerShell 7.6 or later in the 7.x series.'
         }
@@ -136,6 +137,13 @@ try {
             $keys+='JobId'
             if (!$JobId -or $JobId -ceq ('0'*32)) { throw 'Provide a job ID.' }
             $options+=$JobId
+        } elseif ($Action -eq 'stages') {
+            $keys+=@('Stages','BudgetSeconds','RequestId')
+            if (!$BudgetSeconds -or !$Stages -or $Stages.Length -gt 4096 -or
+                $Stages -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_:@,+-]+\z' -or $Stages.Split(',').Count -notin (2..7)) {
+                throw 'Specify 2 to 7 registered stages and a shared budget.'
+            }
+            $options+=@('--stages',$Stages,'--budget-seconds',"$BudgetSeconds")
         } elseif ($Action -eq 'compareSuites') {
             $keys+=@('Runs','BudgetSeconds','RequestId')
             $entries=$Runs.Split(',')
@@ -168,15 +176,16 @@ try {
         }
         if (!$InstallRoot) { $InstallRoot=Join-Path $env:LOCALAPPDATA 'RdpTestRunner' }
         $core=Join-Path $InstallRoot 'RdpCore.dll'
+        $minimum=if ($Action -eq 'stages') { '0.3.19' } else { '0.3.17' }
         if ($InstallRoot -notmatch '^[A-Za-z]:[\\/]' -or ![IO.File]::Exists("$InstallRoot\runner.json") -or
-            ![IO.File]::Exists($core) -or [Reflection.AssemblyName]::GetAssemblyName($core).Version -lt [version]'0.3.17.0') {
-            throw "Update the runner to v0.3.17 or later for -Action $Action."
+            ![IO.File]::Exists($core) -or [Reflection.AssemblyName]::GetAssemblyName($core).Version -lt [version]"$minimum.0") {
+            throw "Update the runner to v$minimum or later for -Action $Action."
         }
         if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false) }
         & "$InstallRoot\rdp-test.ps1" @options
         exit $LASTEXITCODE
     }
-    if ($Snapshot -or $Runs) { throw 'Unexpected submission fields.' }
+    if ($Snapshot -or $Runs -or $Stages) { throw 'Unexpected submission fields.' }
     $comparison = $PSBoundParameters.ContainsKey('PrebuiltSnapshot') -or $PSBoundParameters.ContainsKey('OnDemandSnapshot')
     if ($Action -eq 'refresh' -and !$Manifest) { throw 'Refresh requires -Manifest and -Suite for an approved project.' }
     if ($Action -in 'group','submitGroup','compare') {

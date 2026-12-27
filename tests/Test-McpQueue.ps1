@@ -91,6 +91,19 @@ function Get-RdpTask {
             groupId=$r.groupId;groupDeadlineUtc=$r.groupDeadlineUtc;started=$now;finished=$now
             mode=$r.mode;project=$r.project;suite=$r.suite;snapshot=$r.snapshot;originSessionId=1
             approvalId=$r.approvalId;managed=$r.managed;autoApproved=$r.requireAutoApproval;approvalScope='managed-default-args'}
+        if ($r.stage) {
+            $record=Read-RdpJson "$($this.Root)\registry\$($r.project).json"
+            $receipt.stageName=$r.stage
+            $receipt.deploymentId=[IO.Path]::GetFileName($record.snapshotRoot)
+            $receipt.deploymentManifest=$record.manifest
+            $receipt.deploymentVerified=$true
+            foreach ($path in "$($this.Root)\registry\$($r.project).json","$($record.snapshotRoot)\$($record.manifest)") {
+                $blocked=$false
+                try { [IO.File]::Open($path,'Open','Write','ReadWrite').Dispose() }
+                catch [IO.IOException] { $blocked=($_.Exception.GetBaseException().HResult -band 65535) -eq 32 }
+                if (!$blocked) { throw 'Deployment was not pinned.' }
+            }
+        }
         if ($r.externalLogon) {
             $receipt.interactive=$true
             $receipt.externalLogon=$r.externalLogon
@@ -263,13 +276,14 @@ function Get-RdpTask {
     $done=(Invoke-McpTestTool $two rdp_wait @{jobId=$groupId;waitSeconds=15}).structuredContent
     $otherDone=(Invoke-McpTestTool $two rdp_wait @{jobId=$next.requestId;waitSeconds=15}).structuredContent
     $replay=(Invoke-McpTestTool $two rdp_group $group).structuredContent
-    foreach ($g in $done,$replay) {
+    foreach ($operation in 'rdp_wait','rdp_group') {
+        $g=if ($operation -eq 'rdp_wait') { $done } else { $replay }
         $sequence=@($g.items | ForEach-Object { "$($_.mode)/$($_.suite)=$($_.state):$($_.exitCode)" }) -join ','
         Assert-McpQueue ($g.id -ceq $groupId -and $g.state -ceq 'testFailed' -and $g.exitCode -eq 19 -and
             $g.managed -and $g.autoApproved -and $g.snapshot -ceq $reg.snapshot -and $g.items[0].mode -ceq 'probe' -and
             ($g.items.state -join ',') -ceq 'passed,passed,testFailed,passed' -and $g.items[2].processExitCode -eq 19 -and
             ($g.items[1..3].suite -join ',') -ceq 'first,second,first' -and
-            !($g.items[1..3] | Where-Object { $_.snapshot -cne $reg.snapshot -or !$_.autoApproved -or $_.session -ne 3 })) "Incomplete group receipts or lost ordinary test failure. Group $($g.state):$($g.exitCode) reason=$($g.reason) items=$sequence"
+            !($g.items[1..3] | Where-Object { $_.snapshot -cne $reg.snapshot -or !$_.autoApproved -or $_.session -ne 3 })) "Incomplete group receipt from $operation. Group $($g.state):$($g.exitCode) reason=$($g.reason) stage=$($g.failureStage) message=$($g.message) items=$sequence"
     }
     foreach ($child in $done.items) {
         $receipt=(Invoke-McpTestTool $two rdp_status @{jobId=$child.id}).structuredContent
@@ -280,6 +294,15 @@ function Get-RdpTask {
     Assert-McpQueue ($otherDone.state -ceq 'passed' -and
         ([IO.File]::ReadAllLines("$lab\dispatch.log") -join ',') -ceq ($expected -join ',')) 'Group was interrupted, replayed or failed to hand off.'
     'PASS concurrent same-snapshot group, rejected reorder, disconnect, probe, failed middle item, repeated suite and FIFO handoff'
+
+    $broken=[guid]::NewGuid().ToString('N')
+    [IO.File]::WriteAllText("$inbox\$broken.group.json",'private-fixture-text')
+    $bad=Invoke-McpTestTool $two rdp_wait @{jobId=$broken;waitSeconds=1}
+    $detail=$bad.structuredContent
+    Assert-McpQueue ($bad.isError -and $detail.id -ceq $broken -and $detail.reason -ceq 'runnerUnavailable' -and
+        $detail.failureStage -ceq 'groupReceiptRead' -and ($bad | ConvertTo-Json -Depth 10) -notmatch 'private-fixture-text|rdp-mcp-|ConvertFrom-Json' -and
+        ([IO.File]::ReadAllLines("$lab\dispatch.log") -join ',') -ceq ($expected -join ',')) 'Group read failure leaked details, hid the stage or dispatched.'
+    'PASS failed MCP group reads return one sanitized failure stage and never dispatch'
 
     # Two independent registrations stand in for two deployed versions. No
     # project adapter, application code, real WTS query or scheduler is used.
@@ -299,6 +322,53 @@ function Get-RdpTask {
         ($paired.items[1..3].project -join ',') -ceq 'example,candidate,example' -and
         ($paired.items[1..3].snapshot -join ',') -ceq ($pair.runs.snapshot -join ',')) 'Generic comparison did not preserve separate snapshots.'
     'PASS generic MCP comparison binds each deployment and runs a probe and A/B/A with separate receipts'
+
+    $base=@{name='baseline';project='example';snapshot=$reg.snapshot;suites=@('first')}
+    $middle=@{name='other';project='candidate';snapshot=$candidate.snapshot;suites=@('measure')}
+    $again=@{name='verify';reuse='baseline';suites=@('second','first');onFailure='stop'}
+    $last=@{name='finish';reuse='other';suites=@('measure')}
+    $plan=@{requestId=[guid]::NewGuid().ToString('N');stages=@($base,$middle,$again,$last);budgetSeconds=60}
+    $again.suites=@('blocked')
+    $refused=Invoke-McpTestTool $two rdp_compare $plan
+    Assert-McpQueue ($refused.isError -and $refused.structuredContent.reason -ceq 'approvalRequired' -and
+        !(Test-Path "$inbox\$($plan.requestId).*")) 'A deployment reference inherited a suite grant.'
+    $again.suites=@('second','first')
+    $ordered=Invoke-McpTestTool $two rdp_compare $plan
+    Assert-McpQueue (!$ordered.isError -and $ordered.structuredContent.staged) "Stage submission failed: $($ordered.structuredContent.reason)"
+    $completed=(Invoke-McpTestTool $two rdp_wait @{jobId=$plan.requestId;waitSeconds=20}).structuredContent
+    $againRun=(Invoke-McpTestTool $two rdp_compare $plan).structuredContent
+    Assert-McpQueue ($completed.state -ceq 'testFailed' -and $completed.exitCode -eq 19 -and
+        $completed.reason -ceq 'stageFailed' -and ($completed.items.state -join ',') -ceq 'passed,passed,passed,testFailed,passed,skipped' -and
+        ($completed.items[1..5].stage -join ',') -ceq 'baseline,other,verify,verify,finish' -and
+        $completed.items[3].reuse -ceq 'baseline' -and !$completed.items[5].deploymentVerified -and
+        !($completed.items[1..4] | Where-Object { !$_.deploymentVerified -or $_.deploymentId }) -and
+        ($againRun.items.id -join ',') -ceq ($completed.items.id -join ',')) "Stage stop/replay failed: $($completed.state) $($completed.reason)"
+    $again.onFailure='continue'
+    $conflict=Invoke-McpTestTool $two rdp_compare $plan
+    Assert-McpQueue ($conflict.isError -and $conflict.structuredContent.reason -ceq 'requestConflict') 'Changed stage policy reused the same ID.'
+    $plan.requestId=[guid]::NewGuid().ToString('N')
+    $null=Invoke-McpTestTool $two rdp_compare $plan
+    $continued=(Invoke-McpTestTool $two rdp_wait @{jobId=$plan.requestId;waitSeconds=20}).structuredContent
+    Assert-McpQueue ($continued.state -ceq 'testFailed' -and $continued.exitCode -eq 19 -and
+        $continued.items[-1].state -ceq 'passed' -and $continued.items[-1].deploymentVerified) 'Continue lost the assertion failure or skipped the last stage.'
+    'PASS approved custom stages pin deployments, isolate suite grants, stop or continue at boundaries and replay once'
+
+    # A newly registered identical tree has a different deployment identity.
+    # Change only the fixture while it is waiting, never a real registration.
+    $lock=[IO.File]::Open("$lab\external.lock",'Open','ReadWrite','None')
+    $plan.requestId=[guid]::NewGuid().ToString('N')
+    $pending=(Invoke-McpTestTool $two rdp_compare $plan).structuredContent
+    Assert-McpQueue ($pending.state -ceq 'queued') 'Stage admission was not held by the shared lock.'
+    $groupOwner=(Read-RdpJson "$inbox\$($plan.requestId).group.json").owner
+    $previous=[IO.File]::ReadAllText("$lab\dispatch.log")
+    $otherReg=& "$lab\Register-Project.ps1" -Manifest "$lab\fixture\desktop-tests.json" -Submitter $sid -Replace | ConvertFrom-Json
+    Assert-McpQueue ($otherReg.snapshot -ceq $candidate.snapshot -and $otherReg.snapshotRoot -cne $candidate.snapshotRoot) 'Failed to replace idle deployment.'
+    $lock.Dispose()
+    $lock=$null
+    $drift=(Invoke-McpTestTool $two rdp_wait @{jobId=$plan.requestId;waitSeconds=15}).structuredContent
+    Assert-McpQueue ($drift.state -ceq 'environmentFailed' -and $drift.reason -ceq 'deploymentChanged' -and
+        !($drift.items|Where-Object dispatched) -and [IO.File]::ReadAllText("$lab\dispatch.log") -ceq $previous) 'Replacement reached probe or dispatched a changed deployment.'
+    'PASS registration replacement while waiting is rejected before the probe, even for identical bytes'
 
     $check=@{project='example';suite='first';sessionId=3}
     $bad=Invoke-McpTestTool $two rdp_preflight $check

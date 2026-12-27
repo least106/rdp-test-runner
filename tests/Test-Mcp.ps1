@@ -10,6 +10,7 @@ function Assert-Mcp($Ok, $Detail) { if (!$Ok) { throw $Detail } }
 function Get-ComparisonId([string]$Case) { 'ce' + $Case + ('a' * 28) }
 function Get-GroupId([string]$Case) { 'cd' + $Case + ('a' * 28) }
 function Get-RunId([string]$Case) { 'cb' + $Case + ('a' * 28) }
+function Get-StageId([string]$Case) { 'ca' + $Case + ('a' * 28) }
 function Get-ExternalId([string]$Case) { 'cc' + $Case + ('b' * 28) }
 function Assert-ComparisonPrivacy($Reply) {
     Assert-Mcp (($Reply | ConvertTo-Json -Depth 12) -notmatch 'private-|manifestHash|originSessionId|"snapshot"|4{32}|5{32}') 'Leaked comparison inputs or private runner data.'
@@ -60,6 +61,58 @@ function Write-Group($Key, $Budget) {
     $g=@{id=$Key;mode='group';project='demo';snapshot='a'*64;sequence=2;state='passed';exitCode=0;session=4
         autoApproved=$true;managed=$true;budgetSeconds=$Budget;items=$items;originSessionId=1;intent='private-intent'
         owner=@{pid=42};submitterSid='private-sid';binding='private-binding'}
+    if ($Key.StartsWith('ca')) {
+        $g.comparison=$g.staged=$true
+        $g.snapshot=$null
+        $items+=@($items[1].Clone(),$items[1].Clone())
+        $g.items=$items
+        foreach ($i in 1..4) {
+            $item=$items[$i]
+            $item.id=([string]($i+1))*32
+            $item.stage=('cold','cold','other','warm')[$i-1]
+            $item.onFailure=if ($i -le 2) {'stop'} else {'continue'}
+            $item.reuse=if ($i -eq 4) {'cold'}
+            $item.project=if ($i -eq 3) {'second'} else {'demo'}
+            $item.snapshot=if ($i -eq 3) {'b'*64} else {'a'*64}
+            $item.suite=if ($i -eq 2) {'smoke'} else {'load'}
+            $item.deploymentVerified=($case -ne '00')
+            $item.deploymentPath='private-source'
+        }
+        switch ($case) {
+            '02' {
+                # A failed suite finishes its own stage. Later stages do not dispatch.
+                $g.reason='stageFailed'
+                foreach ($item in $items[3..4]) {
+                    $item.state='skipped'; $item.reason='stageFailed'
+                    $item.dispatched=$item.autoApproved=$item.deploymentVerified=$false
+                    foreach ($name in 'id','exitCode','processExitCode','session','workerPowerShell') { $item[$name]=$null }
+                }
+            }
+            '05' { $items[3].state=$g.state='testFailed'; $items[3].exitCode=$items[3].processExitCode=$g.exitCode=19 }
+            '06' { $g.state='environmentFailed';$g.reason='deploymentChanged';$g.exitCode=1
+                $items[4].state='skipped';$items[4].dispatched=$items[4].deploymentVerified=$false }
+            '10' { $items[4].stage='elsewhere' }
+            '11' { $items[3].snapshot='c'*64 }
+            '12' { $items[4].reuse='Cold' }
+            '13' { $items[4].deploymentVerified=$false }
+            '14' { $items[2].Remove('deploymentVerified') }
+            '15' { $items[1].deploymentVerified='true' }
+            '16' { $items[2].onFailure='continue' }
+            '17' { $items[0].stage='cold' }
+            '18' { $g.Remove('staged') }
+            '19' { $g.comparison=$false }
+            '20' { $items[4].snapshot='b'*64 }
+            '21' { $items[3].onFailure='private-parameter' }
+            '22' { $items[3].stage='COLD' }
+            '23' { $items[4].reuse='private-source' }
+            '24' { $items[1].state=$g.state='testFailed';$items[1].exitCode=$g.exitCode=19 }
+            '25' { $items[3].project='demo'; $items[3].snapshot='a'*64; $items[3].reuse='cold'; $items[4].reuse='other' }
+            '26' { $items[4].stage='..\private-path' }
+            '27' { $items[3].project='Demo'; $items[3].snapshot='a'*64 }
+            '28' { $items[4].Remove('reuse') }
+        }
+        if ([int]$case -ge 5) { $case='01' }
+    }
     if ($Key.StartsWith('cb')) {
         $g.comparison=$true
         $g.snapshot=$null
@@ -347,6 +400,12 @@ switch ($action) {
         if (($args -join ' ') -cne "comparesuites --runs demo:load:$('a'*64),other:smoke:$('b'*64) --budget-seconds $budget --request-id $key") {exit 1}
         Write-Group $key $budget
     }
+    stages {
+        $key=$args[6];$budget=[int]$args[4]
+        $plan="cold:demo:$('a'*64):load+smoke:stop,other:second:$('b'*64):load:continue,warm:@cold:load:continue"
+        if (($args -join ' ') -cne "stages --stages $plan --budget-seconds $budget --request-id $key") {exit 1}
+        Write-Group $key $budget
+    }
     compare {
         $key=$args[8];$budget=[int]$args[6]
         if (($args -join ' ') -cne "compare --prebuilt-snapshot $('4'*32) --on-demand-snapshot $('5'*32) --budget-seconds $budget --request-id $key") { exit 1 }
@@ -354,6 +413,7 @@ switch ($action) {
     }
     status {
         $key=$args[1]
+        if ($key.StartsWith('ca')) { Write-Group $key 120 }
         if ($key.StartsWith('cb')) { Write-Group $key 120 }
         if ($key -cmatch '^cc[0-9]{2}b{28}$') { Write-External $action $key 4 }
         if ($key.StartsWith('ce')) { Write-Comparison $key 120 }
@@ -440,7 +500,7 @@ switch ($action) {
     Send-McpTestMessage $server $init
     $reply = Read-McpTestReply $server
     Assert-Mcp ($reply.result.protocolVersion -ceq '2025-11-25') 'Failed version negotiation.'
-    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.18') 'Stale MCP package version.'
+    Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and $reply.result.serverInfo.version -ceq '0.3.19') 'Stale MCP package version.'
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/list","id":1}' -32600
     Send-McpTestMessage $server @{jsonrpc='2.0';method='notifications/initialized'}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/list';id=2}
@@ -463,7 +523,7 @@ switch ($action) {
         $schema.properties.budgetSeconds.minimum -eq 5 -and $schema.properties.budgetSeconds.maximum -eq 1800) 'Unsafe group schema.'
     $comparison=$tools | Where-Object name -CEQ rdp_compare
     $schema=$comparison.inputSchema
-    $fields='budgetSeconds onDemandSnapshot prebuiltSnapshot requestId runs'
+    $fields='budgetSeconds onDemandSnapshot prebuiltSnapshot requestId runs stages'
     Assert-Mcp ($comparison.annotations.destructiveHint -and !$comparison.annotations.readOnlyHint -and $comparison.annotations.idempotentHint -and
         ($schema.required | Sort-Object) -join ' ' -ceq 'budgetSeconds requestId' -and
         ($schema.properties.PSObject.Properties.Name | Sort-Object) -join ' ' -ceq $fields -and
@@ -471,6 +531,11 @@ switch ($action) {
         $schema.properties.budgetSeconds.maximum -eq 1800) 'Unsafe comparison schema.'
     Assert-Mcp ($schema.properties.runs.items.additionalProperties -eq $false -and $schema.properties.runs.minItems -eq 2 -and
         $schema.properties.runs.maxItems -eq 7 -and ($schema.properties.runs.items.required -join ' ') -ceq 'project suite snapshot') 'Unsafe run schema.'
+    $stages=$schema.properties.stages
+    Assert-Mcp ($stages.items.additionalProperties -eq $false -and $stages.minItems -eq 2 -and $stages.maxItems -eq 7 -and
+        ($stages.items.required -join ' ') -ceq 'name suites' -and $stages.items.oneOf.Count -eq 2 -and
+        ($stages.items.properties.PSObject.Properties.Name|Sort-Object) -join ' ' -ceq 'name onFailure project reuse snapshot suites' -and
+        $stages.items.properties.onFailure.default -ceq 'continue') 'Unsafe staged comparison schema.'
     $watch = $tools | Where-Object name -CEQ rdp_observe
     Assert-Mcp ($watch.annotations.readOnlyHint -and $watch.inputSchema.properties.screenshot.type -ceq 'boolean' -and
         $watch.inputSchema.properties.screenshot.default -is [bool] -and !$watch.inputSchema.properties.screenshot.default -and
@@ -583,6 +648,32 @@ switch ($action) {
         $r=Invoke-McpTestTool $server rdp_compare $bad
         Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidArguments') "Unsafe comparison runs accepted ($($invalid.Keys))."
     }
+    $cold=@{name='cold';project='demo';snapshot='a'*64;suites=@('load','smoke');onFailure='stop'}
+    $other=@{name='other';project='second';snapshot='b'*64;suites=@('load')}
+    $warm=@{name='warm';reuse='cold';suites=@('load')}
+    $stagePlan=@{stages=@($cold,$other,$warm);requestId=(Get-StageId '00');budgetSeconds=120}
+    Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/call';params=@{name='rdp_compare';arguments=$stagePlan}}
+    foreach ($invalid in @(
+        @{runs=$runs},@{runs=$null},@{prebuiltSnapshot='4'*32;onDemandSnapshot='5'*32},@{command='app.exe'},
+        @{stages=$null},@{stages=@($cold)},@{stages=@($cold,$null)},@{stages=@($cold,$cold,$other)},
+        @{stages=@($warm,$cold)},@{stages=@($cold,$warm,@{name='last';reuse='warm';suites=@('load')})},
+        @{stages=@($cold,@{name='COLD';reuse='cold';suites=@('load')})},
+        @{stages=@($cold,@{name='last';reuse='Cold';suites=@('load')})},
+        @{stages=@($cold,@{name='last';project='demo';snapshot='b'*64;suites=@('load')})},
+        @{stages=@($cold,@{name='last';project='Demo';snapshot='a'*64;suites=@('load')})},
+        @{stages=@($cold,($warm+@{project='demo'}))},@{stages=@($cold,($warm+@{snapshot=$null}))},
+        @{stages=@($cold,($warm+@{onFailure='Stop'}))},@{stages=@($cold,($warm+@{onFailure=$null}))},
+        @{stages=@($cold,($other+@{reuse='cold'}))},@{stages=@($cold,($other+@{path='D:\private'}))},
+        @{stages=@($cold,@{name='aux';reuse='cold';suites=@('load')})},
+        @{stages=@($cold,@{name='later';reuse='cold';suites=@('load')*6})},
+        @{stages=@($cold,@{name='later';reuse='cold';suites=@()})},
+        @{stages=@($cold,@{name='later';reuse='cold';suites=@('@probe')})},
+        @{stages=@($cold,@{name='later';reuse='cold';suites=@('load+smoke')})}
+    )) {
+        $bad=$stagePlan.Clone(); foreach ($key in $invalid.Keys) { $bad[$key]=$invalid[$key] }
+        $r=Invoke-McpTestTool $server rdp_compare $bad
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidArguments') "Unsafe stage plan accepted ($($invalid|ConvertTo-Json -Compress -Depth 5))."
+    }
     Assert-Mcp (!(Get-ChildItem -LiteralPath $lab -Filter '*.called')) 'CLI ran for an invalid call or notification.'
     'PASS no path, session, mode, ID, type or approval overrides and no submission via a notification'
 
@@ -663,6 +754,40 @@ switch ($action) {
     Assert-Mcp (!$r.isError -and $v.comparison -and $v.state -ceq 'testFailed' -and
         $v.items[1].exitCode -eq 19 -and $v.items[2].state -ceq 'passed') 'Comparison wait lost child results.'
     'PASS registered comparisons with one implicit probe, pinned projects and snapshots and separate child results'
+
+    foreach ($num in @(0..6)+@(10..19)+@(28)) {
+        $request=$stagePlan.Clone(); $request.requestId=Get-StageId ('{0:D2}' -f $num)
+        $r=Invoke-McpTestTool $server rdp_compare $request
+        $v=$r.structuredContent
+        Assert-Mcp (($r|ConvertTo-Json -Depth 12) -notmatch 'private-') "Staged comparison $num exposed private fields."
+        if ($num -in 0,1,2,5,6) {
+            Assert-Mcp ($r.isError -eq ($num -eq 6) -and $v.id -ceq $request.requestId -and $v.staged -and $v.comparison -and
+                $v.items.Count -eq 5 -and $v.items[0].mode -ceq 'probe' -and $null -eq $v.items[0].stage -and
+                $v.items[1].stage -ceq 'cold' -and $v.items[2].stage -ceq 'cold' -and $v.items[2].suite -ceq 'smoke' -and
+                $v.items[3].project -ceq 'second' -and $v.items[3].onFailure -ceq 'continue' -and
+                $v.items[4].reuse -ceq 'cold' -and $v.items[4].snapshot -ceq ('a'*64)) "Wrong stage binding $num."
+            switch ($num) {
+                0 { Assert-Mcp ($v.state -ceq 'queued' -and !$v.items[1].deploymentVerified) 'Premature verification.' }
+                1 { Assert-Mcp ($v.state -ceq 'passed' -and $v.items[4].deploymentVerified) 'Lost verification.' }
+                2 { Assert-Mcp ($v.state -ceq 'testFailed' -and $v.items[2].state -ceq 'passed' -and $v.items[3].state -ceq 'skipped' -and
+                    $v.items[3].reason -ceq 'stageFailed' -and !$v.items[4].dispatched) 'Stage stop boundary lost.' }
+                5 { Assert-Mcp ($v.state -ceq 'testFailed' -and $v.items[4].state -ceq 'passed') 'Default continue lost.' }
+                6 { Assert-Mcp ($v.reason -ceq 'deploymentChanged') 'Missing reason for deployment change.' }
+            }
+        } else {
+            $reason=switch ($num) { 3 {'approvalRequired'} 4 {'requestConflict'} default {'invalidReceipt'} }
+            Assert-Mcp ($r.isError -and $v.reason -ceq $reason) "Unsafe stage submission receipt $num."
+        }
+    }
+    foreach ($num in 20..27) {
+        $r=Invoke-McpTestTool $server rdp_status @{jobId=(Get-StageId "$num")}
+        Assert-Mcp ($r.isError -and $r.structuredContent.reason -ceq 'invalidReceipt' -and
+            ($r|ConvertTo-Json -Depth 12) -notmatch 'private-') "Unsafe stage status receipt $num."
+    }
+    $r=Invoke-McpTestTool $server rdp_wait @{jobId=(Get-StageId '02');waitSeconds=1}
+    Assert-Mcp (!$r.isError -and $r.structuredContent.staged -and $r.structuredContent.items[1].exitCode -eq 19 -and
+        $r.structuredContent.items[4].state -ceq 'skipped') 'Wait lost stage boundaries.'
+    'PASS staged comparisons, deployment reuse, failure boundaries, receipt binding and privacy'
 
     $result = Invoke-McpTestTool $server rdp_projects
     Assert-Mcp ($result.structuredContent.projects -is [array] -and !$result.structuredContent.projects.Count) 'Empty projects changed shape.'

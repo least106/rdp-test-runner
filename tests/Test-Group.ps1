@@ -306,6 +306,42 @@ try {
     Assert-GroupTest ($g.state -ceq 'timedOut' -and $g.exitCode -eq 124 -and $g.items[1].state -ceq 'skipped' -and
         ![IO.File]::Exists("$inbox\$($g.items[1].id).json")) 'Late grant check published after budget.'
     'PASS budget enforced at dispatch boundary'
+
+    # Recreate ReplaceFile's transient missing name deterministically. Publish
+    # the next generation on the first retry, without depending on thread timing.
+    & {
+        $key=$g.id
+        $summary="$inbox\$key.group.json"
+        $original=Read-RdpJson $summary
+        $ticket="$inbox\$key.turn.json"
+        Write-RdpJson $ticket @{id=$key;kind='refresh';suite='group'}
+        [IO.File]::Delete($summary)
+        $gap=@{sleeps=0;publish=$false}
+        function Start-Sleep([int]$Milliseconds) {
+            $gap.sleeps++
+            if ($gap.publish) { Write-RdpJson $summary $original }
+        }
+        Assert-GroupTest (Test-RdpGroupReceipt $inbox $key) 'Lost group identity during replacement.'
+        Assert-GroupRejected { Invoke-RdpReceiptIO { [IO.File]::OpenRead($summary) } }
+        Assert-GroupTest (!$gap.sleeps) 'Retried a missing file outside group reads.'
+        $gap.publish=$true
+        $before=$fixture.count
+        $after=Invoke-RdpGroup $config $identity $inbox example 'first,second' 5 $key
+        Assert-GroupTest ($gap.sleeps -eq 1 -and $before -eq $fixture.count -and $after.id -ceq $key -and
+            $after.state -ceq $g.state -and ($after.items.id -join ',') -ceq ($g.items.id -join ',')) 'Replay missed the receipt or dispatched again.'
+        Assert-GroupRejected { Get-RdpGroupStatus $config $identity $inbox $key 'wrong-intent' }
+        Assert-GroupTest ($gap.sleeps -eq 1) 'A conflicting intent triggered another read.'
+        [IO.File]::Delete($summary)
+        $gap.publish=$false
+        Assert-GroupRejected { Invoke-RdpReceiptIO { [IO.File]::OpenRead($summary) } -OpenGroup }
+        Assert-GroupTest ($gap.sleeps -eq 9) 'Missing group read exceeded its retry limit or gave up early.'
+        foreach ($kind in 'legacy','run') {
+            Write-RdpJson $ticket @{id=$key;kind=$kind;suite='group'} -Replace
+            Assert-GroupTest ((Test-RdpGroupReceipt $inbox $key) -eq ($kind -ceq 'legacy')) 'Ordinary test named group was mistaken for a group.'
+        }
+        [IO.File]::Delete($ticket)
+    }
+    'PASS a missing group generation retries only the bound read with a finite limit, preserving intent and dispatch count'
 } finally {
     if ($refresh) { $refresh.Dispose() }
     if ($stop) { $stop.Dispose() }

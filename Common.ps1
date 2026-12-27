@@ -11,14 +11,15 @@ function Get-RdpRunnerFiles {
     'Queue.ps1','External.ps1','ExitChoices.ps1','rdp-test.ps1','Invoke-ConsoleTest.ps1','Register-Project.ps1','Remove-RunnerTask.ps1','probe\Test-Desktop.ps1'
 }
 
-function Invoke-RdpReceiptIO([scriptblock]$Operation) {
-    # Concurrent opens and ReplaceFile can briefly conflict. Only retry
-    # sharing/lock violations or failure to remove the old generation.
+function Invoke-RdpReceiptIO([scriptblock]$Operation,[switch]$OpenGroup) {
+    # ReplaceFile can briefly unlink an existing group receipt before
+    # publishing its next generation. Only that read may retry FILE_NOT_FOUND.
     # Initial creation, parsing and dispatch always stay outside this loop.
     for ($attempt=0;;$attempt++) {
         try { return & $Operation }
         catch [IO.IOException] {
-            if ($attempt -ge 8 -or ($_.Exception.GetBaseException().HResult -band 0xffff) -notin 32,33,1175) { throw }
+            $win32=$_.Exception.GetBaseException().HResult -band 0xffff
+            if ($attempt -ge 8 -or ($win32 -notin 32,33,1175 -and !($OpenGroup -and $win32 -eq 2))) { throw }
             Start-Sleep -Milliseconds ([Math]::Min(80,10 * ($attempt+1)))
         }
     }
@@ -369,6 +370,72 @@ function Get-RdpLocalPath([string]$Path,[switch]$Directory) {
         if ([IO.File]::GetAttributes($cursor) -band [IO.FileAttributes]::ReparsePoint) { throw 'Project paths cannot contain links.' }
     }
     $full
+}
+
+function Assert-RdpDeploymentName($Project,$DeploymentId,$DeploymentManifest) {
+    if ($Project -isnot [string] -or $Project -match '\s' -or $DeploymentId -isnot [string] -or
+        $DeploymentId -cnotmatch '\A[a-f0-9]{32}\z' -or $DeploymentId -ceq ('0'*32) -or
+        $DeploymentManifest -isnot [string] -or [IO.Path]::GetFileName($DeploymentManifest) -cne $DeploymentManifest) {
+        throw 'Invalid deployment identity.'
+    }
+    Assert-RdpName $Project
+    Assert-RdpRelativePath $DeploymentManifest
+}
+
+# Lock only this registration and its manifest, not the approvals. Another
+# project can be updated and an operator can still revoke a queued run.
+function Open-RdpDeployment($Config,$Project,$DeploymentId,$DeploymentManifest) {
+    Assert-RdpDeploymentName $Project $DeploymentId $DeploymentManifest
+    $registration=Get-RdpLocalPath ([IO.Path]::Combine($Config.registryRoot,"$Project.json"))
+    $entry=$null
+    $record=[IO.File]::Open($registration,'Open','Read','Read')
+    try {
+        $binding=Read-RdpJson $registration
+        $root=Get-RdpLocalPath ([IO.Path]::Combine($Config.snapshotRoot,$DeploymentId)) -Directory
+        if ($binding.project -isnot [string] -or $binding.project -cne $Project -or
+            $binding.snapshotRoot -isnot [string] -or $binding.snapshotRoot -ine $root -or
+            $binding.snapshot -isnot [string] -or $binding.snapshot -cnotmatch '\A[a-f0-9]{64}\z' -or
+            $binding.manifest -isnot [string] -or $binding.manifest -cne $DeploymentManifest -or
+            $binding.submitterSids -isnot [array] -or $binding.submitterSids -cnotcontains $Config.targetSid) {
+            throw 'The registered deployment changed.'
+        }
+        $path=Get-RdpLocalPath ([IO.Path]::Combine($root,$DeploymentManifest))
+        $entry=[IO.File]::Open($path,'Open','Read','Read')
+        $manifest=Read-RdpJson $path
+        if (($manifest.version -isnot [int] -and $manifest.version -isnot [long]) -or $manifest.version -ne 1 -or
+            $manifest.project -isnot [string] -or
+            $manifest.project -cne $Project -or $manifest.suites -isnot [pscustomobject]) {
+            throw 'Invalid deployment manifest.'
+        }
+    } catch {
+        try { if ($entry) { $entry.Dispose() } }
+        finally { $record.Dispose() }
+        throw
+    }
+    $record
+    $entry
+}
+
+function Test-RdpDeploymentRequest($Request) {
+    if (!$Request.PSObject.Properties['deploymentId'] -and !$Request.PSObject.Properties['deploymentManifest'] -and
+        !$Request.PSObject.Properties['stage']) { return $false }
+    Assert-RdpDeploymentName $Request.project $Request.deploymentId $Request.deploymentManifest
+    if ($Request.stage -isnot [string] -or $Request.stage -match '\s' -or $Request.mode -cne 'run' -or
+        $Request.groupId -isnot [string] -or $Request.groupId -cnotmatch '\A[a-f0-9]{32}\z' -or
+        $Request.groupId -ceq ('0'*32) -or $Request.groupId -ceq $Request.id -or !$Request.groupDeadlineUtc -or
+        $Request.managed -isnot [bool] -or !$Request.managed -or $Request.interactive -isnot [bool] -or
+        $Request.interactive -or $Request.allowCurrent -or $Request.requireAutoApproval -isnot [bool] -or
+        !$Request.requireAutoApproval) { throw 'Invalid staged test request.' }
+    Assert-RdpName $Request.stage
+    return $true
+}
+
+function Assert-RdpDeploymentBinding($Config,$Request,$Suite) {
+    if ($Suite.RegistrationId -isnot [string] -or $Suite.RegistrationId -cne $Request.deploymentId -or
+        $Suite.ManifestName -isnot [string] -or $Suite.ManifestName -cne $Request.deploymentManifest -or
+        $Suite.SnapshotRoot -isnot [string] -or $Suite.SnapshotRoot -ine [IO.Path]::Combine($Config.snapshotRoot,$Request.deploymentId)) {
+        throw 'The staged deployment changed.'
+    }
 }
 
 function Get-RdpBuildIdentity([string]$Root,[string]$Entry,[string]$Output) {
@@ -1005,6 +1072,17 @@ function Assert-RdpRecordBinding($Record, $Request, [string]$SubmitterSid) {
         $Record.approvalId -cne $Request.approvalId) {
         throw "Result binding mismatch for $($Request.id)."
     }
+    if ($Request.PSObject.Properties['deploymentId'] -or $Record.PSObject.Properties['deploymentVerified']) {
+        if ($Record.deploymentVerified -isnot [bool] -or $Record.stageName -isnot [string] -or
+            $Record.stageName -cne $Request.stage -or $Record.deploymentId -isnot [string] -or
+            $Record.deploymentId -cne $Request.deploymentId -or $Record.deploymentManifest -isnot [string] -or
+            $Record.deploymentManifest -cne $Request.deploymentManifest -or
+            ($Record.deploymentVerified -and ($Record.groupId -cne $Request.groupId -or
+                $Record.autoApproved -isnot [bool] -or !$Record.autoApproved)) -or
+            ($Record.state -cin 'running','passed','testFailed' -and !$Record.deploymentVerified)) {
+            throw "Deployment receipt mismatch for $($Request.id)."
+        }
+    }
 }
 
 function Test-RdpObservationScope($Request,$Record,[string]$Sid,[int]$Origin) {
@@ -1134,7 +1212,8 @@ function Set-RdpRunningStatus($Status, $Started, $Request, [string]$SubmitterSid
         }
         $Status[$key] = $Started.$key
     }
-    foreach ($key in 'mode','session','project','suite','snapshot','started','workerPowerShell') {
+    foreach ($key in 'mode','session','project','suite','snapshot','started','workerPowerShell',
+        'stageName','deploymentId','deploymentManifest','deploymentVerified') {
         if ($Started.PSObject.Properties[$key]) { $Status[$key] = $Started.$key }
     }
     if ($Started.autoApproved -is [bool]) { $Status.autoApproved = $Started.autoApproved }

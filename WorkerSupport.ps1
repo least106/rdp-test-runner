@@ -425,6 +425,11 @@ function Assert-RdpAutoApproval($Context) {
     $request = $Context.Request
     $Context.Result.autoApproved = $false
     $Context.Result.approvalScope = $null
+    if ($request.PSObject.Properties['deploymentId']) {
+        $Context.Result.deploymentVerified=$false
+        $Context.Result.reason='deploymentChanged'
+        Assert-RdpDeploymentBinding $Context.Config $request $Context.Bound
+    }
     $Context.Result.reason = 'approvalRequired'
     if ($request.requireAutoApproval -isnot [bool] -or !$request.requireAutoApproval -or
         $request.approvalId -isnot [string] -or $request.approvalId -cnotmatch '\A[0-9a-f]{32}\z' -or
@@ -435,11 +440,18 @@ function Assert-RdpAutoApproval($Context) {
     $Context.Result.reason = $null
     $Context.Result.autoApproved = $true
     $Context.Result.approvalScope = $check.scope
+    if ($request.PSObject.Properties['deploymentId']) { $Context.Result.deploymentVerified=$true }
 }
 
 function Resolve-RdpBoundSuite {
     param($Context, $Config)
     $request = $Context.Request
+    $staged=$request.PSObject.Properties['deploymentId']
+    if ($staged) {
+        # A probe may have run between checks. Re-establish the full binding.
+        $Context.Result.deploymentVerified=$false
+        $Context.Result.reason='deploymentChanged'
+    }
     $suite = Resolve-RdpSuite -Config $Config -Project $request.project -Suite $request.suite -SubmitterSid $Context.SubmitterSid -Overrides $request.overrides
     if ($request.PSObject.Properties['externalLogon'] -and !(Test-RdpExternalRegistration $request $suite)) {
         $Context.Result.reason='externalRegistrationChanged'
@@ -894,6 +906,7 @@ function Invoke-RdpWorker {
     }
     $desktopLock = $null
     $sharedLock = $null
+    $deploymentLocks = @()
     $suite = $null
     $output = Join-Path $jobDirectory 'output'
     try {
@@ -942,6 +955,13 @@ function Invoke-RdpWorker {
             }
         }
         foreach ($field in @('mode','originSessionId','project','suite','snapshot')) { $result[$field] = $request.$field }
+        if (Test-RdpDeploymentRequest $request) {
+            # stage is the worker's diagnostic step. The plan's label stays separate.
+            $result.stageName=$request.stage
+            $result.deploymentId=$request.deploymentId
+            $result.deploymentManifest=$request.deploymentManifest
+            $result.deploymentVerified=$false
+        }
         if ($request.PSObject.Properties['externalLogon'] -or $request.PSObject.Properties['externalRegistration']) {
             $result.reason='externalSessionChanged'
             Assert-RdpExternalBinding $request $submission.Sid
@@ -977,6 +997,11 @@ function Invoke-RdpWorker {
         $result.station = $live.StationName
         if ($request.mode -eq 'run') {
             $result.stage = 'preflight'
+            if ($request.PSObject.Properties['deploymentId']) {
+                # The coordinator may disappear while this worker is still running.
+                $result.reason='deploymentChanged'
+                $deploymentLocks=@(Open-RdpDeployment $Config $request.project $request.deploymentId $request.deploymentManifest)
+            }
             $suite = Resolve-RdpBoundSuite $context $Config
             $context.Seconds = $suite.TimeoutSeconds
             $context.Clock.Restart()
@@ -1069,6 +1094,7 @@ function Invoke-RdpWorker {
         $result.finished = [DateTime]::UtcNow.ToString('o')
         Write-RdpJson -Path "$jobDirectory\result.json" -Value $result
     } finally {
+        foreach ($lock in $deploymentLocks) { $lock.Dispose() }
         if ($sharedLock) { $sharedLock.Dispose() }
         $claim.Dispose()
         if ($desktopLock) { $desktopLock.Dispose() }

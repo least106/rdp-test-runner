@@ -738,6 +738,76 @@ exit 0
         $test.Seconds=0
         Reject { Assert-RdpRunPending $test } '*runtime limit*'
     }
+    Check 'staged child verifies a pinned registration through start, result and failure' {
+        # Exercise real immutable snapshot checks. No process or real scheduler is involved.
+        . "$runner\Common.ps1"
+        $config=[pscustomobject]@{stateRoot=$root;submitterSids=@($sid);targetSid=$sid
+            registryRoot="$root\registry";snapshotRoot="$root\snapshots"}
+        $deployment=[guid]::NewGuid().ToString('N')
+        $folder="$root\snapshots\$deployment"
+        $registry="$root\registry\sample.json"
+        $file="$folder\plan.json"
+        [void][IO.Directory]::CreateDirectory($folder)
+        [void][IO.Directory]::CreateDirectory($config.registryRoot)
+        [IO.File]::WriteAllText("$folder\Test.ps1",'exit 0')
+        Write-RdpJson $file @{version=1;project='sample';suites=@{smoke=@{executable='Test.ps1';workingDirectory='.';timeoutSeconds=15}}}
+        $digest=Get-RdpSnapshotId $folder
+        $record=@{project='sample';snapshotRoot=$folder;snapshot=$digest;manifest='plan.json';submitterSids=@($sid)}
+        Write-RdpJson $registry $record
+        $approval=[guid]::NewGuid().ToString('N')
+        function Get-RdpAutoApproval { [pscustomobject]@{approved=$true;grantId=$approval;scope='scriptSnapshot'} }
+        function Invoke-RdpJobProcess($Context) {
+            foreach ($locked in $registry,$file) {
+                try {
+                    [IO.File]::Open($locked,'Open','ReadWrite','None').Dispose()
+                    throw 'Deployment lock released before the child completed.'
+                } catch [IO.IOException] {
+                    if (($_.Exception.HResult -band 65535) -notin 32,33) { throw }
+                }
+            }
+            $live=Get-RdpStatus $config $Context.Request "$root\inbox\$sid" $sid
+            Require ($live.state -ceq 'running' -and $live.stageName -ceq 'scan' -and $live.deploymentVerified -and
+                $live.deploymentId -ceq $deployment -and $live.deploymentManifest -ceq 'plan.json') 'Missing live deployment binding.'
+            $Context.Result.processExitCode=0
+        }
+        $token=[guid]::NewGuid().ToString('N')
+        $lease=[Threading.EventWaitHandle]::new($true,'ManualReset',"Global\RdpTestRunner.Managed.$workerSession.$token")
+        try {
+            $step=@{managed=$true;interactive=$false;ownerToken=$token;requireAutoApproval=$true;approvalId=$approval
+                snapshot=$digest;stage='scan';deploymentId=$deployment;deploymentManifest='plan.json'
+                groupId=[guid]::NewGuid().ToString('N');groupDeadlineUtc=[DateTimeOffset]::UtcNow.AddSeconds(60).ToString('o')}
+            New-Submission $step
+            $r=Run-Submitted 'passed'
+            $req=Read-RdpJson "$root\inbox\$sid\$script:job.json"
+            Require ($r.stage -ceq 'complete' -and $r.stageName -ceq 'scan' -and $r.deploymentVerified -and
+                $r.deploymentId -ceq $deployment -and $r.deploymentManifest -ceq 'plan.json') 'Missing final deployment evidence.'
+            Assert-RdpRecordBinding $r $req $sid
+            foreach ($name in 'stageName','deploymentId','deploymentManifest','deploymentVerified','groupId') {
+                $saved=$r.$name
+                $r.$name=if ($name -eq 'deploymentVerified') { $false } else { 'wrong' }
+                Reject { Assert-RdpRecordBinding $r $req $sid } '*Deployment receipt mismatch*'
+                $r.$name=$saved
+            }
+            foreach ($locked in $registry,$file) { [IO.File]::Open($locked,'Open','ReadWrite','None').Dispose() }
+            $wrong=$step.Clone()
+            $wrong.approvalId=[guid]::NewGuid().ToString('N')
+            New-Submission $wrong
+            $r=Run-Submitted 'environmentFailed'
+            $req=Read-RdpJson "$root\inbox\$sid\$script:job.json"
+            Assert-RdpRecordBinding $r $req $sid
+            Require ($r.reason -ceq 'approvalRequired' -and $r.deploymentVerified -eq $false) 'Revoked grant returned verified evidence.'
+            $record.snapshotRoot="$root\snapshots\$([guid]::NewGuid().ToString('N'))"
+            Write-RdpJson $registry $record -Replace
+            New-Submission $step
+            $r=Run-Submitted 'environmentFailed'
+            $req=Read-RdpJson "$root\inbox\$sid\$script:job.json"
+            $failure=Get-RdpStatus $config $req "$root\inbox\$sid" $sid
+            Require ($failure.reason -ceq 'deploymentChanged' -and $failure.deploymentVerified -eq $false -and
+                ![IO.File]::Exists("$root\jobs\$script:job\started.json")) 'Changed registration ran or lost its failure receipt.'
+            [IO.File]::Open($registry,'Open','ReadWrite','None').Dispose()
+            Reject { Open-RdpDeployment $config sample $deployment '..\plan.json' } '*Invalid deployment*'
+        } finally { $lease.Dispose() }
+    }
     Check 'runtime timeout then repeat same suite' {
         $clockSeconds = 1; $fixtureState = 'hang'
         New-Submission; $r = Run-Submitted 'timedOut'; Require ($r.exitCode -eq 124) 'Timeout code lost.'

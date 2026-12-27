@@ -6,7 +6,7 @@ Codex talks to the local runner over standard input and output (stdio). MCP and 
 
 ## Setup
 
-[Install or upgrade both the Skill and runner to v0.3.18](installation.en.md), then start a new chat. For ordinary suites, [register a project](usage.en.md#register-your-own-suite) first. Adding the server grants no test permissions.
+[Install or upgrade both the Skill and runner to v0.3.19](installation.en.md), then start a new chat. For ordinary suites, [register a project](usage.en.md#register-your-own-suite) first. Adding the server grants no test permissions.
 
 Run Codex without elevation and add this section to `~/.codex/config.toml`. Replace `C:\CodexHome` with the full path to your Codex home directory, normally `%USERPROFILE%\.codex`. Use 64-bit PowerShell 7.6 or a later 7.x release. See [Codex MCP configuration](https://developers.openai.com/codex/mcp/) for more options.
 
@@ -93,6 +93,32 @@ When the user requests a comparison, prefer `rdp_compare` with `runs`. Check eac
 ~~~
 
 Supply 2–7 runs. Repeats are allowed. An automatic probe precedes the runs. One queue position, managed desktop and 5–1800 second budget cover the entire group. Omit `@probe`, paths and overrides. The group reports `comparison=true` and `snapshot=null`. Check each run's project, suite, snapshot and result in `items`. The runner rechecks the snapshot and approval before each dispatch.
+
+### Named stages and deployment reuse
+
+Use `rdp_compare` with `stages` for a baseline, a candidate and a repeat on the original deployment. Supply one of `stages`, `runs` or the legacy pair. Replace the digests and request ID before submitting.
+
+~~~json
+{
+  "stages": [
+    {"name":"baseline","project":"app-a","snapshot":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","suites":["smoke","scan"],"onFailure":"stop"},
+    {"name":"candidate","project":"app-b","snapshot":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","suites":["scan"]},
+    {"name":"repeat","reuse":"baseline","suites":["scan"]}
+  ],
+  "budgetSeconds":300,
+  "requestId":"d2aca06646bd4e0db1ff637f3355afc9"
+}
+~~~
+
+Choose 2–7 stages and at most 7 runs in total, plus one automatic probe. Give each stage a unique name following the suite naming rules. A stage declares a project and its exact snapshot or references an earlier explicit declaration by its case-sensitive name. References cannot chain. Each project maps to a single deployment per group. Every suite requires its own approval, including repeated and referenced runs.
+
+The group holds one place in the queue. Its 5–1800 second budget starts at admission. The runner verifies the registration again before probing and keeps it and the manifest open while the group runs. It checks content and authorization before each launch. Every item has a separate job and output directory. A snapshot reference shares the deployment, never another job's outputs or permission. Tests still share the same user profile and desktop.
+
+By default an assertion failure is recorded and execution continues. With `onFailure: "stop"`, the current stage finishes and later stages are skipped if this stage failed. Lost approval, deployment drift and timeouts always stop the group. Check `staged` on the group and `stage`, `reuse`, `deploymentVerified`, job ID and results on each run. Deployment verification alone does not indicate a pass.
+
+The local client accepts `-Action stages -Stages "base:app-a:${hash}:smoke+scan:stop,repeat:@base:scan:continue" -BudgetSeconds 300 -RequestId $id`.
+
+If `runnerUnavailable` occurs, inspect `failureStage` for `cliStart`, `cliPipe`, `cliOutput` or `groupReceiptRead`. Query the original ID with `rdp_status`. A failed read does not cancel a job. Do not submit a new ID.
 
 ## Use an external RDP session
 

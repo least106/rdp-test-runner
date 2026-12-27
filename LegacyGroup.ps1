@@ -138,7 +138,7 @@ function Invoke-RdpLegacyGroup($Config,$Identity,$Inbox,$Adapter,$Items,[int]$Bu
     $path="$Inbox\$Id.group.json"
     $gate=Enter-RdpLifecycle
     try {
-        if ([IO.File]::Exists($path)) { return Get-RdpGroupStatus $Config $Identity $Inbox $Id $Intent }
+        if (Test-RdpGroupReceipt $Inbox $Id) { return Get-RdpGroupStatus $Config $Identity $Inbox $Id $Intent }
         foreach ($suffix in 'json','turn.json','intake.json','queue-end.json','cancel','local') {
             if ([IO.File]::Exists("$Inbox\$Id.$suffix")) { throw 'Reserved request ID.' }
         }
@@ -371,7 +371,7 @@ function Invoke-RdpFrameComparison($Config,$Identity,$Inbox,$Prebuilt,$OnDemand,
         $Identity.UserSid -cne $Config.targetSid -or $Config.submitterSids -notcontains $Identity.UserSid) { throw 'Invalid comparison request.' }
     $kind=if ($Background -or $ExpectedGrant) { 'approvedComparison' } else { 'legacyComparison' }
     $intent=Get-RdpIntent @($Identity.Session,$kind,'framerai',$Prebuilt,$OnDemand,$BudgetSeconds)
-    if ([IO.File]::Exists("$Inbox\$Id.group.json")) { return Get-RdpGroupStatus $Config $Identity $Inbox $Id $intent }
+    if (Test-RdpGroupReceipt $Inbox $Id) { return Get-RdpGroupStatus $Config $Identity $Inbox $Id $intent }
     $plan=New-RdpComparisonPlan $Config $Identity $Prebuilt $OnDemand $BudgetSeconds
     if ($Background -or $ExpectedGrant) {
         $grant=Confirm-RdpComparisonApproval $Inbox $plan $BudgetSeconds
@@ -379,7 +379,7 @@ function Invoke-RdpFrameComparison($Config,$Identity,$Inbox,$Prebuilt,$OnDemand,
         if ($Background) {
             foreach ($suffix in 'json','turn.json','intake.json','queue-end.json','cancel','local') {
                 if ([IO.File]::Exists("$Inbox\$Id.$suffix")) {
-                    if ([IO.File]::Exists("$Inbox\$Id.group.json")) { return Get-RdpGroupStatus $Config $Identity $Inbox $Id $intent }
+                    if (Test-RdpGroupReceipt $Inbox $Id) { return Get-RdpGroupStatus $Config $Identity $Inbox $Id $intent }
                     throw 'Reserved request ID.'
                 }
             }
