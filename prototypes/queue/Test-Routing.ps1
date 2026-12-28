@@ -1,0 +1,102 @@
+#requires -Version 7.6
+# Pure policy tests. No runner, live samples, application manifests or desktop access.
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+. "$PSScriptRoot\Routing.ps1"
+$script:checks=0
+
+function Assert-Lane([string]$Expected,[hashtable]$Plan,[hashtable]$Environment=@{}) {
+    $request=@{Channel='auto';Portable=$true;RequiresHost=$false;Network='any';SessionId=0
+        Repeat=1;Load='normal';PeakMiB=0}
+    $context=@{Eligible=$true;SandboxAvailable=$true;SandboxBusy=$false
+        RdpAvailable=$true;RdpBusy=$false;Warm=$false}
+    foreach($key in $Plan.Keys){$request[$key]=$Plan[$key]}
+    foreach($key in $Environment.Keys){$context[$key]=$Environment[$key]}
+    $reply=Select-TestLane -Request ([pscustomobject]$request) -Context ([pscustomobject]$context)
+    if($reply -is [array] -or $reply.channel -cne $Expected -or $reply.reason -isnot [string] -or
+        [string]::IsNullOrWhiteSpace($reply.reason)){
+        $case=@{plan=$Plan;context=$Environment;actual=$reply}|ConvertTo-Json -Compress -Depth 4
+        throw "Expected $Expected for $case"
+    }
+    $script:checks++
+}
+
+# Explicit choices survive load, warm-state preference and lack of a portability declaration.
+Assert-Lane rdp @{Channel='rdp'} @{RdpBusy=$true}
+Assert-Lane sandbox @{Channel='sandbox';Portable=$false} @{Warm=$true;SandboxBusy=$true}
+Assert-Lane rdp @{SessionId=6} @{RdpBusy=$true}
+Assert-Lane none @{Channel='sandbox';SessionId=6}
+Assert-Lane none @{Channel='sandbox';RequiresHost=$true}
+Assert-Lane none @{Channel='sandbox';Network='required'}
+Assert-Lane none @{Channel='sandbox';PeakMiB=1281}
+Assert-Lane none @{Channel='sandbox'} @{Eligible=$false}
+Assert-Lane none @{Channel='sandbox'} @{SandboxAvailable=$false}
+Assert-Lane none @{Channel='rdp';Network='offline'}
+Assert-Lane none @{Channel='rdp';Repeat=2}
+Assert-Lane none @{Network='offline';SessionId=6}
+Assert-Lane none @{Network='required';Repeat=2}
+
+# Auto does not infer portability. Hard requirements outlive preferences for an idle lane.
+Assert-Lane sandbox @{}
+Assert-Lane sandbox @{PeakMiB=1280}
+Assert-Lane rdp @{PeakMiB=1281}
+Assert-Lane rdp @{Portable=$false}
+Assert-Lane rdp @{RequiresHost=$true}
+Assert-Lane rdp @{Network='required'}
+Assert-Lane rdp @{} @{Eligible=$false}
+Assert-Lane rdp @{} @{SandboxAvailable=$false}
+Assert-Lane rdp @{} @{Warm=$true}
+Assert-Lane rdp @{} @{SandboxBusy=$true}
+Assert-Lane sandbox @{} @{Warm=$true;RdpBusy=$true}
+Assert-Lane sandbox @{} @{RdpAvailable=$false}
+Assert-Lane sandbox @{Repeat=2} @{Warm=$true}
+Assert-Lane sandbox @{Network='offline'} @{Warm=$true;SandboxBusy=$true}
+Assert-Lane none @{Network='offline';Portable=$false}
+Assert-Lane none @{Network='offline'} @{Eligible=$false}
+Assert-Lane none @{Network='offline'} @{SandboxAvailable=$false}
+Assert-Lane none @{RequiresHost=$true} @{RdpAvailable=$false}
+Assert-Lane none @{} @{SandboxAvailable=$false;RdpAvailable=$false}
+
+function Assert-Budget([string]$Lane,[string]$Load,[string]$Peer,[bool]$Expected,
+    [int]$Cpu=10,[long]$Physical=65536,[long]$Commit=65536) {
+    $sample=[pscustomobject]@{FreeMiB=$Physical;CommitFreeMiB=$Commit;CpuPercent=$Cpu}
+    $reply=Get-StartBudget -Channel $Lane -Load $Load -PeakMiB 0 -Sample $sample -Peer $Peer
+    if($reply -is [array] -or $reply.allowed -isnot [bool] -or $reply.allowed -ne $Expected -or
+        $reply.reason -isnot [string] -or [string]::IsNullOrWhiteSpace($reply.reason) -or
+        $reply.requiredMiB -isnot [long] -or $reply.requiredMiB -le 0){
+        throw "Budget $Lane/$Load/$Peer cpu=$Cpu physical=$Physical commit=$Commit expected=$Expected got $($reply|ConvertTo-Json -Compress)"
+    }
+    $script:checks++
+}
+
+foreach($lane in 'sandbox','rdp'){
+    foreach($load in 'light','normal','heavy'){
+        Assert-Budget $lane $load idle $true
+        Assert-Budget $lane $load light ($load -eq 'light')
+        Assert-Budget $lane $load active $false
+        Assert-Budget $lane $load unknown $false
+    }
+    Assert-Budget $lane light idle $true -Cpu 84
+    Assert-Budget $lane light idle $false -Cpu 85
+    Assert-Budget $lane light idle $false -Cpu 100
+    Assert-Budget $lane light idle $false -Physical 1
+    Assert-Budget $lane light idle $false -Commit 1
+}
+$sample=[pscustomobject]@{FreeMiB=65536;CommitFreeMiB=65536;CpuPercent=0}
+$heavy=Get-StartBudget rdp heavy 1 $sample idle
+if($heavy.requiredMiB -lt 6656){throw 'Understated estimate bypassed heavy reserve.'}
+$script:checks++
+$limit=Get-StartBudget sandbox light 0 $sample idle
+if($limit.requiredMiB -ne 4352){throw 'Host reserve lost.'}
+$script:checks++
+Assert-Budget sandbox light idle $true -Physical 4352 -Commit 4352
+Assert-Budget sandbox light idle $false -Physical 4351
+Assert-Budget sandbox light idle $false -Commit 4351
+Assert-Budget sandbox light light $false -Physical 4352
+Assert-Lane rdp @{} @{PreferRdp=$true}
+Assert-Lane sandbox @{Channel='sandbox'} @{PreferRdp=$true}
+Assert-Lane sandbox @{Network='offline'} @{PreferRdp=$true}
+Assert-Lane none @{Channel='sandbox';PeakMiB=4000} @{Warm=$true}
+Assert-Lane rdp @{Channel='auto';SessionId=8} @{RdpAvailable=$false}
+Assert-Lane none @{Channel='auto';RequiresHost=$true;Network='offline'}
+"PASS: $script:checks offline routing checks"

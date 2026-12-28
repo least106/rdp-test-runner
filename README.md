@@ -4,6 +4,8 @@
 
 [下载安装包和校验文件](https://github.com/least106/windows-background-ui-runner/releases/latest) · [升级](docs/installation.md#升级) · [English](README.en.md) · [MIT](LICENSE)
 
+**v0.4 预览** · [双通道队列与资源预算](prototypes/queue/README.md)可以把可移植的普通权限测试交给[断网 Windows 沙盒](prototypes/sandbox/README.md)，与专用 RDP 分开调度。仅供从此分支显式运行，正式安装包、Skill 和 MCP 保持原行为。
+
 ## 在 Codex 里使用
 
 登记项目后，使用 `$rdp-test-runner` 调用。

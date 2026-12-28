@@ -1,0 +1,66 @@
+# v0.4 双通道队列原型
+
+在同一台电脑上给人工 RDP 和断网沙盒各留一个执行位置。两边可以同时运行，各自串行。通过此入口可以自动分流或明确指定通道。现有 Skill、MCP、项目脚本和升级任务仍走原 RDP 队列。没有安装后台服务。
+
+## 自动分流与优先级
+
+1. 显式指定 `-Channel Rdp`、`-Channel Sandbox` 或 `-SessionId` 优先。会话号只对应 RDP，必须另有该 ID 的一次性决定。条件冲突时拒绝，资源不足时不换地方。没有工作桌面通道。
+2. 选择 `-Channel Auto` 时，只有 `-Portable` 才表示调用者确认本次精确快照可复制到断网沙盒运行。仍需普通权限、无人工交互且未登记高负载程序。不会从成功历史推断许可。自动模式只会使用获批的受管 RDP，绝不接管用户现有连接。
+3. `-Network offline` 强制断网沙盒。`-Network required` 和 `-RequiresHost` 分别表示需要网络和本机已安装环境，当前都只能选 RDP。前者不保证网络连通。默认 `any` 表示两者均可。`-Repeat` 大于 1 时要求同一沙盒连续运行。显式 RDP 不接受沙盒参数。
+4. 两边都符合条件时优先复用空闲的受管 RDP。否则优先空闲沙盒。沙盒忙或内存余量只够启动 RDP 时可用空闲受管 RDP。入队后固定位置，重复提交只读原回执。
+
+## 提交与查询
+
+在仓库根目录以普通用户运行 64 位 PowerShell 7.6。先核对已安装执行器、项目登记和[沙盒条件](../sandbox/README.md)。在提交前保存新的请求 ID。每个 ID 仅对应一个通道和一份计划。提交、等待和查询均输出 JSON。
+
+~~~powershell
+$pwsh = 'C:\Program Files\PowerShell\7\pwsh.exe'
+$cli = @('-NoProfile','-NonInteractive','-File','.\prototypes\queue\Invoke-BackgroundTest.ps1')
+& $pwsh @cli -Action Queue
+$snapshot = '<本人核对过的 64 位小写十六进制快照摘要>'
+$crt = '<本机 x64\Microsoft.VC145.CRT 目录的绝对路径>'
+$id = [guid]::NewGuid().ToString('N')
+$plan = @('-Project','framerai','-Suite','dropdowns','-Snapshot',$snapshot)
+# 此例已核实为能在断网沙盒运行的轻量快照。先试算，再提交。
+$route = @('-Channel','Auto','-Portable','-Load','light','-VcRuntime',$crt)
+& $pwsh @cli -Action Plan -RequestId $id @plan @route
+& $pwsh @cli -Action Submit -RequestId $id @plan @route
+& $pwsh @cli -Action Wait -RequestId $id -WaitSeconds 30
+& $pwsh @cli -Action Status -RequestId $id
+~~~
+
+- **沙盒**使用 2048 MiB 和断网配置。仅提交本人已审核、依赖可复制的普通权限 EXE。脚本、提权、人工参与和已登记高负载的套件不接受。按需提供微软签名的 x64 运行库。每份请求新建一个实例，内部 1 至 10 轮共用它，首个失败即停止。实例已占用时保留原队位，队首按现有两小时等待预算检查超时。其他资源或快照检查失败会报错。不会改投 RDP。
+- **RDP**仍由已安装的执行器负责授权、派发、交接和回执。受管模式需要已有普通权限自动授权。外部模式需要用户逐次确认，并提前给同一请求 ID、会话、项目、套件、快照登记一次性决定。这里不授予权限。不能为外部会话临时换 ID。请按需要选择下面的一种调用。
+
+~~~powershell
+# 受管模式
+& $pwsh @cli -Action Submit -Channel Rdp -RequestId $newId @plan
+# 已获得单次决定的外部 RDP
+& $pwsh @cli -Action Submit -Channel Rdp -RequestId $authorizedId @plan -SessionId $session
+~~~
+
+## 预算和预检
+
+`Plan` 在本机只读试算，不分配队位或消费授权。`context.RdpAvailable` 表示受管模式可用性，`unchecked` 表示该项无需探测。指定外部会话时看 `requiresExternalDecision`，提交才会核对一次性决定。环境可能在试算后变化。需要锁定位置时在提交时指定通道。
+
+- `-Load light|normal|heavy` 默认 normal。仅两个明确的轻量任务允许并行。遇到未识别的旧任务、其他沙盒、暂停或交接保护时不尝试抢占。已登记高负载程序按重载处理。`-PeakMiB` 表示预计的应用峰值，0 表示使用预算默认值。超过 1280 MiB 不选 2 GiB 沙盒。
+- 启动前按需采样约 200 毫秒。CPU 忙碌度达到 85%，或可用物理内存、提交余量任一小于预算，就不启动。保留宿主 1536 MiB，沙盒再计 2048 MiB 和 768 MiB 查看器等开销。RDP 再计 1024 MiB 和应用峰值，轻、普通、重载默认分别为 768、1536、4096 MiB，重载最低按 4096 MiB 计。另一轻量任务在运行时再预留 2816 MiB。数值是原型的保守估计。
+- `blocked` 表示缺少可行位置。沙盒队首会重新采样，资源紧张时保留队位，条件恢复后按原 ID 启动。已入队的沙盒请求不需要保留提交端进程。
+- 受管 RDP 仍走正式队列。提交时可加 `-BudgetWaitSeconds 60`，在当前命令内最多等待 60 秒的资源准入，默认 0，最大 600。等待时不持有启动锁或 RDP 队位，选定位置不变。真正提交时重新核对授权与快照。外部会话不允许延迟消费人工决定。自动模式选中沙盒时按沙盒规则等待。
+- 如果没有等待或等待到期，`deferred` 和 `admitted=false` 表示尚未入队。此时不要调用 Wait 等待不存在的任务。确认条件允许后用同一 ID 和参数重提，若已有记录则只读原状态。入队后的 `-Action Wait -WaitSeconds` 仅限制查询时长。发生过等待时，`routing.firstBlock` 与 `routing.budgetWaitMs` 分别记录首个原因及到领取沙盒任务或登记 RDP 请求的时间，不包含测试耗时。
+- 这些检查只限制新任务启动，不会终止或降速正在运行的程序。既有 RDP 入口仍可独立接单，不能保证开跑后的 CPU、显存、网络流量或后续其他入口的负载。
+
+## 中断和交接
+
+- 等待超时只返回 `waitExpired`，不会取消任务。原 ID、原参数重提只查询，跨通道或变更参数会拒绝。RDP 返回 `dispatchUnknown` 时只查原 ID，不能推断任务未启动。
+- 沙盒排队文件放在 `.deps\sandbox040\queue` 下，按本机用户隔离。仅队列非空时需要一个临时调度进程。每轮回执位于 `.deps\sandbox040\<请求 ID>\output`，`result.json` 记录整个请求。终态为 `completed`、`failed` 或 `cancelled`，查询成功与测试通过需分开判断。
+- 调度进程意外退出后，原监视器有一次恢复机会。恢复完成并释放实例锁后，会唤醒队列核对原回执。若恰在启动或归档时中断，可以用 `& $pwsh @cli -Action Resume -RequestId $id` 唤醒队列。它不重发已领取任务。`needsReview` 表示无法确认，先按[原 ID 恢复说明](../sandbox/README.md#中断后按原-id-恢复)核对，再唤醒。创建结果或归属不明时，可能仍需人工核查，不能按进程名清理或跳过队首。
+- 本轮限定为同一控制台登录期内的可信本机测试。两边共用 CPU、内存和磁盘。预算只检查启动条件，不做持续限流。没有联网沙盒或跨通道重试。旧版入口和直接调用沙盒实验的请求不共享这套 ID 索引。
+
+## 回归
+
+- `fixtures\Test-BudgetWait.ps1` 使用已安装的公共类型和模拟锁，检查超时、默认立即返回、人工授权和启动争用。不派发测试。
+- `fixtures\Test-PressureRecovery.ps1 -Snapshot $snapshot -VcRuntime $crt` 仅在两边都空闲时运行。它只对这张新票的前三次采样依次收紧可用物理内存、提交余量和 CPU，随后恢复真实采样。不分配大块内存，不人为占满 CPU。通过条件包括三次等待期间队号不变、未创建实例、最终只执行一轮真实 dropdowns。原始采样与演练值保存在该实验的 `pressure.json` 中。
+- 验证自动创建与复用时，先确认无人使用手动 RDP，并核对该快照已有受管自动授权。新 ID 用 `-Channel Auto` 提交，不声明可复制。核验结束后，在空闲释放前用新 ID 加上 `-Portable -VcRuntime $crt`。只有受管桌面仍在且队列空闲时才预期 `reuseManaged`。比对两次会话与查看器身份，等待默认空闲释放，不注销用户手动连接。
+
+`Test-Routing.ps1` 使用模拟采样检查决策。`Test-LaneStore.ps1` 只读写临时测试目录，模拟 RDP 回执。`fixtures\Test-QueueRecovery.ps1 -Snapshot $snapshot -VcRuntime $crt` 是实机演练，仅在沙盒队列空闲时显式运行。它排入 3 轮和 1 轮 dropdowns，核实进程句柄、创建时间、命令行和两张新票后中断本次调度器，等待监视器自动交接，逐轮检查原始回执和产物。不会中断 RDP。

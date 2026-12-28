@@ -1,0 +1,130 @@
+#requires -Version 7.6
+# Observe native state outside the admission lock. Never open, release or choose a manual session here.
+function Get-HostSample {
+    if(!('SandboxLab.HostBudget' -as [type])){Add-Type -Path "$PSScriptRoot\HostBudget.cs"}
+    [SandboxLab.HostBudget]::Sample()
+}
+function Get-RouteView($Ticket) {
+    $view=[ordered]@{requested=$Ticket.Requested;selected=$Ticket.Channel;reason=$Ticket.RouteReason
+        load=$Ticket.EffectiveLoad;peakMiB=$Ticket.PeakMiB;network=$Ticket.Network}
+    if($Ticket.BlockedAt){
+        $until=if($Ticket.Channel -eq 'rdp'){$Ticket.QueuedAt}else{$Ticket.ClaimedAt}
+        $view.firstBlock=$Ticket.FirstBlock
+        $view.blockedAt=$Ticket.BlockedAt
+        if($until -and $until -ge $Ticket.BlockedAt){
+            $view.budgetWaitMs=[long]($until-$Ticket.BlockedAt).TotalMilliseconds
+        }
+    }
+    [pscustomobject]$view
+}
+function Get-SandboxHead {
+    $gate=$store.Admission()
+    try{$store.Pending()|Select-Object -First 1}finally{$gate.Dispose()}
+}
+function Get-RdpPeer($Native) {
+    # Only a matching light request from this entry qualifies for concurrency.
+    if($Native.handoffBlocked -or $Native.paused){return 'active'}
+    if($Native.count -eq 0){return 'idle'}
+    $item=$Native.items[0]
+    if(!$item.id -or ![RdpTest.QueueStore]::ValidId($item.id)){return 'unknown'}
+    $gate=$store.Admission()
+    try{$known=$store.Find($item.id)}finally{$gate.Dispose()}
+    if(!$known -or $known.Channel -ne 'rdp' -or $known.Origin -ne $identity.Session -or
+       $known.Project -cne $item.project -or $known.Suite -cne $item.suite -or
+       $known.Intent -cne (Get-TicketIntent $known)){return 'unknown'}
+    if($known.EffectiveLoad -eq 'light' -and $Native.count -eq 1){return 'light'}
+    'active'
+}
+function Get-SandboxPeer($Head) {
+    # A standalone lab may own the instance lock before wsb lists a VM.
+    if($Head.State -eq 'needsReview'){return 'unknown'}
+    try{
+        if(!$Head.ClaimedAt -and [IO.File]::Exists("$labBase\instance.lock")){
+            [IO.File]::Open("$labBase\instance.lock",'Open','Read','ReadWrite').Dispose()
+        }
+        $pkg=Get-LabPackage -Optional
+        if(!$pkg){return 'idle'}
+        $cli=Join-Path $pkg.InstallLocation 'wsb.exe'
+        $instances=@(Get-LabInstances)
+        if(!$Head.ClaimedAt){
+            if($instances.Count){return 'unknown'}
+            return 'idle'
+        }
+        if($Head.State -eq 'running' -and $Head.EffectiveLoad -eq 'light' -and
+            $Head.Origin -eq $identity.Session -and $Head.Intent -ceq (Get-TicketIntent $Head) -and
+            (Test-LabOwner $instances $Head.Id)){return 'light'}
+        'active'
+    }catch{'unknown'}
+}
+function Get-LaneBudget($Ticket,$Sample,[string]$Peer){
+    $weight=if($Ticket.EffectiveLoad){$Ticket.EffectiveLoad}else{'normal'}
+    Get-StartBudget -Channel $Ticket.Channel -Load $weight -PeakMiB $Ticket.PeakMiB -Sample $Sample -Peer $Peer
+}
+
+function Resolve-ChannelPlan($Ticket) {
+    $bound=Resolve-RdpSuite $config $Ticket.Project $Ticket.Suite $identity.UserSid
+    if($bound.Snapshot -cne $Ticket.Snapshot){throw 'Registered snapshot changed.'}
+    $eligible=Test-LabSuite $bound
+    $Ticket.EffectiveLoad=if($bound.HighLoadApps.Count -or $Ticket.PeakMiB -gt 1280){'heavy'}
+        elseif(!$eligible -and $Ticket.Load -eq 'light'){'normal'}else{$Ticket.Load}
+
+    $head=Get-SandboxHead
+    $context=[pscustomobject]@{Eligible=$eligible;SandboxAvailable=$false;SandboxBusy=($null -ne $head)
+        RdpAvailable=$false;RdpBusy=$false;Warm=$false;PreferRdp=$false;managedState='unchecked';externalSession=$null}
+    $rdpOnly=$Ticket.SessionId -or $Ticket.RequiresHost -or $Ticket.Network -eq 'required'
+    if(!$rdpOnly -and $eligible -and ($Ticket.Requested -eq 'sandbox' -or
+        ($Ticket.Requested -eq 'auto' -and $Ticket.Portable))){
+        try{
+            $cli=Join-Path (Get-LabPackage).InstallLocation 'wsb.exe'
+            $context.SandboxBusy=$context.SandboxBusy -or @(Get-LabInstances).Count -gt 0
+            $context.SandboxAvailable=$true
+        }catch{
+            if($Ticket.Requested -eq 'sandbox'){throw}
+        }
+    }
+    $native=Get-RdpLaneQueue
+    $context.RdpBusy=[bool]($native.count -or $native.paused -or $native.handoffBlocked)
+    $sample=Get-HostSample
+    if($Ticket.Requested -in 'rdp','auto' -and !$Ticket.SessionId -and $Ticket.Network -ne 'offline' -and $Ticket.Repeat -eq 1){
+        $inspect=Invoke-RdpLaneCli @('inspect','--project',$Ticket.Project,'--suite',$Ticket.Suite)
+        $desktop=Invoke-RdpLaneCli @('desktop')
+        $context.managedState=$desktop.lifecycle
+        if($desktop.lifecycle -eq 'external'){$context.externalSession=$desktop.childSessionId}
+        $context.Warm=[bool]($desktop.managed -and $desktop.lifecycle -eq 'managed')
+        $context.RdpAvailable=[bool](($desktop.managed -or $desktop.canCreate -or $desktop.canReconnect) -and
+            $inspect.project -ceq $Ticket.Project -and $inspect.suite -ceq $Ticket.Suite -and
+            $inspect.snapshot -ceq $Ticket.Snapshot -and $inspect.recommendedMode -ceq 'auto' -and
+            [object]::Equals($inspect.autoApproval.approved,$true))
+        $sb=Get-StartBudget sandbox $Ticket.EffectiveLoad $Ticket.PeakMiB $sample idle
+        $rd=Get-StartBudget rdp $Ticket.EffectiveLoad $Ticket.PeakMiB $sample idle
+        $context.PreferRdp=(!$sb.allowed -and $rd.allowed)
+    }
+    $route=Select-TestLane $Ticket $context
+    if($route.channel -eq 'rdp' -and !$Ticket.SessionId -and !$context.RdpAvailable){
+        $route.channel='none'
+        $route.reason='managedRdpUnavailable'
+    }
+    if($route.channel -eq 'none'){
+        return [pscustomobject]@{id=$Ticket.Id;state='blocked';channel='none';reason=$route.reason;context=$context;admitted=$false}
+    }
+    $Ticket.Channel=$route.channel
+    $Ticket.RouteReason=$route.reason
+    $Ticket.Intent=Get-TicketIntent $Ticket
+    $peer=if($Ticket.Channel -eq 'rdp'){Get-SandboxPeer $head}else{Get-RdpPeer $native}
+    $budget=Get-LaneBudget $Ticket $sample $peer
+    [pscustomobject]@{id=$Ticket.Id;state='planned';admitted=$false;channel=$Ticket.Channel;reason=$route.reason
+        routing=(Get-RouteView $Ticket);context=$context;budget=$budget;requiresExternalDecision=($Ticket.SessionId -gt 0)}
+}
+
+function Test-SameRequest($Ticket,$Known) {
+    # Re-evaluating a duplicate could silently move it after the other lane becomes idle.
+    if(!$Known.Requested){
+        if($Ticket.Requested -ne $Known.Channel -or $Ticket.Network -ne 'any' -or $Ticket.Load -ne 'normal' -or
+           $Ticket.Portable -or $Ticket.RequiresHost -or $Ticket.PeakMiB){return $false}
+        $Ticket.Requested=$null
+    }
+    $Ticket.Channel=$Known.Channel
+    $Ticket.EffectiveLoad=$Known.EffectiveLoad
+    $Ticket.Intent=Get-TicketIntent $Ticket
+    $Ticket.Matches($Known)
+}

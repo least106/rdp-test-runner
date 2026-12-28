@@ -4,6 +4,8 @@ Run Windows GUI tests in the background. Routine tests run on a separate desktop
 
 [Download and checksum](https://github.com/least106/windows-background-ui-runner/releases/latest) · [Upgrade](docs/installation.en.md#upgrade) · [中文](README.md) · [MIT](LICENSE)
 
+**v0.4 preview** · The [two-lane queue](prototypes/queue/README.md) can run portable, non-elevated tests in [offline Windows Sandbox](prototypes/sandbox/README.md) alongside a dedicated RDP session. Run it explicitly from this branch. The installer, Skill and MCP server still use the stable RDP path.
+
 ## Use with Codex
 
 After registering a project, call `$rdp-test-runner` in Codex.

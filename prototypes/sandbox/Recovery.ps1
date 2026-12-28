@@ -1,0 +1,121 @@
+#requires -Version 7.6
+# Host-only ledger, never in either of the guest mappings. Only the exclusive owner writes it.
+function Get-LabMs { [Environment]::TickCount64-[long]$state.epochMs }
+
+function Write-LabRecord([string]$Name,$Value) {
+    $target=Join-Path $root "$Name.json"
+    $temp="$target.$([guid]::NewGuid().ToString('N')).tmp"
+    $bytes=[Text.Encoding]::UTF8.GetBytes(($Value|ConvertTo-Json -Depth 10)+"`n")
+    $stream=[IO.File]::Open($temp,'CreateNew','Write','None')
+    try { $stream.Write($bytes); $stream.Flush($true) } finally { $stream.Dispose() }
+    [IO.File]::Move($temp,$target,$true)
+}
+
+function Read-LabRecord([string]$Name) {
+    $f=Get-Item -LiteralPath "$root\$Name.json" -Force -ErrorAction Stop
+    if($f.Attributes -band [IO.FileAttributes]::ReparsePoint -or $f.Length -gt 256KB){throw 'Invalid host record.'}
+    $record=Get-Content -LiteralPath $f.FullName -Raw|ConvertFrom-Json -AsHashtable -DateKind String -Depth 10
+    if($record.lab -cne $LabId.ToString('N') -or $record.backend -cne 'sandbox' -or $record.schema -ne 1 -or
+        $record.ownerSid -cne $caller.UserSid -or $record.console -ne $caller.Session) {throw 'Wrong lab, owner or session.'}
+    $record
+}
+
+function Assert-LabDirectory([string]$Path) {
+    $item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if(!$item.PSIsContainer -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Invalid lab directory.'}
+}
+
+function Get-LabInputStamp {
+    # The host's two mutable control files must never be links.
+    foreach($file in 'gate.txt','challenge.txt','SandboxGuest.exe','plan.json') {
+        if([IO.File]::GetAttributes("$inputRoot\$file") -band [IO.FileAttributes]::ReparsePoint){throw 'Linked input.'}
+    }
+    $files=@(Get-ChildItem -LiteralPath $inputRoot -Force)
+    if(@($files|Where-Object Name -NotIn 'gate.txt','challenge.txt','SandboxGuest.exe','plan.json','suite','runtime').Count) {
+        throw 'Unexpected lab input.'
+    }
+    $runtime=if(Test-Path -LiteralPath "$inputRoot\runtime"){Get-RdpSnapshotId "$inputRoot\runtime"}else{'none'}
+    (Get-RdpSnapshotId "$inputRoot\suite"),(Get-RdpFileDigest "$inputRoot\SandboxGuest.exe"),
+        (Get-RdpFileDigest "$inputRoot\plan.json"),$runtime -join '/'
+}
+
+function Save-LabCheckpoint { Write-LabRecord checkpoint $state }
+
+function Start-LabWatch {
+    $current=[Diagnostics.Process]::GetCurrentProcess()
+    $exe="$root\LabWatch.exe"
+    $compiler="$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+    $messages=& $compiler /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ /codepage:65001 "/out:$exe" "$PSScriptRoot\LabWatch.cs"
+    if($LASTEXITCODE){throw "Cannot compile lab watcher. $messages"}
+    $p=[Diagnostics.ProcessStartInfo]::new($exe)
+    $p.UseShellExecute=$false
+    $p.CreateNoWindow=$true
+    $p.WorkingDirectory=$root
+    foreach ($arg in $current.Id,$current.StartTime.ToUniversalTime().ToFileTimeUtc(),"$PSScriptRoot\Invoke-SandboxLab.ps1",$state.lab) {
+        $p.ArgumentList.Add([string]$arg)
+    }
+    $watch=[Diagnostics.Process]::Start($p)
+    try {
+        for($i=0;$i -lt 100;$i++){
+            if($watch.HasExited){throw "Recovery watcher failed to bind ($($watch.ExitCode)). Use installed x64 PowerShell 7."}
+            try {
+                if([IO.File]::ReadAllText("$root\watch.ready").Trim() -eq [string]$watch.Id){
+                    $state.watchPid=$watch.Id
+                    return
+                }
+            } catch [IO.IOException] { # File may not yet exist or may still be open for writing.
+            }
+            Start-Sleep -Milliseconds 50
+        }
+        throw 'Recovery watcher timeout.'
+    } finally {$watch.Dispose();$current.Dispose()}
+}
+
+function Confirm-LabProgress {
+    if($state.jobs -isnot [array] -or $state.jobs.Count -notin 1..10 -or $state.results -isnot [array] -or
+       $state.results.Count -gt $state.jobs.Count -or $state.snapshot -cnotmatch '\A[0-9a-f]{64}\z' -or
+       $state.epochMs -le 0 -or (Get-LabMs) -lt 0) {throw 'Invalid lab checkpoint.'}
+    $seen=[Collections.Generic.HashSet[string]]::new()
+    for($i=0;$i -lt $state.jobs.Count;$i++) {
+        $key=$state.jobs[$i]
+        if($key -cnotmatch '\A[0-9a-f]{32}\z' -or !$seen.Add($key) -or $key -ceq ('0'*32) -or
+            ($i -lt $state.results.Count -and $state.results[$i].id -cne $key)) {throw 'Invalid job sequence.'}
+    }
+    if($state.inFlight -and ($state.results.Count -ge $state.jobs.Count -or
+       $state.inFlight.id -cne $state.jobs[$state.results.Count])){throw 'Unexpected pending dispatch.'}
+}
+
+function Confirm-LabProof {
+    if(!(Test-LabOwner @(Get-LabInstances) $LabId) -or !$display.Visible()){throw 'Lost sandbox or viewer identity.'}
+    $challenge=[guid]::NewGuid().ToString('N')
+    $path="$outputRoot\proof-$challenge.json"
+    if([IO.File]::Exists($path)){throw 'Stale challenge.'}
+    if([IO.File]::GetAttributes("$inputRoot\challenge.txt") -band [IO.FileAttributes]::ReparsePoint){throw 'Linked challenge.'}
+    [IO.File]::WriteAllText("$inputRoot\challenge.txt",$challenge)
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        $proof=Read-LabFile $path
+        if ($proof) {
+            if ($proof.challenge -cne $challenge -or $proof.boot -cne $state.guest.boot -or
+                $proof.session -ne $state.guest.session) {throw 'Wrong guest challenge response.'}
+            if(!$display.Visible() -or !(Test-LabOwner @(Get-LabInstances) $LabId)){throw 'Sandbox changed during challenge.'}
+            $state.proofs++
+            return
+        }
+        Start-Sleep -Milliseconds 100
+    }while($clock.Elapsed.TotalSeconds -lt 7)
+    throw 'No fresh response from the recorded sandbox. Left it untouched.'
+}
+
+function Confirm-LabGate {
+    $previous=if($state.results.Count){$state.results[-1].id}else{'pending'}
+    $gate=[IO.File]::ReadAllText("$inputRoot\gate.txt")
+    if($state.inFlight){
+        if($gate -cne $state.inFlight.id){throw 'Uncertain dispatch. Never reissuing a gate.'}
+    }elseif($gate -cne $previous){throw 'Unexpected guest gate. No replay.'}
+    for($n=$state.results.Count+[int][bool]$state.inFlight;$n -lt $state.jobs.Count;$n++) {
+        foreach($suffix in 'accepted','started','result'){
+            if(Test-Path -LiteralPath "$outputRoot\$($state.jobs[$n]).$suffix.json"){throw 'Unrecorded guest dispatch. No replay.'}
+        }
+    }
+}

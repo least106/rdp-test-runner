@@ -1,0 +1,177 @@
+#requires -Version 7.6
+# Only the explicit v0.4 entry shares this ID index. The installed RDP inbox remains authoritative.
+$InstallRoot="$env:LOCALAPPDATA\RdpTestRunner"
+$shell="$env:ProgramFiles\PowerShell\7\pwsh.exe"
+. "$InstallRoot\Common.ps1"
+. "$InstallRoot\Session.ps1"
+. "$InstallRoot\Queue.ps1"
+. "$PSScriptRoot\RdpLane.ps1"
+. "$PSScriptRoot\Routing.ps1"
+. "$PSScriptRoot\Admission.ps1"
+. "$PSScriptRoot\..\sandbox\Sandbox.ps1"
+$identity=Get-RdpExecutionIdentity
+if(!$IsWindows -or ![Environment]::Is64BitProcess -or $identity.Elevated -or $identity.Session -le 0 -or
+   $identity.Session -ne (Get-IsolatedConsoleSessionId)){throw 'Expected an ordinary local console user.'}
+$labBase=[IO.Path]::GetFullPath("$PSScriptRoot\..\..\.deps\sandbox040")
+$deps=Split-Path $labBase -Parent
+if((Test-Path -LiteralPath $deps) -and ([IO.File]::GetAttributes($deps) -band [IO.FileAttributes]::ReparsePoint)){
+    throw 'Linked project data directory.'
+}
+if(!('SandboxLab.LaneStore' -as [type])){Add-Type -Path "$PSScriptRoot\LaneStore.cs"}
+$store=[SandboxLab.LaneStore]::new($labBase,$identity.UserSid)
+$config=Get-RdpConfiguration
+
+function Get-TicketIntent($Ticket) {
+    if($Ticket.Requested){
+        return Get-RdpIntent @('channels-v2',$Ticket.Requested,$Ticket.Channel,$Ticket.Project,$Ticket.Suite,
+            $Ticket.Snapshot,$Ticket.SessionId,$Ticket.Repeat,$Ticket.VcRuntime,$Ticket.Origin,$Ticket.Portable,
+            $Ticket.RequiresHost,$Ticket.Network,$Ticket.Load,$Ticket.PeakMiB,$Ticket.EffectiveLoad)
+    }
+    Get-RdpIntent @('channels-v1',$Ticket.Channel,$Ticket.Project,$Ticket.Suite,$Ticket.Snapshot,
+        $Ticket.SessionId,$Ticket.Repeat,$Ticket.VcRuntime,$Ticket.Origin)
+}
+function Assert-Ticket($Ticket) {
+    if(!$Ticket -or $Ticket.Origin -ne $identity.Session -or $Ticket.Intent -cne (Get-TicketIntent $Ticket) -or
+       $Ticket.Snapshot -cnotmatch '\A[0-9a-f]{64}\z' -or ![RdpTest.QueueStore]::ValidId($Ticket.Id)){
+        throw 'Unknown, changed or unrelated queue request.'
+    }
+    Assert-RdpName $Ticket.Project
+    Assert-RdpName $Ticket.Suite
+}
+function Assert-AvailableId($Ticket) {
+    $id=$Ticket.Id
+    $inbox=Join-Path $config.stateRoot "inbox\$($identity.UserSid)"
+    if((Test-Path -LiteralPath "$labBase\$id") -or (Test-Path -LiteralPath "$($config.stateRoot)\jobs\$id") -or
+        [RdpTest.QueueStore]::DispatchEvidence("$inbox\$id") -or
+        (Get-ChildItem -LiteralPath $inbox -Filter "$id.*" -File -ErrorAction Stop|Select-Object -First 1) -or
+        (Test-Path -LiteralPath "$($config.registryRoot)\external.$id.permit.used") -or
+        (!$Ticket.SessionId -and (Test-Path -LiteralPath "$($config.registryRoot)\external.$id.permit"))){
+        throw 'ID already reserved by an existing dispatch, RDP decision or sandbox.'
+    }
+}
+function Assert-SandboxRequest($Ticket) {
+    Assert-Ticket $Ticket
+    if($Ticket.Channel -cne 'sandbox' -or $Ticket.SessionId -or $Ticket.Repeat -notin 1..10){throw 'Invalid sandbox ticket.'}
+    $bound=Resolve-RdpSuite $config $Ticket.Project $Ticket.Suite $identity.UserSid
+    if($bound.Snapshot -cne $Ticket.Snapshot){throw 'Registered snapshot changed.'}
+    Assert-LabSuite $bound
+    if($Ticket.VcRuntime){$null=Get-RdpLocalPath $Ticket.VcRuntime -Directory}
+    $null=Get-LabPackage
+}
+function Start-QueuePump {
+    # Called under the short admission lock. An empty pump releases its lock under the same lock.
+    $test=$store.TryPump()
+    if(!$test){return}
+    $test.Dispose()
+    $store.Wake($PSScriptRoot)
+}
+function Get-SandboxTicketView($Ticket,$Position) {
+    $view=[ordered]@{channel='sandbox';id=$Ticket.Id;state=$Ticket.State;position=$Position
+        project=$Ticket.Project;suite=$Ticket.Suite;snapshot=$Ticket.Snapshot;repeat=$Ticket.Repeat
+        queuedAt=$Ticket.QueuedAt;sequence=$Ticket.Sequence;reason=$Ticket.Reason}
+    if($Ticket.ClaimedAt){$view.claimedAt=$Ticket.ClaimedAt}
+    if($Ticket.Requested){$view.routing=Get-RouteView $Ticket}
+    if($Ticket.State -in 'completed','failed','cancelled'){
+        $view.result="$labBase\$($Ticket.Id)\result.json"
+        if(![IO.File]::Exists($view.result)){$view.result=$null}
+    }
+    [pscustomobject]$view
+}
+function Read-ChannelStatus([string]$Id) {
+    $gate=$store.Admission()
+    try{
+        $ticket=$store.Find($Id)
+        Assert-Ticket $ticket
+        if($ticket.Channel -eq 'sandbox'){
+            $position=[Array]::IndexOf([string[]]@($store.Pending()|ForEach-Object Id),$Id)+1
+            return Get-SandboxTicketView $ticket $position
+        }
+    }finally{$gate.Dispose()}
+    $reply=Read-RdpDispatch $ticket
+    if($ticket.Requested){$reply|Add-Member NoteProperty routing (Get-RouteView $ticket) -Force}
+    $reply
+}
+function Find-BoundReply($Ticket) {
+    $gate=$store.Admission()
+    try{$known=$store.Find($Ticket.Id)}finally{$gate.Dispose()}
+    if(!$known){return}
+    if(!(Test-SameRequest $Ticket $known)){throw 'ID already bound to another channel or test plan.'}
+    Read-ChannelStatus $Ticket.Id
+}
+function Submit-ChannelRequest($Ticket,[switch]$PlanOnly,[ValidateRange(0,600)][int]$BudgetWaitSeconds=0) {
+    # Resolve retries before polling capacity, inspecting manifests or touching single-use decisions.
+    $existing=Find-BoundReply $Ticket
+    if($existing){return $existing}
+    $plan=Resolve-ChannelPlan $Ticket
+    if($PlanOnly -or $plan.state -eq 'blocked'){
+        $existing=Find-BoundReply $Ticket
+        if($existing){return $existing}
+        return $plan
+    }
+    $start=$null
+    try{
+        if($Ticket.Channel -eq 'sandbox'){
+            Assert-SandboxRequest $Ticket
+        }else{
+            # Pin the chosen lane through native registration. Never park an expiring human decision.
+            try{$null=Assert-RdpLaneRequest $Ticket}catch{
+                # Another client may already have consumed this single-use decision.
+                $existing=Find-BoundReply $Ticket
+                if($existing){return $existing}
+                throw
+            }
+            $clock=[Diagnostics.Stopwatch]::StartNew()
+            $limit=$BudgetWaitSeconds*1000
+            while($true){
+                if(!$Ticket.BlockedAt -or $clock.ElapsedMilliseconds -lt $limit){
+                    $start=$store.TryStart()
+                    $block=if(!$start){'startBusy'}else{
+                        $plan.budget=Get-LaneBudget $Ticket (Get-HostSample) (Get-SandboxPeer (Get-SandboxHead))
+                        if(!$plan.budget.allowed){$plan.budget.reason}
+                    }
+                    if(!$block){
+                        if(!$Ticket.BlockedAt -or $clock.ElapsedMilliseconds -lt $limit){break}
+                        $block='budgetTimeout'
+                    }
+                }
+                if($start){$start.Dispose();$start=$null}
+                if(!$Ticket.BlockedAt){
+                    $Ticket.BlockedAt=[datetimeoffset]::UtcNow
+                    $Ticket.FirstBlock=$block
+                }
+                $existing=Find-BoundReply $Ticket
+                if($existing){return $existing}
+                $left=$limit-$clock.ElapsedMilliseconds
+                if($Ticket.SessionId -or $left -le 0){
+                    $plan.state='deferred'
+                    $plan.reason=$block
+                    $plan|Add-Member NoteProperty budgetWaitMs $clock.ElapsedMilliseconds
+                    return $plan
+                }
+                # No lock, reservation or native submission while sleeping. A fresh preflight
+                # inside Submit-RdpLaneRequest still verifies the original snapshot and grant.
+                Start-Sleep -Milliseconds ([math]::Min(3000L,$left))
+            }
+        }
+        $gate=$store.Admission()
+        try{
+            $known=$store.Find($Ticket.Id)
+            if($known){
+                if(!(Test-SameRequest $Ticket $known)){throw 'ID already bound to another channel or test plan.'}
+            }else{
+                Assert-AvailableId $Ticket
+                $Ticket.QueuedAt=[datetimeoffset]::UtcNow
+                $Ticket.Sequence=[RdpTest.QueueStore]::NextSequence($Ticket.QueuedAt, [long]($store.Pending()|Select-Object -Last 1).Sequence)
+                $Ticket.State='queued'
+                $store.Admit($Ticket)
+                if($Ticket.Channel -eq 'sandbox'){Start-QueuePump}
+            }
+        }finally{$gate.Dispose()}
+        if(!$known -and $Ticket.Channel -eq 'rdp'){
+            $reply=Read-RdpDispatch $Ticket -Submit
+            $reply|Add-Member NoteProperty routing (Get-RouteView $Ticket) -Force
+        }else{$reply=Read-ChannelStatus $Ticket.Id}
+        $reply|Add-Member NoteProperty budget $plan.budget -Force
+        $reply
+    }finally{if($start){$start.Dispose()}}
+}

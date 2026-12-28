@@ -1,0 +1,91 @@
+# v0.4 实验 · 在 RDP 旁运行断网 Windows 沙盒
+
+这个原型只解决一个问题。专用 RDP 正由人操作时，另一个普通权限 GUI 套件能否同时在本地完成？本机已用人工短码和 FrameRai 验证。[双通道队列原型](../queue/README.md)可以显式提交和等待沙盒任务。本文是单实例实验入口，不经过队列。两种方式都不安装服务，不改现有 MCP、Skill 或自动授权。
+
+## 运行一份已核对的快照
+
+在仓库根目录使用本机控制台的普通用户和 64 位 PowerShell 7.6+。要求已有 Windows Sandbox、64 位 .NET Framework 编译器、本机执行器和已登记的可信套件。当前只接受本机验证过的微软沙盒包 0.8.114.0。查看器版本不匹配、已有实例或可用内存不足时直接返回失败，不接管已有实例，也不会转到工作桌面。
+
+~~~powershell
+$pwsh = 'C:\Program Files\PowerShell\7\pwsh.exe'
+$lab = '.\prototypes\sandbox'
+& $pwsh -NoProfile -NonInteractive -File "$lab\Test-Lab.ps1"
+
+# 查看登记记录，核对套件与源快照后填写预期的完整摘要。不要自动信任最新的登记记录。
+Get-Content "$env:LOCALAPPDATA\RdpTestRunner\registry\framerai.json"
+$snapshot = '<已审核的 64 位小写十六进制摘要>'
+$crt = '<本机 x64\Microsoft.VC145.CRT 目录的绝对路径>'
+$id = [guid]::NewGuid().ToString('N')
+& $pwsh -NoProfile -NonInteractive -File "$lab\Invoke-SandboxLab.ps1" `
+    -Project framerai -Suite dropdowns -Snapshot $snapshot -LabId $id -VcRuntime $crt -Repeat 3
+if ($LASTEXITCODE) { throw "核对 .deps\sandbox040\$id\result.json" }
+& "$lab\fixtures\Confirm-Dropdowns.ps1" -Directory ".deps\sandbox040\$id" -Snapshot $snapshot
+~~~
+
+- 通用入口读取项目清单，要求普通权限、无交互、无高负载程序声明的 `asInvoker` EXE。只引用快照内资源及 `{output}`，宿主机上的工具、盘符和环境不会自动带入。所有依赖都随快照提供时可省略 `-VcRuntime`。本次 FrameRai 另带 5 个经过微软签名检查的 VC++ DLL，哈希单列在回执中。
+- 新实例默认 2048 MiB，可用 `-MemoryMiB` 指定 2048 至 4096。可用物理内存须比配置值至少多 1536 MiB。`-Repeat` 取 1 至 10，同一来宾顺序执行，复用副本，工作目录和缓存可能保留。每次独立 ID 和输出，首个失败停止。单次上限取套件时限与 180 秒的较小值，宿主轮询另有 420 秒上限，启动和回收操作另计。
+- `.deps\sandbox040\<id>` 中的 `ready.json` 记录检查结果，`result.json` 记录各次耗时、退出码和回收状态。`output` 留存来宾回执和产物。`stopVerified` 表示已确认本次实例消失、查看器退出。`inputRemoved` 只指暂存输入已清除。执行器通过不代替项目断言。
+- `-WaitForStart` 用于协调并发验证。看到 `ready.json` 后，75 秒内在同目录创建空文件 `start`。运行期间在该目录创建 `cancel` 可请求取消。请让执行器完成回收再核对结果。
+
+### 临时诊断 Qt 快捷键
+
+单实例入口可在固定合成输入的 Qt 测试上显式加 `-TraceQtShortcuts`。只改变来宾测试进程的 Qt 日志规则和消息格式，按约 10 毫秒间隔观察来宾前台窗口归属及窗口类，最多记录 96 次变化。不会采集工作桌面或 RDP 窗口。Qt 可能在日志中写入测试键值，只用于无敏感输入的用例。诊断默认关闭，额外日志和采样可能改变时序。
+
+核对 `output/<子任务 ID>.foreground.json` 和 Qt 日志。对于 dropdowns，先看是否到达最后一次 Esc，再看窗口快捷键的 ExactMatch 和 dispatchEvent。成功派发不保证工具状态改变，仍以原断言和产物为准。
+
+### 反向启动与断线演练
+
+`-Step` 只用于把连续测试对齐到外部事件。首项按原计划开始，从第 2 项起等待宿主目录的 `continue-2` 至 `continue-N`。每次至多 180 秒，原实验总预算 420 秒保持不变。它不写入来宾派发文件，重复观察同一事件不增加任务。未传该参数时自动连续执行。
+
+1. 用 `fixtures/New-DisconnectCheck.ps1` 生成临时的 `sandbox-disconnect/observe`，按现有执行器流程登记和预检。先向用户确认专用的手动 RDP、断开时机和重连安排，保存两个新 ID。仅授权这个 RDP 请求，先不提交。
+2. 启动 `fixtures/Watch-Disconnect.ps1 -LabId $id -JobId $rdpJobId -SessionId $session`，使用同一实验 ID 和 `-Repeat 10 -Step` 运行断网沙盒。首个用例的完成回执落盘后，才提交已授权的 RDP 观察任务。观察器只读本机 WTS 与原 RDP 回执，只在宿主实验目录写采样与放行标记，不操作连接。
+3. 看到 RDP 窗口心跳后让它与第 2 至 4 项重叠，再请用户仅断开连接，保留登录。第 5 至 7 项在同账号同登录的断开状态下放行。第 7 项完成后请用户重新连接。只有重新核实原登录和活动 RDP 协议后才放行最后 3 项。
+4. 核对原 RDP 最终状态和中断原因。断线用例可能被执行器主动终止，不能按成功任务统计。即使用户重连，也不自动重发或转移到沙盒。重新测试 RDP 需新的专用会话授权。
+5. 用同一份时间线核实任务顺序、断开期间的执行情况和重连身份。默认第 7 项为断线期间的最后一项。如果安排第 8 项也在断线期间完成，在观察器和核验器上同时使用 `-LastOfflineStep 8`。实际状态与计划不符时核验会失败。
+
+~~~powershell
+& "$lab\fixtures\Confirm-Disconnect.ps1" -Directory ".deps\sandbox040\$id" `
+    -Snapshot $snapshot -JobId $rdpJobId -ManualSnapshot $manualSnapshot -LastOfflineStep 8
+~~~
+
+## 中断后按原 ID 恢复
+
+宿主在创建实例前启动一个普通权限的临时监视进程 `LabWatch.exe`。只监测本次启动的 PowerShell 进程句柄和终态文件，等候上限 12 分钟。调度器异常退出且没有终态时，监视器只启动一次下面的恢复命令。它不触碰 RDP，不是常驻服务。请用示例中的标准安装路径和独立 `pwsh -File` 进程运行。自动恢复使用默认执行器安装目录，脚本自定义安装目录时应另行核对。
+
+~~~powershell
+& $pwsh -NoProfile -NonInteractive -File "$lab\Invoke-SandboxLab.ps1" -Recover -LabId $id
+~~~
+
+- `$id` 是原沙盒实验 ID。自动接管期间无需手动再调。监视器也中断时，先查看原目录的 `checkpoint.json`、`watch.err` 和 `result.json`。原调度器仍持锁会拒绝接管。已有终态时原样读取，不启动沙盒、不重新派发。取消时先在原目录创建 `cancel`，已中断才调用恢复入口。
+- 接管先核对控制台、账号、已登记快照、暂存输入、实例 ID、原查看器路径、进程创建时间和私有桌面。沙盒还要从原只读映射读取新的随机值，并通过输出目录回写同一来宾启动标识。停止前再次验证。只把本次任务的两个子目录映射给沙盒，宿主检查点和监视程序在映射之外。
+- 宿主先原子记录派发意图，再写开始信号。来宾在启动每个任务前以独占新建方式写入 `*.accepted.json`。恢复只等已发任务原来的回执，继续尚未派发的部分。已有意图但信号对不上时停止本轮。缺失回执不会触发重跑，超时也不会自动延长原实验预算。
+- 若实例刚创建但还未保存查看器身份、实例被替换、原查看器丢失、来宾不再回应或状态损坏，可能需要人工核对。不能确认归属就保留实例。来宾结束后最多继续回应约 10 分钟。锁屏、整机重启、监视器或恢复进程再次被中断均不保证自动回收。请勿用新 ID 代替恢复，也不要仅依据 `wsb list --raw` 中的 ID 结束实例。
+
+### 中断演练
+
+仅在沙盒空闲并已核对快照后运行。下列命令启动默认 2 GiB 沙盒，使用本次创建的调度器句柄中断该进程，保留检查点。`BeforeReady` 和 `BeforeStart` 验证取消后零派发，后者还验证并发领取只有一个成功。`Running` 要求恢复第一个用例的原进程，完成 3 次下拉框测试。每轮结束后再次读取终态并检查结果文件未被改写。
+
+~~~powershell
+& $pwsh -NoProfile -NonInteractive -File "$lab\fixtures\Test-Interrupted.ps1" `
+    -Stage Running -Snapshot $snapshot -VcRuntime $crt
+~~~
+
+## 隔离与边界
+
+1. [wsb](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-cli) 按新 GUID 启动实例。[配置](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file)禁用网络、虚拟 GPU、剪贴板、麦克风、摄像头和打印机。宿主只映射本次只读输入和单独可写输出，不映射仓库、用户目录或注册快照目录。来宾再次检查是否有启用的非回环网络接口。
+2. 用 [CreateDesktopW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-createdesktopw) 创建宿主私有桌面，仅把 `WindowsSandboxRemoteSession.exe --id` 查看器放在那里。此查看器入口依赖实测版本。轮询核实窗口归属并检查输入桌面，确认后才发放运行 ID。没有切换桌面或发送宿主输入的步骤。真正的 GUI 用例运行在沙盒内部自己的 Default 桌面。
+3. 本机沙盒默认登录账号具备管理员权限。来宾引导程序先[创建受限令牌](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-createrestrictedtoken)，禁用管理员组及额外特权，降到中完整性。只调整该令牌新建对象的默认 ACL，让来宾用户和 SYSTEM 可访问，避免 ffprobe 等子进程初始化失败。通过检查后再复制套件，使用已有的 JobProcess 管理进程树。宿主账号及其权限不变。
+4. 只运行已审核、不会发声的套件。SDL 使用 dummy 音频驱动，禁用麦克风并不能保证任意程序静音。输出映射允许写入且未做磁盘配额，来宾能写回回执。通用入口不验证所有产物的业务语义，也不能将测试回执当作对不可信程序的证明。暂不支持联网、脚本、UAC、依赖真实显卡或物理输入的任务。
+
+## 重现并发验证
+
+`fixtures\New-ManualCheck.ps1 -Destination <新的绝对路径>` 生成临时套件 `sandbox-manual/confirm`。按现有执行器流程登记，仅向本人确认过的可见专用 RDP 提交该交互任务。不要在宿主直接打开样例。短码输入框只收四位数字，在该控件禁用输入法，避免输入法启动的辅助进程拖延任务退出。只记录状态和时间，不保存短码。确认后保留约 30 秒进度记录，窗口自行关闭。沙盒预热后启动连续测试，人在 RDP 输入短码并点击确认。结束后运行下列核验。
+
+~~~powershell
+& "$lab\fixtures\Confirm-Overlap.ps1" -Directory ".deps\sandbox040\$id" `
+    -Snapshot $snapshot -JobId $rdpJobId -ManualSnapshot $manualSnapshot
+~~~
+
+核验要求每个沙盒用例的宿主回执时间段内至少有两次 RDP 窗口进度记录，且确认点击恰好落在其中一个时间段内。FrameRai 的 11 个控件、5 种状态、对比度、Qt 日志和两张 PNG 仅在 `fixtures` 中校验。
+
+可选采样器 `Measure-Lab.ps1 -Directory <独立空目录> -Seconds 120 -IntervalMs 500 [-RdpSessionId <会话号>]` 单独运行。看到 `meter.ready` 后向 `meter.phase` 写阶段名，创建 `meter.stop` 可提前结束。`meter.csv` 和 `meter.json` 包含整机负载与分组工作集，其中 `watcherMiB` 仅统计临时监视器，不含恢复时的 PowerShell。虚拟机计数可能包括其他 VM，工作集有共享页，不能累加当成净占用。采样器本身也消耗资源。

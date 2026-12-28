@@ -1,0 +1,154 @@
+using System;
+using System.IO;
+using System.Text.Json;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Threading;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace SandboxLab {
+    public sealed class Ticket {
+        public string Id {get;set;}
+        public string Channel {get;set;}
+        public string Requested {get;set;}
+        public bool Portable {get;set;}
+        public bool RequiresHost {get;set;}
+        public string Network {get;set;}
+        public string Load {get;set;}
+        public int PeakMiB {get;set;}
+        public string EffectiveLoad {get;set;}
+        public string RouteReason {get;set;}
+        public string Project {get;set;}
+        public string Suite {get;set;}
+        public string Snapshot {get;set;}
+        public int SessionId {get;set;}
+        public int Repeat {get;set;}
+        public string VcRuntime {get;set;}
+        public int Origin {get;set;}
+        public string Intent {get;set;}
+        public long Sequence {get;set;}
+        public DateTimeOffset QueuedAt {get;set;}
+        public string State {get;set;}
+        public string Reason {get;set;}
+        public DateTimeOffset? ClaimedAt {get;set;}
+        public DateTimeOffset? BlockedAt {get;set;}
+        public string FirstBlock {get;set;}
+        public bool Matches(Ticket other) {
+            return other!=null && other.Id==Id && other.Channel==Channel && other.Intent==Intent &&
+                other.Project==Project && other.Suite==Suite && other.Snapshot==Snapshot &&
+                other.Origin==Origin && other.SessionId==SessionId && other.Repeat==Repeat && other.VcRuntime==VcRuntime;
+        }
+    }
+
+    // One short admission lock across channels. Never hold it while running a lab or invoking RDP.
+    // Pending -> archive is a same-volume rename. Queue reads never enumerate history.
+    public sealed class LaneStore {
+        readonly string root;
+        const string pending="pending", history="history";
+        static void Plain(string path) {
+            if ((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
+                throw new IOException("Unexpected link in queue storage.");
+        }
+        public LaneStore(string parent,string sid) {
+            if (String.IsNullOrEmpty(sid) || sid!=Path.GetFileName(sid) || !sid.StartsWith("S-1-"))
+                throw new ArgumentException("Expected a local SID.");
+            root=Path.Combine(parent,"queue",sid);
+            foreach(var dir in new[]{parent,Path.Combine(parent,"queue"),root,Path.Combine(root,pending),Path.Combine(root,history)}) {
+                Directory.CreateDirectory(dir);
+                Plain(dir);
+            }
+        }
+        string PathFor(string folder,string id) {
+            Guid value;
+            if(!Guid.TryParseExact(id,"N",out value) || id!=value.ToString("N") || value==Guid.Empty)
+                throw new ArgumentException("Invalid request ID.");
+            return Path.Combine(root,folder,id+".json");
+        }
+        FileStream TryLock(string name) {
+            string path=Path.Combine(root,name+".lock");
+            if(File.Exists(path)) Plain(path);
+            try {return File.Open(path,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}
+            catch(IOException e) when ((e.HResult & 65535)==32) {return null;}
+        }
+        public FileStream Admission() {
+            var time=Stopwatch.StartNew();
+            do {
+                var handle=TryLock("admit");
+                if(handle!=null) return handle;
+                Thread.Sleep(25);
+            }while(time.ElapsedMilliseconds<5000);
+            throw new TimeoutException("Queue admission busy.");
+        }
+        // Separate from admission: queue reads must not wait for a native RDP submission.
+        public FileStream TryStart() {return TryLock("start");}
+        public FileStream TryPump() {return TryLock("pump");}
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct Startup {
+            public int Size;
+            public IntPtr Reserved,Desktop,Title;
+            public int X,Y,Width,Height,Columns,Rows,Color,Flags;
+            public short Show,ReservedSize;
+            public IntPtr ReservedData,Input,Output,Error;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Created {public IntPtr Process,Thread; public uint Pid,Tid;}
+        [DllImport("kernel32",CharSet=CharSet.Unicode,SetLastError=true)]
+        static extern bool CreateProcess(string application,StringBuilder command,IntPtr pa,IntPtr ta,bool inherit,
+            uint flags,IntPtr env,string cwd,ref Startup startup,out Created child);
+        [DllImport("kernel32")] static extern bool CloseHandle(IntPtr handle);
+        public void Wake(string scriptDirectory) {
+            // Do not pass the submitter's redirected output, admission lock or other handles to the pump.
+            // An inherited pipe delays EOF in PowerShell and MCP until the entire queue has drained.
+            string shell=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),@"PowerShell\7\pwsh.exe");
+            string entry=Path.Combine(Path.GetFullPath(scriptDirectory),"SandboxPump.ps1");
+            Plain(entry);
+            var command=new StringBuilder("\""+shell+"\" -NoProfile -NonInteractive -File \""+entry+"\"");
+            var start=new Startup {Size=Marshal.SizeOf<Startup>()};
+            Created child;
+            if (!CreateProcess(shell,command,IntPtr.Zero,IntPtr.Zero,false,0x08000000,IntPtr.Zero,
+                    Path.GetDirectoryName(entry),ref start,out child))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            CloseHandle(child.Thread);
+            CloseHandle(child.Process);
+        }
+        Ticket ReadFrom(string area,string id) {
+            string path=PathFor(area,id);
+            if(!File.Exists(path)) return null;
+            Plain(path);
+            if(new FileInfo(path).Length>32768) throw new IOException("Oversize ticket.");
+            var t=JsonSerializer.Deserialize<Ticket>(File.ReadAllBytes(path));
+            if(t==null || t.Id!=id || (t.Channel!="sandbox" && t.Channel!="rdp") ||
+               t.Sequence<=0 || t.Origin<=0 || (area==pending && t.Channel!="sandbox"))
+                throw new IOException("Invalid ticket.");
+            return t;
+        }
+        public Ticket Find(string id) {return ReadFrom(pending,id) ?? ReadFrom(history,id);}
+        public Ticket[] Pending() {
+            return Directory.EnumerateFiles(Path.Combine(root,pending),"*.json")
+              .Select(path=>ReadFrom(pending,Path.GetFileNameWithoutExtension(path)))
+              .OrderBy(t=>t.Sequence).ThenBy(t=>t.Id,StringComparer.Ordinal).ToArray();
+        }
+        void Write(string area,Ticket t,bool replace) {
+            var dest=PathFor(area,t.Id);
+            var temp=Path.Combine(root,Guid.NewGuid().ToString("N")+".tmp");
+            using(var f=File.Open(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+                f.Write(JsonSerializer.SerializeToUtf8Bytes(t));
+                f.Flush(true);
+            }
+            File.Move(temp,dest,replace);
+        }
+        public void Admit(Ticket t) {
+            if(Find(t.Id)!=null) throw new InvalidOperationException("Request ID already bound.");
+            Write(t.Channel=="sandbox"?pending:history,t,false);
+        }
+        public void SetHead(Ticket t,bool retire) {
+            var head=Pending().FirstOrDefault();
+            if(!t.Matches(head) || t.Sequence!=head.Sequence) throw new InvalidOperationException("Not the queue head.");
+            Write(pending,t,true);
+            if(retire) File.Move(PathFor(pending,t.Id),PathFor(history,t.Id));
+        }
+    }
+}
