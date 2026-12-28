@@ -192,6 +192,15 @@ $impact=Convert-LoginImpact $data $anchor 1 $items
 Require ($impact.sessionId -eq 6 -and $impact.finished -and $impact.limited -and $impact.changes.Count -eq 1 -and
     $impact.changes[0].name -ceq 'example.exe' -and $impact.changes[0].kind -ceq 'replaced' -and
     ($impact | ConvertTo-Json -Depth 6) -notmatch 'ownerKey|nameKey|Sensitive|token|logonFileTime') 'Unfiltered login evidence'
+$reconnected=$anchor.Clone()
+$reconnected.recoveries=1; $reconnected.loginOwnerKey=Get-StartupNameKey $anchor.token
+$reconnected.token='c'*32
+Require ((Convert-LoginImpact $data $reconnected 1 $items).changes.Count -eq 1) 'Reconnection lost original login diagnostics.'
+$reconnected.loginOwnerKey='bad'
+$invalid=$false
+try { $null=Convert-LoginImpact $data $reconnected 1 $items } catch { $invalid=$true }
+Require $invalid 'Reconnection accepted unbound sample.'
+'PASS a reconnected viewer can read only the original login sample'
 Require ($null -eq (Convert-LoginImpact @{} $anchor 1 $items)) 'Old sample implies no interference'
 'PASS last managed login changes filtered by image without disclosing other names or identity'
 foreach ($case in 'origin','token','array','time','session','kind','offset','finished','count','hash') {

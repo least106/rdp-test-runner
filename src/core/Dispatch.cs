@@ -11,6 +11,7 @@ namespace RdpTest {
     public sealed class DispatchTiming {
         public string pumpAt, headAt, validationAt;
         public int taskBusyChecks, sharedLockBusyChecks;
+        public bool coordinatorRecovered;
         public long gateWaitMs, scanMs, availabilityMs, sessionMs, snapshotMs, requirementsMs, approvalMs, publishMs;
     }
 
@@ -46,7 +47,8 @@ namespace RdpTest {
             if (!QueueStore.ValidId(Id)) throw new InvalidDataException("Invalid dispatch ID.");
             var prefix = Path.Combine(inbox, Id);
             if (File.Exists(prefix + ".cancel")) throw new OperationCanceledException("Cancelled before dispatch.");
-            if (File.Exists(prefix + ".json")) throw new InvalidOperationException("Request already dispatched.");
+            if (QueueStore.DispatchEvidence(prefix) || File.Exists(prefix + ".queue-end.json"))
+                throw new InvalidOperationException("Request already dispatched or closed.");
             persist(DateTimeOffset.UtcNow.ToString("o"));
             if (!File.Exists(prefix + ".json")) throw new IOException("Request not persisted.");
             var receipt = new DispatchReceipt { time = DateTimeOffset.UtcNow.ToString("o") };

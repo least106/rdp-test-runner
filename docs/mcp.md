@@ -77,6 +77,12 @@ approval_mode = "prompt"
 - `approvalRequired` 表示缺少授权。停止提交，核对权限。
 - `isError=false` 只说明工具成功返回结果。测试通过需 `state=passed` 且 `exitCode=0`。`rdp_submit` 提交的任务还要核对 `managed=true` 和 `autoApproved=true`，按原 ID [核对本机结果](usage.md#查询结果)及用例产物。
 
+### 客户端中断后
+
+先用原 `requestId` 查 `rdp_status`。等待超时或断开 MCP 不会取消任务。仅当排队中的普通受管单项返回 `recoveryPending=true`，才可原样调用 `rdp_submit`，保留 ID、项目、用例和所有可选参数。下一次正常调度也能接管。查询本身不启动进程。
+
+接管保留原排位和超时，只允许一次，重新检查登录、请求、快照和原授权。成功接管可见 `coordinatorRecovered=true`。已经派发或结果不明时只查原 ID。分组、交互、外部 RDP 和本机前台任务不自动接管。
+
 ## 跨项目对照
 
 普通 PowerShell 测试必须先完成[脚本快照审核](security.md#审核-powershell-脚本)。确认 `rdp_inspect` 返回 `autoApproval.approved=true` 和 `scope=scriptSnapshot`。脚本的执行级别仍显示 `unknown`。无权运行时，先检查授权和依赖，不能改成无审批提交。

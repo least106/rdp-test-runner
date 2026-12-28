@@ -341,6 +341,10 @@ function Get-RdpLiveHost([string]$Path,$Record) {
     if ($null -ne $Record.logonFileTime) {
         try {
             if ($Record.logonFileTime -le 0 -or (Get-RdpChildLogonStamp $Record.session) -ne $Record.logonFileTime) { return }
+            if ($Record.connectionFileTime -gt 0) {
+                $link=[RdpTest.ChildSession]::Link($Record.session)
+                if ($link.State -ne 0 -or $link.Connected -ne $Record.connectionFileTime -or $link.Logon -ne $Record.logonFileTime) { return }
+            }
         } catch { return }
     }
     $Record
@@ -472,6 +476,42 @@ function Get-RdpReleasedDesktopCheck($Record,$Child,[int]$Origin) {
     $check
 }
 
+# A recorded login alone is insufficient. A manual client can reconnect
+# and disconnect the very same session without changing its logon time.
+# A disconnected child can report protocol 0. Only an active protocol-2
+# session can be claimed or dispatched to, before or after reconnection.
+function Test-RdpReconnectEvidence($Record,$Identity,$Row,$OriginLogon,$Link) {
+    if (!$Record -or $Record.state -cnotin 'ready','error' -or $Record.releaseFailed -or
+        $null -ne $Record.releaseRequestedUtc -or $Record.shell -cne 'system' -or
+        $Record.token -isnot [string] -or $Record.token -cnotmatch '\A[0-9a-f]{32}\z' -or $Record.token -eq ('0'*32) -or
+        $Record.loginOwnerKey -isnot [string] -or $Record.loginOwnerKey -cnotmatch '\A[A-Za-z0-9+/]{43}=\z' -or
+        $Identity.Elevated -or $Identity.Session -le 0 -or $Record.origin -ne $Identity.Session -or
+        $Record.session -eq $Identity.Session -or $Record.session -ne $Row.Id -or $Row.Error -or
+        $Row.State -ne 4 -or !(Test-IsolatedInteger $Row.Protocol) -or $Row.Protocol -notin 0,2 -or !$Row.UserSid -or $Row.UserSid -ne $Identity.UserSid -or
+        $Record.originLogon -ne $OriginLogon -or !$Link) { return $false }
+    foreach ($number in $Record.origin,$Record.originLogon,$Record.session,$Record.connectionFileTime,
+        $Record.logonFileTime,$Record.viewerPid) {
+        if (!(Test-IsolatedInteger $number) -or $number -le 0) { return $false }
+    }
+    $Link.MatchesDisconnect($Record.logonFileTime,$Record.connectionFileTime)
+}
+
+function Test-RdpReconnect($Config,$Identity,$Record,$Child) {
+    if (!$Record -or !$Child.enabled -or $Child.reserved -or $Child.id -le 0 -or $Child.id -ne $Record.session -or
+        $Record.origin -ne $Identity.Session -or $Record.state -cnotin 'ready','error') { return $false }
+    try {
+        if (!(Test-RdpAutoOrigin $Config $Identity) -or (Test-RdpHostSignal $Record)) { return $false }
+        $row=@(Get-IsolatedTestSessions | Where-Object Id -eq $Child.id)
+        if ($row.Count -ne 1 -or $row[0].State -ne 4) { return $false }
+        if (!(Test-RdpReconnectEvidence $Record $Identity $row[0] (Get-RdpLogonTime $Identity.Session) ([RdpTest.ChildSession]::Link($Child.id)))) { return $false }
+        try {
+            $viewer=[Diagnostics.Process]::GetProcessById($Record.viewerPid)
+            $viewer.Dispose()
+            return $false
+        } catch [ArgumentException] { return $true }
+    } catch { return $false }
+}
+
 function Get-RdpDesktopInfo($Config, $Identity) {
     $child = Get-RdpChildSnapshot
     $enabled = $child.enabled
@@ -482,6 +522,7 @@ function Get-RdpDesktopInfo($Config, $Identity) {
     $release = Get-RdpReleaseStatus $record $child
     $reserved = $child.reserved
     $owned = $null -ne $live -and $id -gt 0 -and $live.session -eq $id -and $Config.targetSid -eq $Identity.UserSid
+    $reconnect = !$live -and (Test-RdpReconnect $Config $Identity $record $child)
     $vacant = $enabled -and ($id -eq -1 -or $reserved) -and !$live -and
         $release.state -notin 'pending','unknown' -and (Test-RdpAutoOrigin $Config $Identity)
     $conflicts = @(if ($vacant) { Get-RdpLogonConflicts $Identity | Sort-Object -Unique })
@@ -492,6 +533,7 @@ function Get-RdpDesktopInfo($Config, $Identity) {
     catch { $idleError = $_.Exception.GetBaseException().Message }
     $cleanup = if ($release.state -ceq 'released') { Get-RdpReleasedDesktopCheck $record $child $Identity.Session }
     $lifecycle = if ($owned) { 'managed' }
+        elseif ($reconnect) { 'disconnected' }
         elseif ($release.state -ceq 'pending' -and ($id -le 0 -or $reserved -or $id -eq $record.session)) { 'releasing' }
         elseif ($id -gt 0 -and !$reserved -and $release.state -cne 'unknown' -and $cleanup.sessionMissing -ne $false) { 'external' }
         elseif ($cleanup.verified) { 'released' }
@@ -499,7 +541,8 @@ function Get-RdpDesktopInfo($Config, $Identity) {
         elseif (!$record) { 'idle' }
         else { 'unknown' }
     [pscustomobject]@{enabled=$enabled; originSessionId=$Identity.Session; childSessionId=$id; reserved=$reserved; managed=$owned
-        lifecycle=$lifecycle; cleanup=$cleanup
+        lifecycle=$lifecycle; cleanup=$cleanup; canReconnect=$reconnect
+        recoveries=$(if ($owned -or $reconnect) { [int]$record.recoveries })
         viewerPid=$(if ($owned) { $live.viewerPid } else { $null }); shell=$(if ($owned) { $live.shell } else { $null })
         idleSeconds=$(if ($owned) { $live.idleSeconds } else { $null }); logonConflicts=$conflicts
         configuredIdleSeconds=$configured; idleConfigError=$idleError; release=$release
@@ -507,12 +550,20 @@ function Get-RdpDesktopInfo($Config, $Identity) {
         canCreate=($vacant -and !$conflicts.Count -and !$idleError)}
 }
 
-function Start-RdpPrivateViewer($Config, $Identity, [switch]$Check, [string]$CheckRoot) {
+function Start-RdpPrivateViewer($Config, $Identity, [switch]$Check, [string]$CheckRoot, [int]$RestoreSession=0) {
     Initialize-RdpHost
     $nonce = [guid]::NewGuid().ToString('N')
     $path = if ($Check) { Join-Path ([IO.Path]::GetTempPath()) "$nonce.check" } else { Get-RdpHostPath $Config $Identity }
     $binaryRoot = if ($Check -and $CheckRoot) { $CheckRoot } else { $PSScriptRoot }
-    $process = [RdpTest.PrivateViewer]::new($binaryRoot, $nonce, $Check.IsPresent)
+    if ($RestoreSession) {
+        $previous=Read-RdpHostReceipt $path
+        if ($Check -or $previous.session -ne $RestoreSession -or
+            !(Test-RdpReconnect $Config $Identity $previous (Get-RdpChildSnapshot)) -or
+            (Test-RdpTaskBusy (Get-RdpTask $Config))) {
+            throw 'Managed connection changed or worker busy. No recovery attempted.'
+        }
+        $process=[RdpTest.PrivateViewer]::new($binaryRoot,$nonce,$false,$previous.token)
+    } else { $process = [RdpTest.PrivateViewer]::new($binaryRoot, $nonce, $Check.IsPresent) }
     try {
         $timer = [Diagnostics.Stopwatch]::StartNew()
         while ($timer.Elapsed.TotalSeconds -lt 45) {
@@ -524,10 +575,16 @@ function Start-RdpPrivateViewer($Config, $Identity, [switch]$Check, [string]$Che
                     if ($Check -and $state.state -ceq 'checked' -and $ended) { return $state }
                     if (!$Check -and $state.state -ceq 'ready' -and !$ended) {
                         $live = Get-RdpLiveHost $path
-                        if ($live -and $live.token -ceq $nonce) { return $live }
+                        if ($live -and $live.token -ceq $nonce) {
+                            if ($RestoreSession -and ($live.session -ne $previous.session -or
+                                $live.logonFileTime -ne $previous.logonFileTime -or $live.connectionFileTime -le $previous.connectionFileTime -or
+                                $live.recoveries -ne (1+$previous.recoveries))) { throw 'Restored desktop binding changed.' }
+                            return $live
+                        }
                     }
                 }
             }
+            if ($ended -and $RestoreSession) { throw 'Could not verify original child connection. No fallback login or logoff requested.' }
             if ($ended) { throw 'Private viewer exited before connection. Check the Windows .NET Framework and RDP control.' }
             Start-Sleep -Milliseconds 150
         }
@@ -568,21 +625,23 @@ function Resolve-RdpSubmissionTarget($Config,$Identity,$Selection,$ExistingOnly,
             throw "New login blocked to protect the console. Potential startup conflicts: $($info.logonConflicts -join ', '). Use a dedicated existing test desktop."
         }
         if ($info.idleConfigError) { throw $info.idleConfigError }
-        if (!$info.canCreate) {
+        if (!$info.canCreate -and !$info.canReconnect) {
             if ($info.release.state -in 'pending','unknown') { throw 'Windows logoff is not confirmed. Check desktop before submitting again.' }
             throw "No safe automatic desktop (enabled=$($info.enabled), child=$($info.childSessionId)). Use an active independent RDP or check child-session support and the console identity."
         }
         if ($Config.stateRoot -and [IO.File]::Exists((Join-Path $Config.stateRoot "inbox\$($Identity.UserSid)\queue.pause.json"))) {
             throw 'Queue paused. Resume the queue before creating a new test desktop.'
         }
+        $restore=@{}
+        if ($info.canReconnect) { $restore.RestoreSession=$info.childSessionId }
         if ($Lease) {
             $connection=@{}
-            $Lease.DuringConnection({ $connection.host=Start-RdpPrivateViewer $Config $Identity })
+            $Lease.DuringConnection({ $connection.host=Start-RdpPrivateViewer $Config $Identity @restore })
             $made=$connection.host
             if (!$made -or $made.session -le 0) { throw 'No desktop after connection.' }
         } else {
             # Older callers already hold both locks and pass no lease.
-            $made=Start-RdpPrivateViewer $Config $Identity
+            $made=Start-RdpPrivateViewer $Config $Identity @restore
         }
         $Selection.SessionId = $made.session
         $Selection.ConsoleSessionId = Get-IsolatedConsoleSessionId

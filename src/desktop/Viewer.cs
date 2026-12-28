@@ -122,6 +122,7 @@ SOFTWARE.
         static readonly Guid EventInterface = new Guid("336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6");
         int ownedId;
         long ownedLogon, earliest;
+        internal long OwnedConnection { get; private set; }
         internal bool? PersistentCacheBefore { get; private set; }
         internal bool? PersistentCache { get; private set; }
         internal bool? FrameBufferRequested { get; private set; }
@@ -228,15 +229,22 @@ SOFTWARE.
                 throw new InvalidOperationException("Local child mode unavailable.");
         }
         public void ConnectChild(int vacant) {
+            ConnectChecked(delegate {
+                if (!ChildSession.Enabled() || ChildSession.Id()!=vacant || (vacant!=-1 && !ChildSession.Reserved(vacant)))
+                    throw new InvalidOperationException("Child sessions are disabled or already occupied.");
+            });
+        }
+        internal void ConnectChecked(Action validate) {
             CheckMode();
-            if (!ChildSession.Enabled() || ChildSession.Id() != vacant || (vacant != -1 && !ChildSession.Reserved(vacant)) || earliest != 0)
-                throw new InvalidOperationException("Child sessions are disabled or already occupied.");
+            if (earliest!=0) throw new InvalidOperationException("Connection attempt already made.");
+            validate();
             ChildLogin.Apply(client, delegate(string domain, string user) {
                 Set(client, "Domain", domain);
                 Set(client, "UserName", user);
                 CheckMode();
             });
             CheckMode();
+            validate();
             earliest = DateTime.UtcNow.ToFileTimeUtc();
             Call("Connect");
         }
@@ -248,17 +256,29 @@ SOFTWARE.
             return Failure == null && LoggedIn && id > 0 && id == ChildSession.Id() && Convert.ToInt32(Get(client, "Connected")) == 1;
         }
         public long Claim(int id) {
-            long logon = ChildSession.Logon(id);
+            var link = ChildSession.Link(id);
+            long logon = link.Logon;
             if (ownedId != 0 || earliest == 0 || logon < earliest || !Live(id))
                 throw new InvalidOperationException("Cannot prove ownership of this login.");
             ownedId = id;
             ownedLogon = logon;
+            OwnedConnection = link.Connected;
             return ownedLogon;
+        }
+        internal long ClaimRestored(int id,long expected,long previous) {
+            var link=ChildSession.Link(id);
+            if (ownedId!=0 || earliest==0 || expected<=0 || previous<=0 || link.Logon!=expected ||
+                link.State!=0 || link.Connected<=previous || !Live(id))
+                throw new InvalidOperationException("Original login not confirmed. No logoff requested.");
+            ownedId=id;
+            ownedLogon=expected;
+            OwnedConnection=link.Connected;
+            return link.Connected;
         }
         public void ReleaseChild() {
             Pump();
             if (!Live(ownedId)) throw new InvalidOperationException("Lost the managed connection.");
-            ChildSession.End(ownedId, ownedLogon);
+            ChildSession.End(ownedId, ownedLogon, OwnedConnection);
         }
         protected override void Dispose(bool disposing) {
             try {

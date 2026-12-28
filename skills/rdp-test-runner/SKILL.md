@@ -7,7 +7,7 @@ description: "在 Windows 后台排队运行 GUI 测试，隔离工作桌面的�
 
 只从用户的工作会话调度。用本 Skill 目录中的 `scripts/Invoke-RdpTest.ps1`，下文以 `$entry` 表示它的绝对路径。保留项目的静音设置。默认禁止在工作桌面启动测试、点击、切换焦点或播放声音。用户明确要求本次直接在主桌面运行时，仅可按下方专用入口核对。
 
-如果已配置本地 MCP，可用 `rdp_projects`、`rdp_inspect` 和 `rdp_queue` 查看项目、权限和排位。仅在已明确要求测试、`recommendedMode=auto` 且 `autoApproval.approved=true` 时用 `rdp_submit` 提交。先保存新生成的 32 位小写十六进制 `requestId`。用同一 ID 调用 `rdp_status` 或 `rdp_wait`，收到 `waitExpired` 继续等待原任务。中断后先查原 ID，不自动换 ID、切换入口或放宽授权。仅经用户明确同意后用 `rdp_cancel` 取消指定任务。MCP 返回精简回执，终态和产物仍按下文核对。外部会话按下节单独核对。授权和退出流程使用本机入口。
+如果已配置本地 MCP，可用 `rdp_projects`、`rdp_inspect` 和 `rdp_queue` 查看项目、权限和排位。仅在已明确要求测试、`recommendedMode=auto` 且 `autoApproval.approved=true` 时用 `rdp_submit` 提交。先保存新生成的 32 位小写十六进制 `requestId`。用同一 ID 调用 `rdp_status` 或 `rdp_wait`，收到 `waitExpired` 继续等待原任务。中断后先查原 ID，不自动换 ID、切换入口或放宽授权。仅当原普通受管单项仍排队且 `recoveryPending=true`，才用原 ID 和完全相同参数再调一次 `rdp_submit`。`coordinatorRecovered=true` 表示已接管。其余情况只查询，不重放派发。`desktop` 的 `canReconnect=true` 允许下一项自动提交自行恢复原登录，无需操作连接器。仅经用户明确同意后用 `rdp_cancel` 取消指定任务。MCP 返回精简回执，终态和产物仍按下文核对。外部会话按下节单独核对。授权和退出流程使用本机入口。
 
 下文 `$shell` 优先使用为所有用户安装的 64 位 PowerShell 7.6+（7.x），实际执行版本以回执 `workerPowerShell` 为准。使用已核对的绝对路径，不依据 PATH、项目目录或项目输出选择解释器。仅在用户明确选择兼容模式时使用 Windows PowerShell 5.1。MCP 和同组测试用 PowerShell 7。
 

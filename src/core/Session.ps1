@@ -1,5 +1,5 @@
 # Shared WTS bindings. Only the installer builds and deploys the core library.
-function Get-RdpRunnerVersion { [version]'0.3.21.0' }
+function Get-RdpRunnerVersion { [version]'0.3.22.0' }
 
 function Get-IsolatedTestSessionSource {
     [IO.File]::ReadAllText("$PSScriptRoot\Session.cs")
@@ -96,7 +96,7 @@ function Get-RdpDesktopBlocker($Config,$Identity,$Info) {
         $owner = 'managed'
         $state = 'loggingOff'
         $next = 'waitForRelease'
-    } elseif ($Info.managed -and $Info.childSessionId -eq $row.Id) {
+    } elseif (($Info.managed -or $Info.canReconnect) -and $Info.childSessionId -eq $row.Id) {
         $owner = 'managed'
     } elseif ($Info.lifecycle -ceq 'external' -or ($child -lt 1 -and !$Info.managed)) {
         $owner = 'external'

@@ -479,6 +479,7 @@ try {
         $request = Read-RdpJson (Join-Path $inbox "$id.json")
         if ($request.id -cne $id) { throw 'Request identity mismatch.' }
         $status = Get-RdpStatus $config $request $inbox $identity.UserSid
+        if ($request.coordinatorRecovered) { $status | Add-Member NoteProperty coordinatorRecovered $true -Force }
         if ([IO.File]::Exists("$inbox\$id.launch.claim")) {
             $launch=[pscustomobject]@{state='unconfirmed'}
             try {
@@ -724,7 +725,12 @@ try {
             if ($known) {
                 if ($known.intent -cne $intent) { throw 'Request ID already used for a different submission.' }
                 $duplicate=$true
-            } elseif ([IO.File]::Exists("$inbox\$id.intake.json") -or [IO.File]::Exists("$inbox\$id.turn.json")) {
+                if ($guarded -and $known.managed -and [IO.File]::Exists("$inbox\$id.turn.json") -and
+                    ![IO.File]::Exists("$inbox\$id.json")) {
+                    $null=Resume-RdpCoordinator $config $identity $inbox @(Get-RdpTurns $config $identity $inbox) -Id $id
+                }
+            } elseif ([IO.File]::Exists("$inbox\$id.intake.json") -or [IO.File]::Exists("$inbox\$id.turn.json") -or
+                [RdpTest.QueueStore]::DispatchEvidence("$inbox\$id") -or [IO.Directory]::Exists("$($config.stateRoot)\jobs\$id")) {
                 throw 'Reserved request ID.'
             }
         }
@@ -787,6 +793,7 @@ try {
         if (!$status) {
             $request=Read-RdpJson "$inbox\$id.json"
             $status=Get-RdpStatus $config $request $inbox $identity.UserSid
+            if ($request.coordinatorRecovered) { $status | Add-Member NoteProperty coordinatorRecovered $true -Force }
             if ($null -ne $status.exitCode -or $timer.Elapsed.TotalSeconds -ge $waitSeconds) {
                 Add-RdpCleanupStatus $status $request
             }

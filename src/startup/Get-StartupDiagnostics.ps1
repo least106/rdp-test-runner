@@ -287,13 +287,19 @@ function Get-StartupNameKey([string]$Image) {
 function Convert-LoginImpact($Data,$Receipt,[int]$Origin,$Items) {
     $report=$Data.loginImpact
     if (!$report) { return }
+    # Reconnection rotates the viewer token, but does not create a new startup sample.
+    $ownerKey=Get-StartupNameKey $Receipt.token
+    if ($Receipt.recoveries -gt 0) {
+        if ($Receipt.loginOwnerKey -isnot [string] -or $Receipt.loginOwnerKey -cnotmatch '\A[A-Za-z0-9+/]{43}=\z') { throw 'Invalid original login.' }
+        $ownerKey=$Receipt.loginOwnerKey
+    }
     foreach ($number in $Data.origin,$Data.session,$Data.logonFileTime,$Data.sampledUtc,$Data.elapsed,
         $report.comparisons,$report.unreadable,$Receipt.session,$Receipt.logonFileTime) {
         if (!(Test-IsolatedInteger $number) -or $number -lt 0) { throw 'Invalid login observation.' }
     }
     if ($Origin -le 0 -or $Data.origin -ne $Origin -or $Data.session -eq $Origin -or $Data.session -le 0 -or
         $Data.session -ne $Receipt.session -or $Data.logonFileTime -le 0 -or $Data.logonFileTime -ne $Receipt.logonFileTime -or
-        $Receipt.token -isnot [string] -or $Receipt.token -cnotmatch '\A[a-f0-9]{32}\z' -or $report.ownerKey -isnot [string] -or $report.ownerKey -cne (Get-StartupNameKey $Receipt.token) -or
+        $Receipt.token -isnot [string] -or $Receipt.token -cnotmatch '\A[a-f0-9]{32}\z' -or $report.ownerKey -isnot [string] -or $report.ownerKey -cne $ownerKey -or
         $Data.sampledUtc -lt $Data.logonFileTime -or $Data.sampledUtc -gt [DateTime]::UtcNow.AddMinutes(1).ToFileTimeUtc() -or
         $report.comparisons -lt 1 -or $report.comparisons -gt 128 -or $report.changes -isnot [array] -or
         $report.changes.Count -gt 128 -or $report.limited -isnot [bool] -or $report.finished -isnot [bool] -or

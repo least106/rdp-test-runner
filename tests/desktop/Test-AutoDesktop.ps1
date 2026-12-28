@@ -385,3 +385,58 @@ public static class ReceiptLock {
     if ($stop) { $stop.Dispose() }
     if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
 }
+
+# Synthetic WTSINFOW snapshots and receipt checks without creating a connection.
+$link=[RdpTest.ChildSession+LinkInfo]::new()
+$link.State=4; $link.Connected=800L; $link.Logon=900L; $link.Disconnected=1100L
+$former=@{origin=1;originLogon=30L;session=9;viewerPid=12345;state='ready';token='a'*32;shell='system'
+    loginOwnerKey=('c'*43+'=');connectionFileTime=800L;logonFileTime=900L;recoveries=0;releaseFailed=$false}
+$down=Row 9
+$down.State=4
+Require (Test-RdpReconnectEvidence $former $caller $down 30L $link) 'Disconnected original login not recognized.'
+$ended=$former.Clone(); $ended.state='error'
+Require (Test-RdpReconnectEvidence $ended $caller $down 30L $link) 'Viewer which recorded disconnect was excluded.'
+foreach ($bad in @(@{origin=9},@{origin=2},@{originLogon=0},@{originLogon=40L},@{session=0},@{viewerPid=0},
+        @{logonFileTime=901L},@{connectionFileTime=799L},@{token='bad'},@{state='released'},@{state='releasePending'},
+        @{releaseFailed=$true},@{releaseRequestedUtc='pending'},@{shell='minimal'},@{loginOwnerKey=$null})) {
+    $variant=$former.Clone()
+    foreach($key in $bad.Keys){$variant[$key]=$bad[$key]}
+    Require (!(Test-RdpReconnectEvidence $variant $caller $down 30L $link)) 'Recycled, unverified or releasing login accepted.'
+}
+$detached=Row 9 0
+$detached.State=4
+Require (Test-RdpReconnectEvidence $former $caller $detached 30L $link) 'Detached child can lose its protocol number.'
+'PASS disconnected WTS child with protocol 0 retains the original connection evidence'
+foreach ($bad in @((Row 9),(Row 9 0),(Row 9 1),(Row 9 2 $other),(Row 10))) {
+    if ($bad.Protocol -eq 1 -or $bad.UserSid -eq $other -or $bad.Id -eq 10) { $bad.State=4 }
+    Require (!(Test-RdpReconnectEvidence $former $caller $bad 30L $link)) 'Foreign or active session accepted.'
+}
+'PASS disconnected managed login requires both original login stamps, a matching account and no release request'
+$link.Connected=1000L
+Require (!(Test-RdpReconnectEvidence $former $caller $down 30L $link)) 'Manual takeover of same logon was mistaken for the original connection.'
+$link.Connected=800L; $link.Disconnected=700L
+Require (!(Test-RdpReconnectEvidence $former $caller $down 30L $link)) 'Stale disconnect accepted.'
+$link.Disconnected=1100L; $link.State=0
+Require (!(Test-RdpReconnectEvidence $former $caller $down 30L $link)) 'The WTS row changed to active.'
+'PASS new connection to the same login, stale disconnect and WTS state race are rejected'
+
+# Only automatic selection may request a restore. No fallback on failure.
+$script:rows=@($console,$down)
+$script:recoverCount=0
+$script:reconnected=$false
+function Get-RdpDesktopInfo { @{enabled=$true;managed=$script:reconnected;canReconnect=!$script:reconnected;canCreate=$false;childSessionId=9;logonConflicts=@()} }
+function Start-RdpPrivateViewer($Config,$Identity,[int]$RestoreSession) {
+    Require ($RestoreSession -eq 9) 'Recovery was downgraded to fresh login.'
+    $script:recoverCount++
+    if ($script:recoverCount -eq 1) { throw 'Synthetic disconnect' }
+    $script:rows=@($console,(Row 9))
+    $script:reconnected=$true
+    @{session=9}
+}
+Reject { Submit -Existing $true } '*No eligible*'
+Reject { Submit 9 } '*No eligible*'
+Require ($recoverCount -eq 0) 'Explicit/existing-only selection tried to connect.'
+Reject { Submit -ManagedOnly } '*Synthetic disconnect*'
+Require ($recoverCount -eq 1) 'Automatic login retried on recovery failure.'
+Require ((Submit -ManagedOnly).Id -eq 9 -and (Submit -ManagedOnly).Id -eq 9 -and $recoverCount -eq 2) 'Restored connection was not reused.'
+'PASS only automatic work restores, no fresh login on failure, restored desktop reused'

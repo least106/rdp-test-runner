@@ -37,6 +37,9 @@ namespace RdpTest {
         [DataMember] public bool? persistentCacheBefore, persistentCache, frameBufferRequested;
         [DataMember] public long loginMs, shellWaitMs;
         [DataMember] public long logonFileTime;
+        [DataMember] public int origin, recoveries;
+        [DataMember] public long originLogon, connectionFileTime;
+        [DataMember] public string loginOwnerKey;
         [DataMember] public string releaseRequestedUtc;
         [DataMember] public bool releaseFailed;
 
@@ -159,6 +162,8 @@ namespace RdpTest {
                     int id = ChildSession.Id();
                     if (Eligible(id, false)) {
                         report.logonFileTime = viewer.Claim(id);
+                        report.connectionFileTime = viewer.OwnedConnection;
+                        report.loginOwnerKey = StartupObservation.Key(report.token);
                         report.session = id;
                         report.loginMs = clock.ElapsedMilliseconds;
                         report.initialProgram = ChildSession.InitialProgram(id, TestShell.Command(report.token));
@@ -169,6 +174,63 @@ namespace RdpTest {
             }
             throw new TimeoutException("Windows did not complete an isolated child login.");
         }
+        Receipt Original(string predecessor) {
+            if (String.IsNullOrEmpty(predecessor) || predecessor==report.token ||
+                (File.GetAttributes(path) & FileAttributes.ReparsePoint)!=0 || new FileInfo(path).Length>16384)
+                throw new InvalidOperationException("Missing managed desktop receipt.");
+            Receipt prior;
+            using (var input=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete)) {
+                if (input.Length>16384) throw new InvalidDataException();
+                prior=(Receipt)new DataContractJsonSerializer(typeof(Receipt)).ReadObject(input);
+            }
+            if (prior.token!=predecessor || (prior.state!="ready" && prior.state!="error") ||
+                prior.releaseRequestedUtc!=null || prior.releaseFailed || prior.origin!=origin ||
+                prior.originLogon<=0 || prior.originLogon!=TestSessionApi.LogonTime(origin) ||
+                prior.viewerPid<=0 || prior.session<=0 || prior.session==origin || prior.shell!="system" ||
+                prior.connectionFileTime<=0 || prior.logonFileTime<=0 || prior.loginOwnerKey==null ||
+                prior.loginOwnerKey.Length!=44 || prior.recoveries<0 || prior.recoveries==Int32.MaxValue)
+                throw new InvalidOperationException("The previous viewer cannot be verified.");
+            // Never race the former viewer or replace a surviving connection.
+            try {
+                using (Process.GetProcessById(prior.viewerPid))
+                    throw new InvalidOperationException("The previous viewer may still be running.");
+            } catch (ArgumentException) { /* Old PID absent. */ }
+            return prior;
+        }
+
+        void Restore(string predecessor) {
+            var prior=Original(predecessor);
+            int id=prior.session;
+            var clock=Stopwatch.StartNew();
+            viewer.ConnectChecked(delegate {
+                var row=TestSessionApi.Sessions().SingleOrDefault(r=>r.Id==id);
+                var current=Original(predecessor);
+                if (current.session!=id || current.logonFileTime!=prior.logonFileTime ||
+                    current.connectionFileTime!=prior.connectionFileTime || !Eligible(origin,true) ||
+                    row==null || !String.IsNullOrEmpty(row.Error) || row.UserSid!=config.targetSid ||
+                    // Protocol may be 0 while disconnected. Eligible(id,false) requires 2 after login.
+                    row.State!=4 || (row.Protocol!=2 && row.Protocol!=0) || !ChildSession.Enabled() || ChildSession.Id()!=id ||
+                    !ChildSession.Link(id).MatchesDisconnect(prior.logonFileTime,prior.connectionFileTime))
+                    throw new InvalidOperationException("Original disconnected child is no longer available.");
+            });
+            while (clock.Elapsed.TotalSeconds<32) {
+                viewer.Pump();
+                if (viewer.LoggedIn && viewer.Live(id) && Eligible(id,false)) {
+                    if (!Eligible(origin,true) || TestSessionApi.LogonTime(origin)!=prior.originLogon)
+                        throw new InvalidOperationException("Submitting login changed during recovery.");
+                    report.connectionFileTime=viewer.ClaimRestored(id,prior.logonFileTime,prior.connectionFileTime);
+                    report.logonFileTime=prior.logonFileTime;
+                    report.loginOwnerKey=prior.loginOwnerKey;
+                    report.recoveries=prior.recoveries+1;
+                    report.session=id;
+                    report.loginMs=clock.ElapsedMilliseconds;
+                    return;
+                }
+                Thread.Sleep(40);
+            }
+            throw new TimeoutException("The original child login did not reconnect.");
+        }
+
         bool TryRelease() {
             if (refresh.WaitOne(0) || Busy()) return false;
             int id = report.session;
@@ -209,11 +271,15 @@ namespace RdpTest {
                 }
             }
         }
-        void Serve() {
+        void Serve(string predecessor) {
             using (stop = new EventWaitHandle(false, EventResetMode.ManualReset, Root+"Stop."+report.token))
             using (refresh = new EventWaitHandle(false, EventResetMode.AutoReset, Root+"Refresh."+report.token))
             using (var gate = new Mutex(false,Root+"Lifecycle")) {
-                var baseline = Login();
+                report.origin=origin;
+                report.originLogon=TestSessionApi.LogonTime(origin);
+                StartupObservation.OriginFrame baseline=null;
+                if (predecessor==null) baseline=Login();
+                else Restore(predecessor);
                 bool created;
                 using (var live = new EventWaitHandle(true, EventResetMode.ManualReset,
                        @"Global\RdpTestRunner.Managed." + report.session + "." + report.token, out created)) {
@@ -228,7 +294,7 @@ namespace RdpTest {
             // Keep the bounded fallback for a slow or unobservable shell.
             bool explorer = false;
             long checkAt = 0;
-            while (!TestShell.Ready(report.token,report.session) && startup.ElapsedMilliseconds < 2500) {
+            while (report.recoveries==0 && !TestShell.Ready(report.token,report.session) && startup.ElapsedMilliseconds < 2500) {
                 viewer.Pump();
                 if (startup.ElapsedMilliseconds >= checkAt) {
                     explorer = TestShell.HasExplorer(report.session);
@@ -239,10 +305,10 @@ namespace RdpTest {
             }
             bool minimal = TestShell.Ready(report.token,report.session);
             report.shell = minimal ? "minimal" : "system";
-            report.shellEvidence = minimal ? "handshake" : explorer ? "explorer" : "timeout";
+            report.shellEvidence = report.recoveries>0 ? "reconnected" : minimal ? "handshake" : explorer ? "explorer" : "timeout";
             report.shellWaitMs = startup.ElapsedMilliseconds;
             report.Publish(path,"ready");
-            var observation = new StartupObservation(origin,report.session,report.logonFileTime,baseline,report.token);
+            var observation = report.recoveries>0 ? null : new StartupObservation(origin,report.session,report.logonFileTime,baseline,report.token);
             var idle = Stopwatch.StartNew();
             var poll = Stopwatch.StartNew();
             while (true) {
@@ -251,7 +317,7 @@ namespace RdpTest {
                 if (poll.ElapsedMilliseconds < 400) continue;
                 poll.Restart();
                 if (!viewer.Live(report.session)) throw new InvalidOperationException("Lost the original connection. No logoff requested.");
-                observation.Poll(config.stateRoot,delegate {
+                if (observation!=null) observation.Poll(config.stateRoot,delegate {
                     return Eligible(report.session,false) && TestSessionApi.LogonTime(report.session)==report.logonFileTime;
                 });
                 if (refresh.WaitOne(0) || Busy()) idle.Restart();
@@ -263,7 +329,7 @@ namespace RdpTest {
                 } finally { gate.ReleaseMutex(); }
             }
         }
-        int Run(string token, bool checkOnly) {
+        int Run(string token, bool checkOnly, string predecessor) {
             report.token = token;
             path = checkOnly ? Path.Combine(Path.GetTempPath(), token+".check") :
                 Path.Combine(directory,"state","desktops","host-"+origin+".json");
@@ -271,18 +337,18 @@ namespace RdpTest {
             try {
                 if (!checkOnly) Prepare();
                 report.idleSeconds = DesktopIdle.Read(directory);
-                using (viewer = new Viewer(token,TestShell.Command(token))) {
+                using (viewer = new Viewer(token,predecessor==null ? TestShell.Command(token) : null)) {
                     report.shellRequested = viewer.ShellRequested;
                     report.persistentCacheBefore = viewer.PersistentCacheBefore;
                     report.persistentCache = viewer.PersistentCache;
                     report.frameBufferRequested = viewer.FrameBufferRequested;
                     if (checkOnly) report.Publish(path,"checked");
-                    else Serve();
+                    else Serve(predecessor);
                 }
                 return 0;
             } catch (Exception e) {
                 report.error = e.GetBaseException().Message;
-                if (report.state != "released")
+                if (report.state != "released" && (predecessor==null || report.recoveries>0))
                     report.Publish(path,report.releaseRequestedUtc == null ? "error" : "releasePending");
                 return 1;
             }
@@ -330,9 +396,22 @@ namespace RdpTest {
                 if (args.Length == 2 && args[0] == "--worker" && nonce != Guid.Empty && args[1] == token)
                     return RunWorker(token);
                 if (args.Length == 3 && args[0] == "--shell") return TestShell.Wait(token,Int32.Parse(args[2]));
-                if (args.Length != 2 || (args[0] != "--host" && args[0] != "--check")) return 1;
+                if (args[0]!="--host" && args[0]!="--check") return 1;
+                string previous=null;
+                if (args.Length==3 && args[0]=="--host") {
+                    Guid key;
+                    if (!Guid.TryParseExact(args[2],"N",out key) || key==Guid.Empty || args[2]!=key.ToString("N")) return 1;
+                    previous=args[2];
+                } else if (args.Length!=2) return 1;
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
-                return new DesktopLifetime().Run(token,args[0] == "--check");
+                // The launching client can disappear during login. The viewer
+                // itself holds this lease until it has finished publishing.
+                if (args[0]=="--check") return new DesktopLifetime().Run(token,true,null);
+                bool unique;
+                using (var lease=new EventWaitHandle(false,EventResetMode.ManualReset,@"Local\RdpTestRunner.ViewerHost",out unique)) {
+                    if (!unique) return 1;
+                    return new DesktopLifetime().Run(token,false,previous);
+                }
             } catch { return 1; }
         }
     }

@@ -61,6 +61,12 @@ $newId = [guid]::NewGuid().ToString('N')
 
 To transfer a pending single test, append `-QueuedJobId $oldId` to this command. The runner verifies that the matching job is still queued before cancelling its original ticket. Keep both IDs. Check the new result under `state\console\<new ID>`. Dispatched jobs and groups cannot transfer. MCP cannot trigger this operation.
 
+## A managed connection dropped
+
+If `desktop` reports `lifecycle=disconnected` and `canReconnect=true`, the next automatic submission can reconnect to the original login. The runner checks that the previous viewer is gone, then verifies the parent and child sessions, account, both logon timestamps and last connection time. It rechecks identity after connecting, rotates the connection token and increments `recoveries`. This requires the default system shell and a complete managed receipt.
+
+External sessions, existing-only requests, pending logoffs and uncertain ownership are excluded. Restoring a connection does not replay tests. [Check the original ID](mcp.en.md#if-a-client-stops) after dispatch.
+
 ## Compare runs
 
 Use PowerShell 7.6 or a newer 7.x release. Register and preapprove the unattended suites first. Replace the sample names below with your project and suites.

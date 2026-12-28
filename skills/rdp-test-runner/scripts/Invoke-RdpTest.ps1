@@ -63,7 +63,7 @@ function Wait-RdpReceipt {
             if (!$raw) { throw "No status returned for $JobId." }
             $receipt = ConvertFrom-Json -InputObject ($raw -join ' ') @parse
             if ($receipt.id -cne $JobId) { throw 'Unexpected status ID.' }
-            if ($code -ne 0 -or $receipt.state -cnotin 'queued','running' -or
+            if ($code -ne 0 -or $receipt.recoveryPending -or $receipt.state -cnotin 'queued','running' -or
                 ($Until -eq 'started' -and $receipt.state -ceq 'running' -and
                     ($receipt.mode -ne 'group' -or $receipt.session -gt 0)) -or !$WaitSeconds) {
                 $raw

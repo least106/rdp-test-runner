@@ -75,12 +75,21 @@ namespace RdpTest {
                     throw new InvalidOperationException("Refusing to use the input desktop.");
             } finally { CloseDesktop(input); }
         }
-        public PrivateViewer(string directory, string token, bool checkOnly) {
+        public PrivateViewer(string directory, string token, bool checkOnly)
+            : this(directory,token,checkOnly,null) {}
+        public PrivateViewer(string directory, string token, bool checkOnly, string predecessor) {
             var name = "RdpTest-" + Guid.ParseExact(token, "N").ToString("N");
             string shell = Path.Combine(Path.GetFullPath(directory), "RdpDesktop.exe");
             if (!File.Exists(shell) || shell.Contains("\"")) throw new InvalidOperationException("Install or update the local desktop host first.");
             var args = new StringBuilder("\"" + shell + "\" " + (checkOnly ? "--check " : "--host ") + token);
             // READOBJECTS | CREATEWINDOW | CREATEMENU | WRITEOBJECTS. No switch requested.
+            if (predecessor!=null) {
+                Guid prior;
+                if (checkOnly || !Guid.TryParseExact(predecessor,"N",out prior) || prior==Guid.Empty ||
+                    prior.ToString("N")!=predecessor || token==predecessor)
+                    throw new ArgumentException("Invalid previous connection.");
+                args.Append(" ").Append(predecessor);
+            }
             desktop = CreateDesktop(name, IntPtr.Zero, IntPtr.Zero, 0, 0x87, IntPtr.Zero);
             if (desktop == IntPtr.Zero) throw new Win32Exception();
             try {
@@ -129,13 +138,26 @@ namespace RdpTest {
             catch (Win32Exception ex) { if (ex.NativeErrorCode == 2) return true; throw; }
         }
         // WTSINFOW ends with five LARGE_INTEGER times. Bind to this logon, not just an ID.
-        public static long Logon(int id) {
+        public static long Logon(int id) { return Link(id).Logon; }
+
+        // A different client can attach to the same login. ConnectTime changes
+        // on that transition, even if the session ID and LogonTime survive.
+        public sealed class LinkInfo {
+            public int State;
+            public long Connected, Disconnected, Logon;
+            public bool MatchesDisconnect(long logon,long connection) {
+                return State==4 && logon>0 && connection>0 && Logon==logon &&
+                    Connected==connection && Disconnected>=Connected && Disconnected>=Logon;
+            }
+        }
+        public static LinkInfo Link(int id) {
             IntPtr data; int size;
             if (!WTSQuerySessionInformationW(IntPtr.Zero, id, 24, out data, out size)) throw new Win32Exception();
             try {
                 if (data == IntPtr.Zero || size != 216 || Marshal.ReadInt32(data, 4) != id)
                     throw new InvalidOperationException("Unexpected WTSINFOW identity or layout.");
-                return Marshal.ReadInt64(data, size - 16);
+                return new LinkInfo { State=Marshal.ReadInt32(data), Connected=Marshal.ReadInt64(data,size-40),
+                    Disconnected=Marshal.ReadInt64(data,size-32), Logon=Marshal.ReadInt64(data,size-16) };
             } finally { WTSFreeMemory(data); }
         }
         // A disconnected row is still a session. A different logon using the
@@ -157,9 +179,10 @@ namespace RdpTest {
                 return value.Length == 0 ? "empty" : value == expected ? "matched" : "different";
             } finally { if (data != IntPtr.Zero) WTSFreeMemory(data); }
         }
-        internal static void End(int id, long logon) {
+        internal static void End(int id, long logon, long connected) {
+            var row=Link(id);
             if (id <= 0 || id == Process.GetCurrentProcess().SessionId || id == WTSGetActiveConsoleSessionId() ||
-                id != Id() || logon <= 0 || Logon(id) != logon) throw new InvalidOperationException("Child session changed.");
+                id != Id() || logon <= 0 || row.Logon != logon || row.State != 0 || row.Connected != connected) throw new InvalidOperationException("Child session changed.");
             if (!WTSLogoffSession(IntPtr.Zero, id, false)) throw new Win32Exception();
         }
     }

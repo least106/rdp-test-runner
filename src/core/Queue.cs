@@ -16,7 +16,7 @@ namespace RdpTest {
         public int Origin, Owner;
         public long Started, Sequence;
         public long? PriorityOrder;
-        public bool Background, Published, Completed, Blocked, Local;
+        public bool Background, Published, Completed, Blocked, Local, Recoverable, RecoveryPending;
         public DateTimeOffset QueuedAt;
         public TurnKind Kind;
         public bool Synchronous { get { return Kind == TurnKind.Legacy || Kind == TurnKind.Refresh; } }
@@ -47,12 +47,18 @@ namespace RdpTest {
         }
 
         public TurnAction Evaluate(DateTimeOffset now, bool ended, bool cancelled, bool ownerAlive) {
+            RecoveryPending = false;
             if (Synchronous) return ownerAlive ? TurnAction.Keep : TurnAction.Retire;
             if (Published) return !Completed || (Kind == TurnKind.Run && Reserved) ? TurnAction.Keep : TurnAction.Retire;
             if (ended) return TurnAction.Retire;
             if (cancelled) return TurnAction.Cancel;
-            if (!ownerAlive) return TurnAction.Abandoned;
             if (now - QueuedAt > QueueStore.Timeout) return TurnAction.Expire;
+            // Readers may report a vanished scheduler, but never start a new one.
+            // A submission or an active pump claims these under the lifecycle gate.
+            if (!ownerAlive) {
+                if (!Recoverable || Local || Kind != TurnKind.Run || now < QueuedAt) return TurnAction.Abandoned;
+                RecoveryPending = true;
+            }
             return TurnAction.Keep;
         }
 
@@ -274,6 +280,10 @@ namespace RdpTest {
         public static long NextSequence(DateTimeOffset now, long previous) {
             return Math.Max(now.ToUnixTimeMilliseconds(), checked(previous + 1));
         }
+        public static bool DispatchEvidence(string prefix) {
+            return File.Exists(prefix + ".json") || File.Exists(prefix + ".dispatch.json") ||
+                File.Exists(prefix + ".not-started.json") || File.Exists(prefix + ".recovered.json");
+        }
         public static bool Alive(int pid, long ticks) {
             if (pid <= 0 || ticks <= 0) return false;
             try {
@@ -319,6 +329,7 @@ namespace RdpTest {
                 bool cancel = File.Exists(prefix + ".cancel");
                 bool alive = !t.Published && (t.Synchronous || !(ended || cancel)) && Alive(t.Owner, t.Started);
                 if (t.Synchronous && !alive && !String.IsNullOrEmpty(t.TaskName)) alive = legacyBusy(t.TaskName);
+                if (!alive && !t.Published && t.Recoverable && DispatchEvidence(prefix)) t.Recoverable = false;
                 actions[i] = t.Evaluate(DateTimeOffset.UtcNow, ended, cancel, alive);
             }
             var active = new List<Ticket>();

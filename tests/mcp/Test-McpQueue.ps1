@@ -179,6 +179,32 @@ function Get-RdpTask {
         $queue.count -eq 1 -and $queue.items[0].id -ceq $id -and $queue.items[0].suite -ceq 'first') 'Request ID conflict changed the queue.'
     'PASS concurrent retry across clients retains one ticket and conflicting reuse fails'
 
+    # A stale PID/start pair represents an interrupted scheduler without killing any process.
+    $orphan=Read-RdpJson "$inbox\$id.turn.json"
+    Assert-McpQueue ($orphan.recovery.originLogon -ceq '100' -and $orphan.recovery.attempts -eq 0) 'No origin binding on the approved managed ticket.'
+    $orphan.owner.start=1
+    Write-RdpJson "$inbox\$id.turn.json" $orphan -Replace
+    $before=(Get-FileHash "$inbox\$id.turn.json").Hash
+    $stale=(Invoke-McpTestTool $two rdp_status @{jobId=$id}).structuredContent
+    $line=(Invoke-McpTestTool $one rdp_queue).structuredContent
+    $paused=(Invoke-McpTestTool $two rdp_wait @{jobId=$id;waitSeconds=2}).structuredContent
+    Assert-McpQueue ($paused.recoveryPending -and !$paused.waitExpired -and
+        $stale.recoveryPending -and $line.items[0].recoveryPending -and
+        (Get-FileHash "$inbox\$id.turn.json").Hash -ceq $before) 'Read-only recovery detection changed the ticket or hid the interruption.'
+    foreach ($server in $one,$two) {
+        Send-McpTestMessage $server @{jsonrpc='2.0';id='resume';method='tools/call';params=@{name='rdp_submit';arguments=$submit}}
+    }
+    foreach ($server in $one,$two) {
+        $reply=Read-McpTestReply $server
+        $job=$reply.result.structuredContent
+        Assert-McpQueue (!$reply.result.isError -and $job.state -ceq 'queued' -and $job.coordinatorRecovered -and !$job.recoveryPending -and $job.id -ceq $id) 'Concurrent recovery failed.'
+    }
+    $resumed=Read-RdpJson "$inbox\$id.turn.json"
+    $owner=$resumed.owner
+    Assert-McpQueue ($owner.start -gt 1 -and $resumed.recovery.attempts -eq 1 -and $resumed.sequence -eq $orphan.sequence -and
+        $resumed.queuedAt -ceq $orphan.queuedAt) 'Coordinator recovery lost queue rank or reused the stale PID.'
+    'PASS two clients safely adopt an approved interrupted coordinator once at the same FIFO position'
+
     $wait=(Invoke-McpTestTool $two rdp_wait @{jobId=$id;waitSeconds=1;userUrgency='urgent'}).structuredContent
     Assert-McpQueue ($wait.waitExpired -and $wait.id -ceq $id -and $wait.state -ceq 'queued' -and
         $wait.estimate.urgency.reason -ceq 'userUrgent') 'Wait did not preserve the pending request or explicit urgency.'
@@ -210,7 +236,7 @@ function Get-RdpTask {
     $replay=(Invoke-McpTestTool $two rdp_submit $submit).structuredContent
     foreach ($receipt in $done,$replay) {
         Assert-McpQueue ($receipt.id -ceq $id -and $receipt.state -ceq 'passed' -and $receipt.exitCode -eq 0 -and
-            $receipt.autoApproved -and $receipt.managed -and !$receipt.userSid -and !$receipt.approvalId -and !$receipt.jobDirectory) 'Terminal receipt missing, mismatched or unfiltered.'
+            $receipt.autoApproved -and $receipt.managed -and $receipt.coordinatorRecovered -and !$receipt.userSid -and !$receipt.approvalId -and !$receipt.jobDirectory) 'Terminal receipt missing, mismatched or unfiltered.'
     }
     $refused=(Invoke-McpTestTool $two rdp_wait @{jobId=$revoked;waitSeconds=15}).structuredContent
     Assert-McpQueue ($refused.id -ceq $revoked -and $refused.state -ceq 'environmentFailed' -and $refused.reason -ceq 'dispatchRejected' -and
@@ -222,6 +248,7 @@ function Get-RdpTask {
     Assert-NoObservation $two $other
     'PASS queued, completed and cancelled jobs cannot return a screenshot, open a viewer or affect dispatch'
     Assert-McpQueue (([IO.File]::ReadAllLines("$lab\dispatch.log") -join ',') -ceq $id) 'Expected one dispatch for the original request only.'
+    Assert-McpQueue ((Read-RdpJson "$inbox\$id.dispatch.json").timing.coordinatorRecovered) 'Missing recovered dispatch evidence.'
     'PASS shared terminal result, retry after completion and exactly one dispatch'
 
     # Hold the legacy lock while two independent clients submit the same group.
@@ -315,6 +342,38 @@ function Get-RdpTask {
     Assert-McpQueue ($bad.isError -and $bad.structuredContent.reason -ceq 'approvalRequired' -and
         !(Test-Path "$inbox\$($pair.requestId).*")) 'Missing second approval took a ticket.'
     $null=& "$lab\Set-AutoApproval.ps1" -Action Grant -Project candidate -Suite measure -Snapshot $candidate.snapshot
+
+    # The next submitter need not know about a stale ticket from another project.
+    $lock=[IO.File]::Open("$lab\external.lock",'Open','ReadWrite','None')
+    foreach ($fault in 'originLogon','digest','secondLoss','normal') {
+        $submit.requestId=$key=[guid]::NewGuid().ToString('N')
+        $pending=(Invoke-McpTestTool $two rdp_submit $submit).structuredContent
+        Assert-McpQueue ($pending.state -ceq 'queued') 'The synthetic lock did not hold the managed test.'
+        $missing=Read-RdpJson "$inbox\$key.turn.json"
+        $missing.owner.start=1
+        switch ($fault) {
+            originLogon { $missing.recovery.originLogon='99' }
+            digest { $missing.request.ownerToken=[guid]::NewGuid().ToString('N') }
+            secondLoss { $missing.recovery.attempts=1 }
+        }
+        Write-RdpJson "$inbox\$key.turn.json" $missing -Replace
+        if ($fault -eq 'normal') { break }
+        $denied=(Invoke-McpTestTool $two rdp_submit $submit).structuredContent
+        Assert-McpQueue ($denied.reason -ceq 'coordinatorStopped' -and !(Test-Path "$inbox\$key.json")) "Unexpected recovery after $fault."
+    }
+    $nextId=[guid]::NewGuid().ToString('N')
+    $follower=(Invoke-McpTestTool $two rdp_submit @{project='candidate';suite='measure';requestId=$nextId}).structuredContent
+    Assert-McpQueue ($follower.position -eq 2) 'A new project bypassed the interrupted job.'
+    $owner=(Read-RdpJson "$inbox\$nextId.turn.json").owner
+    $lock.Dispose()
+    $lock=$null
+    $first=(Invoke-McpTestTool $two rdp_wait @{jobId=$key;waitSeconds=15}).structuredContent
+    $second=(Invoke-McpTestTool $two rdp_wait @{jobId=$nextId;waitSeconds=15}).structuredContent
+    Assert-McpQueue ($first.state -ceq 'passed' -and $second.state -ceq 'passed' -and
+        (Read-RdpJson "$inbox\$key.dispatch.json").timing.coordinatorRecovered -and
+        ([IO.File]::ReadAllLines("$lab\dispatch.log")[-2..-1] -join ',') -ceq "$key,$nextId") 'Cross-project FIFO recovery stalled or changed order.'
+    'PASS the next project resumes a valid orphan but refuses a changed origin, modified request or second loss'
+
     $submitted=Invoke-McpTestTool $two rdp_compare $pair
     Assert-McpQueue (!$submitted.isError -and $submitted.structuredContent.comparison) "Generic comparison submission failed: $($submitted.structuredContent.reason)"
     $paired=(Invoke-McpTestTool $two rdp_wait @{jobId=$pair.requestId;waitSeconds=20}).structuredContent

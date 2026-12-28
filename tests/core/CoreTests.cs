@@ -76,6 +76,24 @@ internal static class CoreTests {
             t.Evaluate(Now.AddHours(2).AddTicks(1),false,false,true) == TurnAction.Expire, "queue timeout boundary");
         Check(t.Evaluate(Now,false,true,false) == TurnAction.Cancel && t.Evaluate(Now,false,false,false) == TurnAction.Abandoned,
             "cancellation takes precedence over coordinator loss");
+        var orphan = Row(Job);
+        orphan.Recoverable = true;
+        Check(orphan.Evaluate(Now,false,false,false) == TurnAction.Keep && orphan.RecoveryPending &&
+            orphan.Evaluate(Now,false,false,true) == TurnAction.Keep && !orphan.RecoveryPending &&
+            orphan.Evaluate(Now.AddHours(2).AddTicks(1),false,false,false) == TurnAction.Expire &&
+            orphan.Evaluate(Now,false,true,false) == TurnAction.Cancel &&
+            orphan.Evaluate(Now,true,false,false) == TurnAction.Retire &&
+            orphan.Evaluate(Now.AddTicks(-1),false,false,false) == TurnAction.Abandoned && !orphan.RecoveryPending,
+            "coordinator recovery respects the original deadline, cancellation, closure and clock");
+        orphan.Published = true;
+        Check(orphan.Evaluate(Now,false,false,false) == TurnAction.Keep && !orphan.RecoveryPending,
+            "published work cannot be adopted for redispatch");
+        foreach (string kind in new[] { "probe", "review", "legacy", "refresh" }) {
+            var excluded = Row(Next, kind);
+            excluded.Recoverable = true;
+            excluded.Evaluate(Now,false,false,false);
+            Check(!excluded.RecoveryPending, "no automatic coordinator recovery for " + kind);
+        }
         Check(t.WaitingFor(7,321,435) && !t.WaitingFor(7,321,436) && !t.WaitingFor(8,321,435),
             "coordinator identity includes the process start time and session");
         Check(!Row(Next,"review").WaitingFor(7,321,435), "review cannot be dispatched by the background pump");
@@ -262,6 +280,12 @@ internal static class CoreTests {
         Check(Rejected<OperationCanceledException>(() => plan.Publish(inbox,persist,start)) && calls == 0 &&
             !File.Exists(path+".json"), "cancelled request never reaches Task Scheduler");
         File.Delete(path+".cancel");
+        foreach (string suffix in new[] { ".queue-end.json", ".dispatch.json", ".not-started.json", ".recovered.json" }) {
+            File.WriteAllText(path + suffix,"");
+            Check(Rejected<InvalidOperationException>(() => plan.Publish(inbox,persist,start)) && calls == 0 &&
+                !File.Exists(path+".json"), "existing " + suffix + " cannot be replayed");
+            File.Delete(path + suffix);
+        }
         var receipt = plan.Publish(inbox,persist,start);
         Check(receipt.error == "lost reply" && Rejected<InvalidOperationException>(() => plan.Publish(inbox,persist,start)) &&
             calls == 1, "a lost dispatch response cannot replay a request");

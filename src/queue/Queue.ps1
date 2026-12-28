@@ -155,6 +155,8 @@ function Read-RdpTicket($Path,$Records) {
     $item.Owner=$record.owner.pid
     $item.Started=$record.owner.start
     $item.Background=$record.background -is [bool] -and $record.background
+    $item.Recoverable=$record.recovery.attempts -is [int] -or $record.recovery.attempts -is [long]
+    $item.Recoverable=$item.Recoverable -and $record.recovery.attempts -eq 0 -and $item.Owner -gt 0 -and $item.Started -gt 0
     if ($null -ne $record.priorityOrder) {
         if (!(Test-IsolatedInteger $record.priorityOrder) -or $record.priorityOrder -lt 0) { throw 'Invalid queue priority.' }
         $item.PriorityOrder=$record.priorityOrder
@@ -227,6 +229,7 @@ function Stop-RdpTurn($Inbox,$Turn,$Reason,[string]$Detail,$DesktopBlocker=$null
         sequence=$Turn.sequence;queuedAt=$Turn.queuedAt;finished=[DateTimeOffset]::UtcNow.ToString('o')
         project=$Turn.project;suite=$Turn.suite;snapshot=$Turn.request.snapshot;intent=$Turn.request.intent
         autoApproved=$false;processExitCode=$null;session=$null}
+    if ($Turn.recovery.attempts -eq 1) { $result.coordinatorRecovered=$true }
     if ($DesktopBlocker) {
         $result.desktopBlocker=$DesktopBlocker
         $result.error='The queued managed desktop is no longer available.'
@@ -282,6 +285,7 @@ function Get-RdpQueueView($Inbox,$Turns) {
             elseif ($turn.kind -cin 'refresh','legacy' -and $turn.suite -ceq 'group' -and [IO.File]::Exists("$Inbox\$id.group.json")) { 'group' }
             else { $turn.kind }
         [pscustomobject]@{id=$id;position=$index;sequence=$turn.sequence;state=$state;mode=$mode;prioritized=($turn.priorityOrder -gt 0)
+            recoveryPending=$turn.queueTicket.RecoveryPending;coordinatorRecovered=($turn.recovery.attempts -eq 1)
             project=$turn.project;suite=$turn.suite;queuedAt=$turn.queuedAt;ageSeconds=$wait;handoffUntil=$turn.handoffUntil}
     }
 }
@@ -355,6 +359,9 @@ function Invoke-RdpQueuePump($Config,$Identity,$Inbox,$Task,$Join) {
                 $Join.sequence=$row.sequence
                 $queue=@(Get-RdpTurns $Config $Identity $Inbox)
             }
+            if (Resume-RdpCoordinator $Config $Identity $Inbox $queue -Drain:(!$Join) -RunnerRoot $Join.updateRoot) {
+                $queue=@(Get-RdpTurns $Config $Identity $Inbox)
+            }
             $context.rows=$queue
             return ,([RdpTest.Ticket[]]@($queue | ForEach-Object { $_.queueTicket }))
         },
@@ -399,6 +406,7 @@ function Enter-RdpLocalTurn($Config,$Identity,[string]$Id,[string]$Kind,[string]
             throw 'Invalid update reservation.'
         }
         $task=Get-RdpTask $Config $UpdateRoot
+        $join.updateRoot=$UpdateRoot
         $join.timer=[Diagnostics.Stopwatch]::StartNew()
         $join.timeout=$TimeoutSeconds
         # Maintenance must not keep an otherwise idle managed viewer alive.
@@ -832,6 +840,7 @@ function Test-RdpDispatchDesktop($Config,$Identity,$Request,$Plan) {
 function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
     if (!$Timing) { $Timing=[RdpTest.DispatchTiming]::new() }
     $Timing.validationAt=[DateTimeOffset]::UtcNow.ToString('o')
+    $Timing.coordinatorRecovered=$Turn.recovery.attempts -eq 1
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $request=$Turn.request
     $id=$Turn.id
@@ -869,7 +878,10 @@ function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
             if (!$managed -or !$check.approved -or $check.grantId -cne $request.approvalId) { throw 'Queued approval is no longer valid.' }
         }
     }
-    if ($request.PSObject.Properties['externalLogon']) {
+    if ($Timing.coordinatorRecovered -and !(Test-RdpRecovery $Turn $Identity $Config $Inbox)) {
+        throw 'The original login or queued request changed before recovered dispatch.'
+    }
+    if ($request.PSObject.Properties['externalLogon'] -or $Timing.coordinatorRecovered) {
         # Recheck after the snapshot read and before publishing the request.
         $timer.Restart()
         $null=Test-RdpDispatchDesktop $Config $Identity $request $plan
@@ -884,6 +896,7 @@ function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
             throw [TimeoutException]::new('Group budget expired before dispatch.')
         }
         $request.requestedAt=$stamp
+        if ($Timing.coordinatorRecovered) { $request | Add-Member NoteProperty coordinatorRecovered $true }
         Write-RdpJson "$Inbox\$id.json" $request
     },{
         param($key,$flags,$session,$sid)
@@ -904,14 +917,72 @@ function Invoke-RdpDispatch($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
     }
 }
 
-function Start-RdpCoordinator($Turns,$Identity,$Inbox) {
+# Called only under the full lifecycle gate from a submission or queue pump.
+# Transfer ownership once, in place. A read-only status call cannot launch work.
+function Resume-RdpCoordinator($Config,$Identity,$Inbox,$Turns,[string]$Id,[switch]$Drain,[string]$RunnerRoot) {
+    $modified=$false
+    $owner=$null
+    if ($Drain) {
+        if (!($Turns | Where-Object { $_.queueTicket.RecoveryPending })) { return $false }
+        $owner=Get-RdpQueueOwner ([Diagnostics.Process]::GetCurrentProcess())
+        if (!($Turns | Where-Object { $_.queueTicket.WaitingFor($Identity.Session,$owner.pid,$owner.start) })) { return $false }
+    }
+    foreach ($turn in $Turns) {
+        if (!$turn.queueTicket.RecoveryPending -or ($Id -and $turn.id -cne $Id)) { continue }
+        $key=$turn.id
+        $path="$Inbox\$key.turn.json"
+        $raw=Read-RdpJson $path
+        if ($raw.id -cne $key -or $raw.submitterSid -cne $Identity.UserSid -or $raw.sequence -ne $turn.sequence -or
+            $raw.owner.pid -ne $turn.owner.pid -or $raw.owner.start -ne $turn.owner.start -or
+            [RdpTest.QueueStore]::Alive($raw.owner.pid,$raw.owner.start)) { throw 'The queued owner changed.' }
+        if ([IO.File]::Exists("$Inbox\$key.json") -or [IO.File]::Exists("$Inbox\$key.queue-end.json") -or
+            [IO.File]::Exists("$Inbox\$key.cancel")) { $modified=$true; continue }
+        if ($Identity.Elevated -or $Identity.Session -ne $raw.originSessionId -or
+            !(Test-RdpRecovery $raw $Identity $Config $Inbox)) {
+            Stop-RdpTurn $Inbox $raw 'coordinatorStopped' 'The original login or queued request could not be verified.'
+        } else {
+            if (!$owner) {
+                $owner=Start-RdpCoordinator $Turns $Identity $Inbox $RunnerRoot
+            }
+            $raw.owner=$owner
+            $raw.recovery.attempts=1
+            $raw | Add-Member NoteProperty background $true -Force
+            Write-RdpJson $path $raw -Replace
+        }
+        $modified=$true
+    }
+    $modified
+}
+
+function Test-RdpRecovery($Turn,$Identity,$Config,$Inbox) {
+    $request=$Turn.request
+    $key=$Turn.id
+    if ($Turn.kind -cne 'run' -or $request.id -cne $key -or $request.mode -cne 'run' -or
+        $request.requestedAt -or $request.originSessionId -ne $Identity.Session -or $request.targetUserSid -cne $Config.targetSid -or
+        $request.sequence -ne $Turn.sequence -or $request.queuedAt -cne $Turn.queuedAt -or
+        $request.project -cne $Turn.project -or $request.suite -cne $Turn.suite -or
+        $request.intent -isnot [string] -or $request.intent -cnotmatch '\A[A-F0-9]{64}\z' -or
+        $request.managed -isnot [bool] -or !$request.managed -or $request.interactive -or
+        $request.requireAutoApproval -isnot [bool] -or !$request.requireAutoApproval -or !$request.approvalId -or
+        $request.groupId -or $request.externalLogon -or $request.confirmCleanup -or $request.promptForCleanup -or
+        $Turn.recovery.digest -isnot [string] -or $Turn.recovery.digest -cne (Get-RdpIntent @($request)) -or
+        $Turn.recovery.originLogon -isnot [string] -or $Turn.recovery.originLogon -cnotmatch '\A[1-9][0-9]{0,18}\z' -or
+        [RdpTest.QueueStore]::DispatchEvidence("$Inbox\$key") -or [IO.Directory]::Exists("$($Config.stateRoot)\jobs\$key")) { return $false }
+    try {
+        return $Identity.Session -eq (Get-IsolatedConsoleSessionId) -and
+            $Turn.recovery.originLogon -ceq [string](Get-RdpLogonTime $Identity.Session)
+    } catch { return $false }
+}
+
+function Start-RdpCoordinator($Turns,$Identity,$Inbox,[string]$RunnerRoot) {
+    if (!$RunnerRoot) { $RunnerRoot=$PSScriptRoot }
     $existing=[RdpTest.Scheduler]::Coordinator(@($Turns | Where-Object { $null -ne $_.priorityOrder } | ForEach-Object { $_.queueTicket }),$Identity.Session)
     if ($existing) { return [pscustomobject]@{pid=$existing.Owner;start=$existing.Started} }
     # Use the independent Windows launch path. A child inheriting the CLI's
     # output handles can prevent the caller from receiving its queued receipt.
     # Fixed trusted script and verb. Job data never enters the command line.
-    $argsList='-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $PSScriptRoot + '\rdp-test.ps1" drain'
-    $process=Start-Process -FilePath (Get-RdpPowerShell) -ArgumentList $argsList -WindowStyle Hidden -WorkingDirectory $PSScriptRoot -PassThru
+    $argsList='-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $RunnerRoot + '\rdp-test.ps1" drain'
+    $process=Start-Process -FilePath (Get-RdpPowerShell) -ArgumentList $argsList -WindowStyle Hidden -WorkingDirectory $RunnerRoot -PassThru
     try { Get-RdpQueueOwner $process } finally { $process.Dispose() }
 }
 
@@ -933,6 +1004,13 @@ function Write-RdpSubmission($Config,$Identity,$Inbox,$Request,$Task,$Turn,[bool
     $turn.request=$Request
     $Request | Add-Member NoteProperty queuedAt $turn.queuedAt
     $Request | Add-Member NoteProperty sequence $turn.sequence
+    if ($Request.mode -ceq 'run' -and $Request.intent -and $Request.managed -and $Request.requireAutoApproval -and
+        !$Request.interactive -and !$Request.groupId -and !$Request.confirmCleanup -and !$Request.promptForCleanup) {
+        $stamp=try { Get-RdpLogonTime $Identity.Session } catch { 0 }
+        if ($stamp -gt 0) {
+            $turn | Add-Member NoteProperty recovery @{originLogon=[string]$stamp;attempts=0;digest=Get-RdpIntent @($Request)}
+        }
+    }
     Write-RdpJson "$Inbox\$($turn.id).turn.json" $turn
     if ($ready) { Invoke-RdpDispatch $Config $Identity $Inbox $turn $Task }
     [Console]::Error.WriteLine("Job $($turn.id) -> session $($Request.targetSessionId), FIFO $Position")

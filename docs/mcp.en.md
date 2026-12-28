@@ -75,6 +75,12 @@ Tools return filtered results as both `structuredContent` and JSON text, omittin
 - `approvalRequired` means approval is missing. Stop submitting and check permissions.
 - `isError=false` means the tool returned a result. A successful test requires `state=passed` with `exitCode=0`. For `rdp_submit` jobs, verify `managed=true` and `autoApproved=true`. [Check the local result](usage.en.md#retrieve-results) and expected artifacts using the original ID.
 
+### If a client stops
+
+Look up the original `requestId` with `rdp_status`. A wait timeout or a closed MCP client does not cancel the test. Only if a queued, auto-approved single run reports `recoveryPending=true` may you repeat `rdp_submit` with the same ID and all original arguments. A later scheduling pass can also take over. Queries never start a coordinator.
+
+Recovery preserves queue position and the original deadline. It checks the login, request, snapshot and grant again. A ticket can be reclaimed once, indicated by `coordinatorRecovered=true`. If dispatch has begun or its outcome is uncertain, only read the original ID. Groups, interactive jobs, external RDP sessions and work-desktop runs are excluded.
+
 ## Cross-project comparisons
 
 PowerShell tests need a [review of the exact snapshot](security.en.md#review-a-powershell-script). Check that `rdp_inspect` returns `autoApproval.approved=true` and `scope=scriptSnapshot`. The execution level stays `unknown` for scripts. If a check fails, review the grant and dependencies before proceeding.
