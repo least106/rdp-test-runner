@@ -8,19 +8,31 @@ param(
     [switch]$List
 )
 $ErrorActionPreference='Stop'
-$desktopOnly='DesktopLoss','InputIsolation','Recovery'
-# Start the longest suites early. Each suite gets its own pwsh process.
-$offline=@(
-    'Queue','Mcp','Skill','McpQueue','Assistance','ReviewDelivery','Worker','ReviewRecovery',
-    'Upgrade','QueuedUpgrade','UpgradeHistory','ExitReview','AutoApproval','Group','LegacyGroup','ConsoleTest',
-    'AutoDesktop','ComparisonAdapter','ComparisonApproval','ConsoleStartup','Core','DesktopHost',
-    'Estimates','JobProcess','JobView','Launch','LegacyTiming','Observation','PicPickStartup',
-    'Registration','StartupDiagnostics','StartupManagerUI','StartupObservation','StartupPolicy',
-    'StartupStore','StatusRecovery','WindowCapture'
+# Bind names to reviewed paths. Keep the longest suites first and never dispatch live fixtures.
+$catalog=@(
+    'queue\Queue','mcp\Mcp','install\Skill','mcp\McpQueue','access\Assistance','access\ReviewDelivery',
+    'core\Worker','access\ReviewRecovery','install\Upgrade','install\QueuedUpgrade','install\UpgradeHistory',
+    'access\ExitReview','access\AutoApproval','queue\Group','projects\LegacyGroup','access\ConsoleTest',
+    'desktop\AutoDesktop','projects\ComparisonAdapter','projects\ComparisonApproval','startup\ConsoleStartup',
+    'core\Core','desktop\DesktopHost','queue\Estimates','core\JobProcess','desktop\JobView','access\Launch',
+    'projects\LegacyTiming','desktop\Observation','startup\PicPickStartup','install\Registration',
+    'startup\StartupDiagnostics','startup\StartupManagerUI','startup\StartupObservation','startup\StartupPolicy',
+    'startup\StartupStore','core\StatusRecovery','desktop\WindowCapture',
+    'live\DesktopLoss','live\InputIsolation','live\Recovery'
 )
-if (Test-Path -LiteralPath "$PSScriptRoot\Test-DesktopResult.ps1" -PathType Leaf) { $offline+='DesktopResult' }
-$found=@(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter 'Test-*.ps1' | ForEach-Object { $_.BaseName.Substring(5) })
-$drift=Compare-Object ($offline+$desktopOnly) $found -CaseSensitive
+if (Test-Path -LiteralPath "$PSScriptRoot\desktop\Test-DesktopResult.ps1" -PathType Leaf) { $catalog+='desktop\DesktopResult' }
+$paths=@{}
+$offline=@(foreach ($entry in $catalog) {
+    $category,$name=$entry.Split('\')
+    if ($paths.ContainsKey($name)) { throw "Duplicate suite name: $name" }
+    $paths[$name]="$PSScriptRoot\$category\Test-$name.ps1"
+    if ($category -ne 'live') { $name }
+})
+# recovery is a separate project registered in the test desktop, not a suite directory.
+$found=@(Get-ChildItem -LiteralPath $PSScriptRoot -Recurse -File -Force -Filter 'Test-*.ps1' |
+    Where-Object { !$_.FullName.StartsWith("$PSScriptRoot\recovery\",[StringComparison]::OrdinalIgnoreCase) } |
+    ForEach-Object { $_.FullName })
+$drift=Compare-Object @($paths.Values) $found -CaseSensitive
 if ($drift) { throw "Check the suite list and desktop requirements: $($drift.InputObject -join ', ')" }
 if ($PSBoundParameters.ContainsKey('Suite')) {
     if (!$Suite.Count -or @($Suite | Sort-Object -Unique).Count -ne $Suite.Count) { throw 'Expected distinct offline suite names.' }
@@ -41,8 +53,7 @@ if (![Environment]::Is64BitProcess -or $PSVersionTable.PSVersion.Major -ne 7 -or
 $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run these tests without elevation.' }
 
-$tests=$PSScriptRoot
-$folder=Join-Path (Split-Path $tests -Parent) ('.deps\offline\'+[guid]::NewGuid().ToString('N'))
+$folder=Join-Path (Split-Path $PSScriptRoot -Parent) ('.deps\offline\'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($folder)
 Write-Host "Offline regression logs: $folder"
 $results=@($offline | ForEach-Object -Parallel {
@@ -54,7 +65,8 @@ $results=@($offline | ForEach-Object -Parallel {
     $checks=0
     try {
         $PSNativeCommandUseErrorActionPreference=$false
-        & $using:shell -NoLogo -NoProfile -NonInteractive -File "$using:tests\Test-$name.ps1" *> $log
+        $path=($using:paths)[$name]
+        & $using:shell -NoLogo -NoProfile -NonInteractive -File $path *> $log
         $code=$LASTEXITCODE
         $checks=@(Select-String -LiteralPath $log -Pattern '^PASS\b').Count
         if ($name -eq 'DesktopResult') {

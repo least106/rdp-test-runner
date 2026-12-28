@@ -114,6 +114,14 @@ if ($p.ExitCode) { throw 'Check the original PicPick rule and backup.' }
 
 按需用 `& "$runner\Get-StartupDiagnostics.ps1" -Name picpick,explorer -Json` 只读排查。来源按文件名匹配，`partialSources` 表示不完整的来源。只有 `scope=managed` 含进程数和工作集（含共享页）。`skipRecorded=true` 表示本次登录至少跳过一项同名启动请求，之后仍可手动运行。
 
+### 登录期间的工作桌面变化
+
+可在运行前或自动桌面注销后用普通权限执行 `& "$runner\Get-StartupDiagnostics.ps1" -Name example,editor -Json`。省略 `-Name` 可查看已识别的所有条目。该命令不触发登录，也不修改启动设置。
+
+- `packagedStartup` 表示打包应用声明了启动任务。`packagedTasks[]` 分别列出声明的 `manifestEnabled` 和当前用户状态 `state`。状态来自本机可读的系统记录，可能为启用、禁用、用户禁用或策略控制。未知值标为 `unknown`。清单默认值不能代替实际设置。同名任务分别保留，仅供诊断。缺少系统 Appx 模块时列入 `partialSources`，不会启动兼容进程。
+- `loginImpact` 单独显示最近一次可核实的受管登录，核对 `sessionId` 和 `sampledUtc`。`changes` 只返回本报告所列文件名的变化。`started` 是新出现，`exited` 是原实例都已消失，`replaced` 是同路径原实例都已消失且出现新实例。`observedMs` 从登录后开始采样算起。名称匹配不能确定启动来源，时间重合也不能证明 RDP 触发重启。
+- `loginImpact=null` 表示没有可用证据。`finished=false` 表示采样窗口未完成，`limited=true` 表示覆盖有限，如部分进程不可读。空列表只表示未观察到匹配变化。先核对同一次登录的报告和主桌面现象，再决定是否处理启动项。诊断不会取消任务或关闭应用。
+
 ## 升级
 
 从新版安装包执行更新。使用同一安装和提交账号的 v0.3.x 会自动排队，其他项目可以继续提交。原有 v0.1.0 和 v0.2.0 至 v0.2.21 安装仍须在空闲时升级。仅支持未定制的运行文件。将校验过的压缩包解压到新目录，在其中的 `rdp-test-runner` 目录打开 PowerShell 7。自定义安装请修改 `$runner`。保留 `Update-Runner.ps1` 同目录的 `UpgradeHistory.ps1` 和 `UpgradeHistory.json`，升级时需要它核对旧版源码。

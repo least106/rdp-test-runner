@@ -3,7 +3,7 @@
 param([Parameter(Mandatory)][string]$JobDirectory, [switch]$ExplicitCurrent)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
-. (Join-Path (Split-Path -Parent $PSScriptRoot) 'Session.ps1')
+. "$PSScriptRoot\..\src\core\Session.ps1"
 $job = Get-Item -LiteralPath $JobDirectory
 function Read-Report([string]$File) {
     Get-Content -LiteralPath (Join-Path $job.FullName $File) -Encoding UTF8 -Raw | ConvertFrom-Json

@@ -9,9 +9,20 @@ param(
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
-. "$root\Common.ps1"
-. "$root\UpgradeHistory.ps1"
-$path=Join-Path $root 'UpgradeHistory.json'
+if (Test-Path -LiteralPath "$root\src" -PathType Container) {
+    . "$PSScriptRoot\RunnerLayout.ps1"
+    $sources=Get-RunnerSourceMap
+    . $sources['Common.ps1']
+    . $sources['UpgradeHistory.ps1']
+    $path=$sources['UpgradeHistory.json']
+} else {
+    # Also support a previously extracted runner tree (no repository tools).
+    . "$root\Common.ps1"
+    . "$root\UpgradeHistory.ps1"
+    $path=Join-Path $root 'UpgradeHistory.json'
+    $sources=@{}
+    foreach ($name in Get-RdpRunnerFiles) { $sources[$name]=Join-Path $root $name }
+}
 $index=Read-RdpUpgradeHistory $path
 $history=$index.sources
 
@@ -38,7 +49,7 @@ try {
         if (!$entry -or !$entry.Length) { throw "Missing previous source: $file. Review the file list manually." }
         $reader=[IO.StreamReader]::new($entry.Open())
         try { $digest=Get-RdpSourceDigest $reader.ReadToEnd() } finally { $reader.Dispose() }
-        if ($digest -cin $history.$file -or $digest -ceq (Get-RdpSourceDigest ([IO.File]::ReadAllText("$root\$file")))) { continue }
+        if ($digest -cin $history.$file -or $digest -ceq (Get-RdpSourceDigest ([IO.File]::ReadAllText($sources[$file])))) { continue }
         $history.$file=@($digest)+$history.$file
         $changes.Add($file)
     }

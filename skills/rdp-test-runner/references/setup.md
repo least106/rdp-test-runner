@@ -55,6 +55,8 @@ $probeKey = [guid]::NewGuid().ToString('N')
 
 启动项由用户本人选择。只读检查可用执行器目录的 `Get-StartupDiagnostics.ps1 -Name picpick,explorer -Json`。仅 `scope=managed` 含本次登录的进程数据。来源按名称匹配，留意 `partialSources`。只有 `skipRecorded=true` 才能确认同名程序至少有一次自启动被跳过。
 
+v0.3.21 起，报告 `packagedTasks` 分开列出当前用户的 `state` 和 `manifestEnabled`，无证据为 `unknown`，不修改打包应用。登录时工作应用异常重启，先用 `-Name` 限定相关程序，核对 `loginImpact.sessionId`、`sampledUtc`、`finished`、`limited` 和 `changes`。这是最近一次受管登录的历史观察，与实时进程快照分开。`replaced` 仅表示同路径原进程全部消失且有新实例。不能据此认定触发原因、禁用启动项或申请结束进程。
+
 用户需要调整时，提供安装目录下 `StartupManager.exe` 的路径，由本人核对勾选并保存。AI 不修改名单、不代操作窗口、不绕过受保护行。只支持当前用户的普通 Run 项和标准快捷方式。旧 PicPick 规则仍然有效，可手动恢复后重新勾选。移动或卸载前请本人在管理器里全部恢复，或使用 `Restore-Startup.cmd`。备份留在本机。
 
 ### 可选的启动配置

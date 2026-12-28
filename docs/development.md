@@ -2,26 +2,26 @@
 
 [首页](../README.md) · [English overview](../README.en.md)
 
-## 模块职责
+## 源码目录
 
-| 文件 | 职责 |
+从仓库根目录运行 `Install-Skill.ps1`、`Install-Runner.ps1` 和 `Update-Runner.ps1`。源码按职责分目录，发布包保留 `scripts/runner/` 布局，已安装的命令、计划任务和项目登记路径不变。
+
+| 目录 | 职责 |
 | --- | --- |
-| `Session.cs` | WTS 枚举、会话身份和唯一候选筛选 |
-| `Update-Runner.ps1` | 通过原有 refresh 票据进入本机队列，备份、替换、自检和回滚。更新路径和命令只在更新进程内使用 |
-| `Queue.cs` | 排序、存活检查、超时、暂停、保留队列位置、退出优先级和耗时分布 |
-| `Dispatch.cs` | 跨进程互斥、唤醒、队首派发、调度回执 |
-| `Observation.cs`、`JobProcess.cs` | 按任务建立临时管道，校验进程归属，按需读取测试窗口和前台客户区 |
-| `ViewClient.cs`、`JobView.cs` | 复用窗口启动器和观察管道，绑定单个任务。查看器在来源会话显示画面，不持有队列位置或桌面租约 |
-| `Group.ps1` | 用一个队列位置串行派发多个子任务。组摘要只记录进度，独立执行回执决定结果 |
-| `LegacyGroup.ps1` | 复用组位置，检查剩余时间、受管会话和旧入口回执。FrameRai 只接受已链接目录下的两份对照快照 |
-| `projects/framerai/Install-Comparison.ps1`、`Resolve-Comparison.ps1` | [一次性适配旧入口](installation.md#framerai-reimportmonitor)，在各任务目录内校验并绑定清单。适配器单独从源码部署 |
-| `Queue.ps1`、`Session.ps1` | 原调用接口、磁盘格式、项目权限复核和系统调用 |
-| `Invoke-ConsoleTest.ps1` | 显式本机测试的独立入口，校验当前控制台和原排队任务，不经过 RDP 工作进程 |
-| `ExitChoices.ps1` | 一次性退出选择、跨对话提醒和送达确认 |
-| `AutoDesktop.ps1`、`WorkerSupport.ps1` | 连接生命周期、工作进程和产物验证 |
-| `skills/rdp-test-runner/scripts/McpServer.cs`、`McpTools.cs` | 可选的本地 stdio 接口。协议收发和并发控制与工具参数、回执筛选分开维护 |
-| `PicPickStartup.cs`、`Set-PicPickStartup.ps1` | 登录归属复核与旧版 PicPick 恢复支持 |
-| `Get-StartupDiagnostics.ps1` | 只读检查启动来源和受管会话的进程 |
+| [src/core](../src/core) | `Session.cs` 筛选 WTS 会话，`Queue.cs` 管理排序、暂停、存活检查与估时，`Dispatch.cs` 处理跨进程互斥、唤醒、派发与回执。`Common.ps1`、`Session.ps1` 提供共享接口 |
+| [src/cli](../src/cli) | `rdp-test.ps1` 分发命令。`Invoke-ConsoleTest.ps1` 单独校验控制台和排队任务。同目录还有项目登记、自动授权与空闲时间设置 |
+| [src/queue](../src/queue) | `Queue.ps1`、`External.ps1` 处理交接与外部会话。`Group.ps1`、`LegacyGroup.ps1` 共用一个队列位置连续派发，单项结果以各自的执行回执为准 |
+| [src/desktop](../src/desktop) | `AutoDesktop.ps1` 管理连接生命周期。`JobView.cs`、`ViewClient.cs` 绑定单个任务，查看器不持有队列位置或桌面租约 |
+| [src/worker](../src/worker) | `Worker.ps1`、`WorkerSupport.ps1` 执行测试并验证产物。`JobProcess.cs`、`Observation.cs` 校验进程归属并按需观察窗口，`probe/` 存放会话探测脚本 |
+| [src/access](../src/access) | `Launch.cs`、`ExitReview.cs` 实现启动与退出助手，`ExitChoices.ps1` 处理逐次确认、跨对话提醒和送达回执 |
+| [src/startup](../src/startup) | 自启动管理、过滤、观察与配置恢复，含旧版 PicPick 恢复支持。`Get-StartupDiagnostics.ps1` 只读检查启动来源和会话进程 |
+| [src/setup](../src/setup) | 安装、升级历史与移除执行任务。`Update-Runner.ps1` 通过 `refresh` 票据排队，负责备份、替换、自检和回滚 |
+| [skills/rdp-test-runner](../skills/rdp-test-runner) | Skill 与调用脚本。`McpServer.cs` 负责协议收发和并发控制，`McpTools.cs` 处理工具参数与回执筛选 |
+| [projects](../projects) | 独立窗口示例和 [FrameRai 旧入口适配器](installation.md#framerai-reimportmonitor)，按项目单独部署。`Install-Comparison.ps1`、`Resolve-Comparison.ps1` 为每个任务校验并绑定对照清单 |
+| [tests](../tests) | 按职责分组的离线回归、测试辅助程序及 `live/` 中的真实桌面验收 |
+| [tools](../tools) | 源码与发布包路径映射、发布前升级历史维护 |
+
+[RunnerLayout.ps1](../tools/RunnerLayout.ps1) 按 `Get-RdpRunnerFiles` 文件清单和安装工具清单查找源码。同一个部署路径必须只对应一个源文件。在模块间移动文件时保留文件名和模块内相对路径。新增部署文件还需核对升级历史。请勿直接执行 `src/setup` 中尚未与依赖放在一起的安装脚本。
 
 安装和升级时，系统编译器把会话、队列、调度和桌面连接所需的非图形代码编译为 `RdpCore.dll`，普通权限进程按需加载。Viewer.cs 的 ActiveX 连接和登录逻辑只编入桌面宿主，桌面查询无需反复编译。源码回归可在进程内编译。提升权限的临时助手编入所需的会话查询代码，不加载该调度库。
 
@@ -30,6 +30,8 @@
 StartupManager.cs 提供按需界面，StartupStore.cs 和 StartupPolicy.cs 分别负责原始入口、恢复和准入。StartupFilter.cs 只接收已登记入口的内容摘要。回归用内存模拟 Run 项、临时快捷方式和独立的非输入桌面。
 
 StartupObservation.cs 由连接器采样，管理器只读展示。仅处理通过归属校验的自动登录，前 12 秒按连接器约 400 毫秒的轮询间隔采样，随后约每 2 秒一次，约 45 秒后停止。同路径的并发实例先合计工作集，再求各采样中的最大值。仅保留最近一次登录的摘要，按登录时间和会话号与连接器回执匹配。任何一项诊断失败均不改变授权、队列、空闲计时或注销判断。
+
+在 `ConnectChild` 前，连接器只在已确认的控制台会话采集基线。登录后的 45 秒内复用现有进程枚举，约每两秒对比一次。内存中按完整路径分组，并按 PID 和创建时间判断原实例是否存活。仅保存名称摘要、变化类型、相对时间和覆盖度，读取时绑定来源会话、目标会话、登录时间和本轮连接标识摘要。采样会漏掉短暂变化，部分进程可能不可读。打包应用清单仅在显式诊断时枚举，不增加排队或登录的清单扫描。
 
 ### 静默估时
 
@@ -53,7 +55,7 @@ CLI 在返回队列视图或未完成任务状态时计算估算。先在锁内�
 .\tests\Invoke-OfflineTests.ps1 -Suite Mcp,McpQueue,Group
 ~~~
 
-新增 `Test-*.ps1` 时先在入口里归类，否则检查会报错。`InputIsolation`、`Recovery`、`DesktopLoss` 需要专用桌面，只能单独运行。`ConsoleTest` 使用模拟会话和静默程序。
+离线测试按需在 `.deps/test-runner/` 生成与安装包布局相同的测试副本，文件内容改变后使用新目录。新增 `Test-*.ps1` 时先在入口里归类，否则检查会报错。`InputIsolation`、`Recovery`、`DesktopLoss` 需要专用桌面，只能单独运行。`ConsoleTest` 使用模拟会话和静默程序。
 
 | 关注点 | 推荐组 |
 | --- | --- |
@@ -81,10 +83,10 @@ MCP 每个连接最多同时处理 4 次工具调用，等待最多占 2 个位�
 
 真实验收按[连续对照说明](usage.md#framerai-reimportmonitor)核对三项共用同一组 ID、队列序号和受管会话，子任务 ID 各异。通过 MCP 提交时，先验证未授权拒绝，再用已获授权的一对快照提交，换客户端按原 ID 等待。回执应与原任务逐项一致。超时后等待旧任务和共享锁释放，禁止重放仍在执行的子项。
 
-`Test-Queue.ps1 -FullGrace` 另测完整的 60 秒等待期。分别运行 `Test-ExitReview.ps1 -SlowDispatch` 和 `Test-ExitReview.ps1 -SlowPreparation`，用真实文件锁模拟约 30 秒接单和 24 秒校验。两项都不请求提升权限。
+`tests/queue/Test-Queue.ps1 -FullGrace` 另测完整的 60 秒等待期。分别运行 `tests/access/Test-ExitReview.ps1 -SlowDispatch` 和 `tests/access/Test-ExitReview.ps1 -SlowPreparation`，用真实文件锁模拟约 30 秒接单和 24 秒校验。两项都不请求提升权限。
 
 排查相邻任务交接时，分别计算上一项 `finished` 到下一项 `requestedAt` 的间隔、下一项 `requestedAt` 到 `started` 的执行器启动耗时。排队派发的 `<id>.dispatch.json` 在 `timing` 下记录队首时间、忙碌次数、最终一轮锁等待、队列扫描、会话和快照复核等耗时。计数可能跨多轮，不能把一次扫描的毫秒数当作全部等待时间。
 
 ## 独立 RDP 验证
 
-`Test-DesktopHost.ps1` 在非输入桌面加载系统连接控件，不发起登录。`Test-InputIsolation.ps1` 需要已经登记窗口示例的独立 RDP。它统计工作桌面前台窗口及输入变化次数，不记录坐标、按键内容或窗口标题。采样本身无法确认每次输入的来源。`Test-Recovery.ps1` 和 `Test-DesktopLoss.ps1` 需要另外登记 [恢复测试清单](../tests/recovery/desktop-tests.json) 并预留专用测试会话。
+`tests/desktop/Test-DesktopHost.ps1` 在非输入桌面加载系统连接控件，不发起登录。`tests/live/Test-InputIsolation.ps1` 需要已经登记窗口示例的独立 RDP。它统计工作桌面前台窗口及输入变化次数，不记录坐标、按键内容或窗口标题。采样本身无法确认每次输入的来源。`tests/live/Test-Recovery.ps1` 和 `tests/live/Test-DesktopLoss.ps1` 需要另外登记 [恢复测试清单](../tests/recovery/desktop-tests.json) 并预留专用测试会话。

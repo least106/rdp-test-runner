@@ -83,6 +83,14 @@ if ($p.ExitCode) { throw 'Check the original PicPick rule and backup.' }
 
 Use `& "$runner\Get-StartupDiagnostics.ps1" -Name picpick,explorer -Json` for read-only inspection. Name-based source matches are leads. Check `partialSources` for incomplete results. Only `scope=managed` includes instance counts and working sets (including shared pages). A true `skipRecorded` indicates at least one skipped startup for this image name in the current logon. Manual launches remain possible.
 
+### Changes on the work desktop during sign-in
+
+Run `& "$runner\Get-StartupDiagnostics.ps1" -Name example,editor -Json` as a standard user before testing or after automatic sign-out. Omit `-Name` to include all identified entries. This command neither signs in nor modifies startup settings.
+
+- `packagedStartup` identifies a declared startup task. Each `packagedTasks` entry separates the manifest default (`manifestEnabled`) from the current user's locally recorded `state`, including user and policy choices. Unrecognized values remain `unknown`. Same-name declarations stay separate and read-only. If the native Appx module is missing, check `partialSources`. No compatibility process starts.
+- `loginImpact` describes the last verified managed sign-in. Check `sessionId` and `sampledUtc` separately from live session data. Only names in this report can appear under `changes`. An image can appear (`started`), lose all original instances (`exited`), or gain a new instance at the same path after all original identities are gone (`replaced`). `observedMs` is relative to sampling after sign-in. A name match or timing coincidence cannot establish what launched the app.
+- A null report means evidence is unavailable. `finished=false` indicates a shorter observation window. `limited=true` flags incomplete coverage, including unreadable processes. An empty list means no matching change was observed. The diagnostic never cancels work or closes applications.
+
 ## Upgrade
 
 Run the updater from a verified release extracted into a new folder. On a stock v0.3.x installation the update joins the queue for the same Windows submitter. Other projects can keep submitting jobs. Stock v0.1.0 and v0.2.0 through v0.2.21 still require an idle runner. Open PowerShell 7 inside the new `rdp-test-runner` folder and adjust `$runner` for custom installations. Keep `UpgradeHistory.ps1` and `UpgradeHistory.json` beside `Update-Runner.ps1` so the updater can verify older sources.
