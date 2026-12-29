@@ -26,6 +26,21 @@ approval_mode = "prompt"
 - 在新对话里先用 `rdp_projects` 核对列表。工具调用超时为首次创建桌面预留时间。取消任务需要单独确认。
 - 执行器默认位于 `%LOCALAPPDATA%\RdpTestRunner`。如需指定其他位置，在脚本路径后追加两个参数 `'-InstallRoot', 'D:\Tools\RdpTestRunner'`。此入口忽略 `RDP_TEST_RUNNER_HOME`。
 
+## 双通道预览
+
+使用预览分支的同版 Skill 与执行器，并重启 MCP 客户端。已有调用不填 `channel`，继续使用原 RDP 路径。双通道按安装目录共用 ID，`rdp_queue` 顶层仍为 RDP，`sandbox` 单独显示排位。
+
+1. 操作人先在本机为可离线运行的普通 EXE [登记沙盒授权](../skills/rdp-test-runner/references/setup.md#断网沙盒)。授权只覆盖当前账号下的项目、套件、登记版本和快照。沙盒没有网络，固定 2 GiB。RDP 自动审批不包含沙盒许可。
+2. 生成并保存 `requestId`。按下例调用 `rdp_plan`，替换示例值。它会返回选择理由和资源预算，不占队位，也不保留资源。确认后将相同参数交给 `rdp_submit`。
+
+~~~json
+{"project":"sample","suite":"smoke","requestId":"<32 位小写十六进制>","snapshot":"<审核过的 SHA-256>","channel":"auto","portable":true,"network":"offline","load":"light","repeat":2}
+~~~
+
+- `auto` 只有在明确可移植时才考虑沙盒。`network=offline` 或重复 2 至 10 次均限定同一沙盒。`requiresHost=true`、`network=required` 或 `peakMiB` 超过 1280 均限定 RDP。指定 `sandbox`、`rdp` 或会话号后绝不换位置。专用会话按[原流程](#指定外部-rdp)逐次授权，用 `rdp_submit_external` 加 `channel=rdp`、可选的 `load` 和 `peakMiB`。
+- `blocked` 或 `deferred` 且 `admitted=false` 时没有新任务入队。资源恢复后同一 ID 再提交会先查已有决定。已入队的沙盒会等资源恢复。双通道 RDP 在派发前再采样，不足时保留排位。两边均不抢占在跑的任务。详见[预算规则](../prototypes/queue/README.md)。
+- 用 `rdp_status`、`rdp_wait` 查询原 ID。`running` 表示已领取，应用窗口可能尚未就绪。沙盒的 `passed` 还需核对每项 `exitCode`、回收标记和项目断言。遇到 `dispatchUnknown` 或 `needsReview` 保留原 ID，按[恢复说明](../prototypes/queue/README.md#中断和交接)处理。MCP 不接受本机路径、运行库或恢复授权。
+
 ## 跑一次测试
 
 可以这样请求 Codex。

@@ -21,7 +21,7 @@ function Add-VerifiedReceipt($Ticket){
     $key=$Ticket.Id
     $null=[IO.Directory]::CreateDirectory("$labBase\$key")
     [IO.File]::WriteAllText("$labBase\$key\watch.ready",'test')
-    $record=@{schema=1;lab=$key;backend='sandbox';ownerSid=$identity.UserSid;console=$Ticket.Origin
+    $record=@{schema=1;lab=$key;backend='sandbox';ownerSid=$identity.UserSid;console=$Ticket.Origin;logon=$Ticket.OriginLogon
         project=$Ticket.Project;suite=$Ticket.Suite;snapshot=$Ticket.Snapshot;jobs=@('b'*32);phase='finished'
         memoryMiB=2048;state='completed';stagedMs=5;stopVerified=$true;results=@(@{ok=$true})}
     Write-RdpJson "$labBase\$key\result.json" $record
@@ -37,6 +37,12 @@ try{
         throw 'Capacity wait consumed a claim.'
     }
     $script:free=9999
+    $native=[IO.File]::Open("$labBase\queue\$($identity.UserSid)\native.lock",'Open','ReadWrite','None')
+    try {
+        if((Reserve-SandboxStart $first) -cne 'startBusy' -or $store.Find($first.Id).State -cne 'queued'){
+            throw 'Sandbox started during a pending native submission.'
+        }
+    }finally{$native.Dispose()}
     if((Reserve-SandboxStart $first) -or $store.Find($first.Id).State -cne 'preparing'){throw 'Missing reservation.'}
     $retired=[Collections.Generic.List[string]]::new()
     # Simulate a pump dying before checkpoint creation, a completed test whose

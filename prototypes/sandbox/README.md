@@ -1,6 +1,6 @@
 # v0.4 实验 · 在 RDP 旁运行断网 Windows 沙盒
 
-这个原型只解决一个问题。专用 RDP 正由人操作时，另一个普通权限 GUI 套件能否同时在本地完成？本机已用人工短码和 FrameRai 验证。[双通道队列原型](../queue/README.md)可以显式提交和等待沙盒任务。本文是单实例实验入口，不经过队列。两种方式都不安装服务，不改现有 MCP、Skill 或自动授权。
+专用 RDP 正由人操作时，另一份普通权限 GUI 套件可在资源允许时交给断网沙盒。日常使用请走[双通道队列](../queue/README.md)或[本地 MCP](../../docs/mcp.md#双通道预览)。本文是单实例实验入口，复用同一安装的状态目录和实例保护，遇到排队任务或归属未决时停止。它不会创建自动授权。
 
 ## 运行一份已核对的快照
 
@@ -9,6 +9,7 @@
 ~~~powershell
 $pwsh = 'C:\Program Files\PowerShell\7\pwsh.exe'
 $lab = '.\prototypes\sandbox'
+$state = "$env:LOCALAPPDATA\RdpTestRunner\state\background"
 & $pwsh -NoProfile -NonInteractive -File "$lab\Test-Lab.ps1"
 
 # 查看登记记录，核对套件与源快照后填写预期的完整摘要。不要自动信任最新的登记记录。
@@ -18,13 +19,13 @@ $crt = '<本机 x64\Microsoft.VC145.CRT 目录的绝对路径>'
 $id = [guid]::NewGuid().ToString('N')
 & $pwsh -NoProfile -NonInteractive -File "$lab\Invoke-SandboxLab.ps1" `
     -Project framerai -Suite dropdowns -Snapshot $snapshot -LabId $id -VcRuntime $crt -Repeat 3
-if ($LASTEXITCODE) { throw "核对 .deps\sandbox040\$id\result.json" }
-& "$lab\fixtures\Confirm-Dropdowns.ps1" -Directory ".deps\sandbox040\$id" -Snapshot $snapshot
+if ($LASTEXITCODE) { throw "核对 $state\$id\result.json" }
+& "$lab\fixtures\Confirm-Dropdowns.ps1" -Directory "$state\$id" -Snapshot $snapshot
 ~~~
 
 - 通用入口读取项目清单，要求普通权限、无交互、无高负载程序声明的 `asInvoker` EXE。只引用快照内资源及 `{output}`，宿主机上的工具、盘符和环境不会自动带入。所有依赖都随快照提供时可省略 `-VcRuntime`。本次 FrameRai 另带 5 个经过微软签名检查的 VC++ DLL，哈希单列在回执中。
 - 新实例默认 2048 MiB，可用 `-MemoryMiB` 指定 2048 至 4096。可用物理内存须比配置值至少多 1536 MiB。`-Repeat` 取 1 至 10，同一来宾顺序执行，复用副本，工作目录和缓存可能保留。每次独立 ID 和输出，首个失败停止。单次上限取套件时限与 180 秒的较小值，宿主轮询另有 420 秒上限，启动和回收操作另计。
-- `.deps\sandbox040\<id>` 中的 `ready.json` 记录检查结果，`result.json` 记录各次耗时、退出码和回收状态。`output` 留存来宾回执和产物。`stopVerified` 表示已确认本次实例消失、查看器退出。`inputRemoved` 只指暂存输入已清除。执行器通过不代替项目断言。
+- `%LOCALAPPDATA%\RdpTestRunner\state\background\<id>` 中的 `ready.json` 记录检查结果，`result.json` 记录各次耗时、退出码和回收状态。`output` 留存来宾回执和产物。`stopVerified` 表示已确认本次实例消失、查看器退出。`inputRemoved` 只指暂存输入已清除。执行器通过不代替项目断言。
 - `-WaitForStart` 用于协调并发验证。看到 `ready.json` 后，75 秒内在同目录创建空文件 `start`。运行期间在该目录创建 `cancel` 可请求取消。请让执行器完成回收再核对结果。
 
 ### 反向启动与断线演练
@@ -38,7 +39,7 @@ if ($LASTEXITCODE) { throw "核对 .deps\sandbox040\$id\result.json" }
 5. 用同一份时间线核实任务顺序、断开期间的执行情况和重连身份。默认第 7 项为断线期间的最后一项。如果安排第 8 项也在断线期间完成，在观察器和核验器上同时使用 `-LastOfflineStep 8`。实际状态与计划不符时核验会失败。
 
 ~~~powershell
-& "$lab\fixtures\Confirm-Disconnect.ps1" -Directory ".deps\sandbox040\$id" `
+& "$lab\fixtures\Confirm-Disconnect.ps1" -Directory "$state\$id" `
     -Snapshot $snapshot -JobId $rdpJobId -ManualSnapshot $manualSnapshot -LastOfflineStep 8
 ~~~
 
@@ -59,7 +60,7 @@ if ($LASTEXITCODE) { throw "核对 .deps\sandbox040\$id\result.json" }
 
 创建、停止、派发和输入都不自动重发。仅在读取列表超时或指定的服务取消错误时重查一次。上次回收后 8 至 11 秒内，若旧沙盒服务的会话、路径、PID 和创建时间仍然匹配，最多等待 3 秒。即使服务退出也须重新核对实例。
 
-如果创建回执丢失、上次停止请求未确认或原实例已由本人关闭，先核对原实验记录及沙盒列表。**仅当本人已确认没有沙盒或在途请求**，才可在原控制台用原 ID 明确收尾。
+如果创建回执丢失、上次停止请求未确认或原实例已由本人关闭，先核对原实验记录及沙盒列表。**仅当本人已确认没有沙盒或在途请求**，才可在原控制台用原 ID 明确收尾。只适用于原系统启动周期、原控制台登录期。
 
 ~~~powershell
 & $pwsh -NoProfile -NonInteractive -File "$lab\Invoke-SandboxLab.ps1" -Recover -LabId $id -ConfirmNoInstance
@@ -67,12 +68,16 @@ if ($LASTEXITCODE) { throw "核对 .deps\sandbox040\$id\result.json" }
 
 此命令核对原请求与检查点，等待旧服务退出并再次确认空列表。发现活动客户端、查看器或实例时拒绝。核对成功将原任务记为失败，保留待核实的旧回执并唤醒队列。不得把这一步当作测试通过或超时后的自动清理。运行 `Test-Recovery.ps1` 可离线检查这些分支。
 
+### 已重启或重新登录
+
+旧登录的身份和单调时钟已无法复核。不要用 `-ConfirmNoInstance` 越过校验，也不要删除锁或改动状态文件。停止向沙盒提交新任务，保留安装目录下 `state\background` 中的 `owner.json`、原 ID 目录与对应队列记录。核对 Windows 沙盒列表、原 ID 和已有的终态回执，将没有终态证据的请求记为待人工核查。交由维护者根据原始记录处理，不能自行推断成功、重放旧测试或按名称结束实例。此版本尚无跨重启的自动归档命令。
+
 ## 前台诊断
 
 单实例和显式沙盒队列均可加 `-TraceQtShortcuts`。来宾在受限令牌和断网检查后记录前台进程名、PID、窗口类与相对时间，覆盖部署、等待、运行和用例间隔。前台时间线 `output/foreground.jsonl` 不采集标题、键入内容或工作桌面，事件最多 1024 条，截断另有标志。Qt 自身的快捷键日志可能包含测试键值，仅对无敏感输入的合成测试开启。
 
 ~~~powershell
-& "$lab\fixtures\Read-Foreground.ps1" -Directory ".deps\sandbox040\$id" |
+& "$lab\fixtures\Read-Foreground.ps1" -Directory "$state\$id" |
     Format-Table step,phase,traceMs,ms,maxGapMs,processName,windowClass,own
 ~~~
 
@@ -101,7 +106,7 @@ if ($LASTEXITCODE) { throw "核对 .deps\sandbox040\$id\result.json" }
 `fixtures\New-ManualCheck.ps1 -Destination <新的绝对路径>` 生成临时套件 `sandbox-manual/confirm`。按现有执行器流程登记，仅向本人确认过的可见专用 RDP 提交该交互任务。不要在宿主直接打开样例。短码输入框只收四位数字，在该控件禁用输入法，避免输入法启动的辅助进程拖延任务退出。只记录状态和时间，不保存短码。确认后保留约 30 秒进度记录，窗口自行关闭。沙盒预热后启动连续测试，人在 RDP 输入短码并点击确认。结束后运行下列核验。
 
 ~~~powershell
-& "$lab\fixtures\Confirm-Overlap.ps1" -Directory ".deps\sandbox040\$id" `
+& "$lab\fixtures\Confirm-Overlap.ps1" -Directory "$state\$id" `
     -Snapshot $snapshot -JobId $rdpJobId -ManualSnapshot $manualSnapshot
 ~~~
 

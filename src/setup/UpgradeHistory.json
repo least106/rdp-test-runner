@@ -1,4 +1,20 @@
 {
+  "Admission.ps1": [null],
+  "Channels.ps1": [null],
+  "Invoke-BackgroundTest.ps1": [null],
+  "Invoke-NativeHandoff.ps1": [null],
+  "LaneStore.cs": [null],
+  "RdpLane.ps1": [null],
+  "Routing.ps1": [null],
+  "SandboxPump.ps1": [null],
+  "GuestToken.cs": [null],
+  "Invoke-SandboxLab.ps1": [null],
+  "LabWatch.cs": [null],
+  "PrivateDisplay.cs": [null],
+  "Recovery.ps1": [null],
+  "Sandbox.ps1": [null],
+  "SandboxGuest.cs": [null],
+  "Set-SandboxApproval.ps1": [null],
   "HostBudget.cs": [
     null
   ],

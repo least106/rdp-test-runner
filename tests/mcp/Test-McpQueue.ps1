@@ -501,6 +501,30 @@ function Get-RdpTask {
     Assert-McpQueue (!$declined.canSubmit -and $declined.phase -ceq 'expired' -and $bad.isError -and
         $bad.structuredContent.reason -ceq 'approvalExpired' -and !(Test-Path "$inbox\$expiredId.*")) 'Expired permission started an external job.'
     'PASS expired permissions cannot enter the queue'
+    # Complete the flat installation for the opt-in path. An existing client
+    # and a fresh one use the same Skill and fake native scheduler.
+    foreach($name in 'Admission.ps1','Channels.ps1','Invoke-BackgroundTest.ps1','Invoke-NativeHandoff.ps1',
+        'LaneStore.cs','RdpLane.ps1','Routing.ps1','SandboxPump.ps1','Sandbox.ps1'){
+        [IO.File]::Copy("$root\$name","$lab\$name")
+    }
+    [IO.File]::AppendAllText("$lab\Admission.ps1",[Environment]::NewLine + @'
+function Get-HostSample {Get-RdpCapacitySample}
+function Get-SandboxPeer {'idle'}
+'@)
+    $routed=[guid]::NewGuid().ToString('N')
+    $decision=& "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -File $entry -InstallRoot $lab -Action authorizeExternal -Project example -Suite first -SessionId 3 -Snapshot $reg.snapshot -RequestId $routed |ConvertFrom-Json
+    Assert-McpQueue ($decision.canSubmit -and $LASTEXITCODE -eq 0) 'Missing routed decision.'
+    $routable=@{project='example';suite='first';sessionId=3;snapshot=$reg.snapshot;requestId=$routed;channel='rdp';load='normal'}
+    $sent=Invoke-McpTestTool $two rdp_submit_external $routable
+    Assert-McpQueue (!$sent.isError -and $sent.structuredContent.channel -ceq 'rdp' -and
+        $sent.structuredContent.budget.requiredMiB -eq 4096) "Missing routed submission. $($sent.structuredContent|ConvertTo-Json -Compress)"
+    $one=Start-McpTestClient -InstallRoot $lab
+    $again=Invoke-McpTestTool $one rdp_submit_external $routable
+    $bound=Read-RdpJson "$inbox\$routed.json"
+    Assert-McpQueue (!$again.isError -and $again.structuredContent.id -ceq $routed -and
+        $bound.startCapacity.requiredMiB -eq 4096 -and $bound.startCapacity.freeMiB -eq 6144 -and
+        @([IO.File]::ReadAllLines("$lab\dispatch.log")|Where-Object {$_ -eq $routed}).Count -eq 1) 'Routed native lease lost the receipt or dispatched twice.'
+    'PASS routed external handoff, native capacity and single-use dispatch across clients'
 } finally {
     if ($lock) { $lock.Dispose() }
     try { Stop-McpTestClient $one } finally { Stop-McpTestClient $two }

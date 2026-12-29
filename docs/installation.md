@@ -2,6 +2,19 @@
 
 [首页](../README.md) · [English](installation.en.md) · [下载 ZIP 和 SHA-256](https://github.com/least106/windows-background-ui-runner/releases/latest)
 
+## v0.4 预览
+
+上方链接指向稳定版。预览请先等待旧沙盒实验结束，再在已核对的 `codex/v0.4-preview` 检出目录用 64 位 PowerShell 7.6+ 构建独立包。
+
+~~~powershell
+$kit = .\Install-Skill.ps1 -SkillsDirectory (Join-Path $env:TEMP ([guid]::NewGuid().ToString('N')))
+Set-Location -LiteralPath $kit
+~~~
+
+已有执行器时从此目录执行[升级](#升级)，成功后用同一包更新 Skill。新机按下文初始化。重新连接 MCP 后应可发现 `rdp_plan`。预览服务标识为 `0.4.0-preview.1`，复用 `0.3.22.0` 的宿主程序集。原 RDP 用法无需开启沙盒。要运行断网沙盒，请先核对[所需组件和快照授权](../skills/rdp-test-runner/references/setup.md#断网沙盒)。
+
+## 运行环境
+
 推荐使用 [PowerShell 7.6 或更高的 7.x 版本](https://learn.microsoft.com/zh-cn/powershell/scripting/install/install-powershell-on-windows)，Windows PowerShell 5.1 为可选兼容环境。请使用 64 位安装程序，为所有用户安装到 `%ProgramFiles%\PowerShell\7`。部署和运行使用 Windows 自带的 .NET Framework 编译器，无需安装 .NET SDK。
 
 无控制台执行器优先选用上述目录中的 `pwsh.exe`。没有合适的版本时才查找系统的 `powershell.exe`。任务开始后不会换版本重试。脚本套件和绘制探针沿用执行进程的版本，队列调度沿用提交端版本。可在 `started.json` 和 `result.json` 中查看 `workerEdition` 与 `workerPowerShell`。旧版直接以 Windows PowerShell 启动的计划任务会保留原入口。

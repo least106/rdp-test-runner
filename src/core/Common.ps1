@@ -8,6 +8,8 @@ function Get-RdpRunnerFiles {
     'Set-PicPickStartup.ps1','PicPickStartup.cs','Restore-PicPickStartup.cmd','Get-StartupDiagnostics.ps1',
     'Worker.ps1','WorkerSupport.ps1','JobProcess.cs','Observation.cs','JobView.cs','ViewClient.cs','Group.ps1','LegacyGroup.ps1',
     'ProcessActivity.cs','Launch.cs','ExitReview.cs',
+    'Admission.ps1','Channels.ps1','Invoke-BackgroundTest.ps1','Invoke-NativeHandoff.ps1','LaneStore.cs','RdpLane.ps1','Routing.ps1','SandboxPump.ps1',
+    'GuestToken.cs','Invoke-SandboxLab.ps1','LabWatch.cs','PrivateDisplay.cs','Recovery.ps1','Sandbox.ps1','SandboxGuest.cs','Set-SandboxApproval.ps1',
     'Queue.ps1','External.ps1','ExitChoices.ps1','rdp-test.ps1','Invoke-ConsoleTest.ps1','Register-Project.ps1','Remove-RunnerTask.ps1','probe\Test-Desktop.ps1'
 }
 

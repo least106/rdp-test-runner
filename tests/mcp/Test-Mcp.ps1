@@ -544,12 +544,12 @@ switch ($action) {
     $reply = Read-McpTestReply $server
     Assert-Mcp ($reply.result.protocolVersion -ceq '2025-11-25') 'Failed version negotiation.'
     Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and
-        $reply.result.serverInfo.version -ceq (Get-RdpRunnerVersion).ToString(3)) 'Stale MCP package version.'
+        $reply.result.serverInfo.version -ceq '0.4.0-preview.1') 'Stale MCP package version.'
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/list","id":1}' -32600
     Send-McpTestMessage $server @{jsonrpc='2.0';method='notifications/initialized'}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/list';id=2}
     $tools = (Read-McpTestReply $server).result.tools
-    Assert-Mcp ($tools.Count -eq 15 -and !($tools | Where-Object { $_.inputSchema.additionalProperties -ne $false }) -and
+    Assert-Mcp ($tools.Count -eq 16 -and !($tools | Where-Object { $_.inputSchema.additionalProperties -ne $false }) -and
         ($tools | Where-Object { $_.annotations.destructiveHint }).Count -eq 5) 'Check tool schemas.'
     $external=$tools|Where-Object name -CEQ rdp_submit_external
     Assert-Mcp ($external.annotations.destructiveHint -and !$external.annotations.readOnlyHint -and

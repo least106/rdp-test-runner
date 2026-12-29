@@ -12,11 +12,12 @@ param(
     [Parameter(ParameterSetName='Run')][switch]$Step,
     [Parameter(ParameterSetName='Run')][switch]$TraceQtShortcuts,
     [Parameter(ParameterSetName='Run')][switch]$QueueMember,
+    [Parameter(ParameterSetName='Run')][ValidatePattern('\A[a-f0-9]{32}\z')][string]$SandboxApproval,
     [Parameter(ParameterSetName='Run')][scriptblock]$OnPrepared,
     [Parameter(Mandatory,ParameterSetName='Recovery')][switch]$Recover,
     [Parameter(ParameterSetName='Recovery')][switch]$ConfirmNoInstance,
     [Parameter(ParameterSetName='Run')][Parameter(Mandatory,ParameterSetName='Recovery')][guid]$LabId=[guid]::NewGuid(),
-    [string]$InstallRoot="$env:LOCALAPPDATA\RdpTestRunner"
+    [string]$InstallRoot=$(if([IO.File]::Exists("$PSScriptRoot\runner.json")){$PSScriptRoot}else{Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'RdpTestRunner'})
 )
 $ErrorActionPreference='Stop'
 if([bool]$QueueMember -ne [bool]$OnPrepared){throw 'A queued lab requires its original claim callback.'}
@@ -49,6 +50,8 @@ function Invoke-LabJobs {
                 Wait-LabFile "continue-$($state.results.Count+1)" $left -Local
             }
             # Commit the intent BEFORE exposing the ID. Never write this gate again, even after a torn write.
+            Assert-LabApproval $state $bound $caller.UserSid
+            Assert-LabRegistration $state $bound $caller.UserSid
             $state.state='running'
             $state.inFlight=@{id=$id;sentMs=Get-LabMs}
             Save-LabCheckpoint
@@ -118,12 +121,14 @@ function Read-LabTerminal {
     $record
 }
 
-$base=[IO.Path]::GetFullPath("$PSScriptRoot\..\..\.deps\sandbox040")
+$base=Get-LabBase $InstallRoot
+$logon=Get-RdpLogonTime $caller.Session
+if($logon -le 0){throw 'Missing console login identity.'}
 $root=Join-Path $base $LabId.ToString('N')
 if($Recover){
     foreach($dir in (Split-Path $base -Parent),$base,$root){Assert-LabDirectory $dir}
     $done=Read-LabTerminal
-    if($done){
+    if($done -and !(Test-Path -LiteralPath "$base\owner.json")){
         Resume-LabQueue $done
         $done|ConvertTo-Json -Depth 10
         if($done.state -ne 'completed'){exit 1}
@@ -139,8 +144,8 @@ $viewer="$($app.InstallLocation)\WindowsSandboxRemoteSession.exe"
 Add-Type -Path "$PSScriptRoot\PrivateDisplay.cs"
 [SandboxLab.PrivateDisplay]::RequireDefault()
 if(!$Recover){
-    $root=Initialize-LabRoot "$PSScriptRoot\..\.." $LabId
     $state=[ordered]@{schema=1;lab=$LabId.ToString('N');backend='sandbox';version=$app.Version;project=$Project;suite=$Suite
+        logon=$logon;sandboxApproval=$SandboxApproval;vcRuntime=[string]$VcRuntime
         ownerSid=$caller.UserSid;console=$caller.Session;snapshot=$Snapshot;waitForStart=[bool]$WaitForStart;step=[bool]$Step;traceQtShortcuts=[bool]$TraceQtShortcuts
         queueMember=[bool]$QueueMember;controllerPid=$PID;controllerCreated=[Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().ToFileTimeUtc()
         started=[datetime]::UtcNow.ToString('o');epochMs=[Environment]::TickCount64;memoryMiB=$MemoryMiB
@@ -152,22 +157,38 @@ $outputRoot="$root\output"
 $display=$lock=$null
 $owned=$false
 $closing=$false
-$canFinalize=!$Recover
+$canFinalize=$false
+$ownsLedger=$false
+$machine=$null
+$acquired=$false
 try{
+    $machine=[Threading.Mutex]::new($false,'Global\RdpTestRunner.Sandbox.v1')
+    try{$acquired=$machine.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true}
+    if(!$acquired){throw 'Another sandbox controller is active. No action taken.'}
+    if((Test-Path -LiteralPath "$base\instance.lock") -and
+       ([IO.File]::GetAttributes("$base\instance.lock") -band [IO.FileAttributes]::ReparsePoint)){throw 'Linked sandbox lock.'}
     try {$lock=[IO.File]::Open("$base\instance.lock",'OpenOrCreate','ReadWrite','None')}
     catch [IO.IOException] {throw 'Another sandbox lab holds the lock. No action taken.'}
     if($Recover){
         # Repeat after taking the lock. A second client might have finished while Add-Type was running.
         $done=Read-LabTerminal
         if($done){
+            if(Test-Path -LiteralPath "$base\owner.json"){Clear-LabOwner $done}
             $lock.Dispose()
             $lock=$null
+            $machine.ReleaseMutex()
+            $acquired=$false
             Resume-LabQueue $done
             $done|ConvertTo-Json -Depth 10
             if($done.state -ne 'completed'){exit 1}
             return
         }
         $state=Read-LabRecord checkpoint
+        if($state.logon -ne $logon){throw 'Console login changed. No action taken.'}
+        if($state.stagedMs -or (Test-Path -LiteralPath "$base\owner.json")){
+            Confirm-LabOwner $state
+            $ownsLedger=$true
+        }
         Confirm-LabProgress
         if($state.version -ne $app.Version){throw 'Sandbox version changed. No action taken.'}
         $state.recoveries++
@@ -219,17 +240,22 @@ try{
             if(!$closing){
                 $bound=Resolve-RdpSuite (Get-RdpConfiguration) $state.project $state.suite $caller.UserSid
                 if($bound.Snapshot -cne $state.snapshot -or (Get-LabInputStamp) -cne $state.stamp){throw 'Snapshot or staged files changed.'}
+                Assert-LabApproval $state $bound $caller.UserSid
                 Confirm-LabGate
                 $state.phase='active'
                 Save-LabCheckpoint
             }
         }
     }elseif(!$Recover){
+        if(Test-Path -LiteralPath "$base\owner.json"){throw 'Unresolved sandbox owner. Check the original ID.'}
+        $root=if($QueueMember){Initialize-LabRoot $base $LabId}else{Assert-StandaloneSlot}
+        $canFinalize=$true
         if(@(Get-LabInstances).Count){throw 'Sandbox occupied. No action taken.'}
         if ((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory -lt ($MemoryMiB+1536)*1024) {
             throw 'Insufficient free memory for the requested sandbox and host reserve.'
         }
         Save-LabCheckpoint
+        Assert-LabApproval $state $bound $caller.UserSid
         Start-LabWatch
         if($QueueMember){& $OnPrepared}
         $null=[IO.Directory]::CreateDirectory($inputRoot)
@@ -240,13 +266,20 @@ try{
         $state.stamp=Get-LabInputStamp
         $xml=New-LabConfig $inputRoot $outputRoot $MemoryMiB
         Wait-LabServerHandoff
+        if([IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
         if(@(Get-LabInstances).Count){throw 'Another sandbox is now in use.'}
+        Assert-LabApproval $state $bound $caller.UserSid
+        # The final list RPC and the approval read can both block. Honor a
+        # cancellation received there before committing any creation intent.
+        if([IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
         $state.state='starting'
         $state.phase='creating'
         $state.stagedMs=[math]::Max(1L,(Get-LabMs))
         # Creating is the commit point. Even a crash between these two writes
         # leaves a preparing checkpoint, which is provably before any RPC.
         try {
+            Save-LabOwner $state
+            $ownsLedger=$true
             Write-LabRecord requested $state
             Save-LabCheckpoint
         }catch{
@@ -290,7 +323,7 @@ try{
 }catch{
     if(!$canFinalize){throw}
     $state.reason=$_.Exception.GetBaseException().Message
-    $state.state=if ($state.reason -ceq 'Cancelled by caller.') {'cancelled'} else {'failed'}
+    $state.state=if ($state.reason -cin 'Cancelled by caller.','Cancelled before claim.') {'cancelled'} else {'failed'}
 }finally{
     try{
         if($canFinalize){
@@ -306,6 +339,8 @@ try{
                     Save-LabCheckpoint
                 }
                 Stop-LabInstance $LabId $display -Verify {
+                    Confirm-LabOwner $state
+                    if($state.logon -ne (Get-RdpLogonTime $caller.Session)){throw 'Console login changed. No stop issued.'}
                     if($state.guest){Confirm-LabProof}
                     elseif(!$display -or $display.Exited){throw 'Startup identity uncertain. No stop issued.'}
                     # Commit before the stop RPC. A lost reply may only be
@@ -324,10 +359,16 @@ try{
             $state.finished=[datetime]::UtcNow.ToString('o')
             $state.phase='finished'
             Write-LabRecord result $state
+            if($ownsLedger){Clear-LabOwner $state}
         }
     }finally{
-        if ($display){$display.Dispose()}
-        if ($lock){$lock.Dispose()}
+        try{
+            if ($display){$display.Dispose()}
+        }finally{
+            if ($lock){$lock.Dispose()}
+            if ($acquired){$machine.ReleaseMutex()}
+            if ($machine){$machine.Dispose()}
+        }
     }
 }
 # Only a recovered queued lab may wake its original FIFO, after releasing the instance lock.

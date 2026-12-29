@@ -22,15 +22,18 @@ internal static class LabWatch {
         @"PowerShell\7\pwsh.exe");
     static bool Same(string a,string b) { return String.Equals(a,b,StringComparison.OrdinalIgnoreCase); }
     static bool ExpectedFiles(string root,string script,string id) {
-        var repo=new DirectoryInfo(root).Parent.Parent.Parent.FullName;
-        var entry=Path.Combine(repo,@"prototypes\sandbox\Invoke-SandboxLab.ps1");
-        if (!Same(root,Path.Combine(repo,@".deps\sandbox040",id))) return false;
-        if (!Same(script,entry) || !Same(Assembly.GetExecutingAssembly().Location,Path.Combine(root,"LabWatch.exe")))
+        var install=new DirectoryInfo(root).Parent.Parent.Parent.FullName;
+        if (!Same(root,Path.Combine(install,@"state\background",id))) return false;
+        var entry=Path.GetFullPath(script);
+        if (!Same(entry,script) || !File.Exists(Path.Combine(install,"runner.json"))) return false;
+        if (!Same(entry,Path.Combine(install,"Invoke-SandboxLab.ps1")) &&
+            !(Same(install,Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"RdpTestRunner")) &&
+              entry.EndsWith(@"\prototypes\sandbox\Invoke-SandboxLab.ps1",StringComparison.OrdinalIgnoreCase))) return false;
+        if (!Same(Assembly.GetExecutingAssembly().Location,Path.Combine(root,"LabWatch.exe")))
             return false;
         foreach (string file in new[]{entry,Assembly.GetExecutingAssembly().Location}) {
-            for (string path=file; ; path=Path.GetDirectoryName(path)) {
+            for (string path=file; path!=null; path=Path.GetDirectoryName(path)) {
                 if ((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0) return false;
-                if (Same(path,repo)) break;
             }
         }
         return true;

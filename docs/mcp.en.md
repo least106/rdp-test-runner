@@ -2,7 +2,7 @@
 
 [Home](../README.en.md) · [Permissions and consent](security.en.md) · [中文](mcp.md)
 
-Codex talks to the local runner over standard input and output (stdio). MCP and the CLI share one queue and the same job IDs. Managed desktops support preapproved standard-user suites and [cross-project comparisons](#cross-project-comparisons). A [dedicated external RDP session](#use-an-external-rdp-session) requires local approval for each run. MCP cannot grant permissions or request UAC.
+Codex talks to the local runner over standard input and output (stdio). MCP and the CLI share queues and job IDs. Managed desktops support preapproved standard-user suites and [cross-project comparisons](#cross-project-comparisons). A [dedicated external RDP session](#use-an-external-rdp-session) requires local approval for each run. MCP cannot grant permissions or request UAC.
 
 ## Setup
 
@@ -25,6 +25,21 @@ approval_mode = "prompt"
 
 - In a new chat, call `rdp_projects` to check discovery. The tool timeout allows for cold desktop creation. Cancelling a job requires separate confirmation.
 - The runner defaults to `%LOCALAPPDATA%\RdpTestRunner`. For a custom location, append `'-InstallRoot', 'D:\Tools\RdpTestRunner'` after the script path. This entry point ignores `RDP_TEST_RUNNER_HOME`.
+
+## Two-lane preview
+
+Install the matching preview Skill and runner, then reconnect the MCP client. Calls without `channel` keep their existing RDP behavior. Each installation shares request IDs. The top level of `rdp_queue` reports the RDP queue. The separate `sandbox` object reports its own positions.
+
+1. For an offline, standard-user EXE, review the whole deployment and [register a local sandbox grant](../skills/rdp-test-runner/references/setup.md#断网沙盒). It binds one account, project, suite, registration and snapshot. The offline sandbox has 2 GiB of RAM. RDP approvals grant no sandbox access.
+2. Save the ID. Call `rdp_plan` with the fields below, replacing both placeholders. Review the selected lane and budget. Planning reserves neither resources nor a slot. To submit, pass the same arguments to `rdp_submit`.
+
+~~~json
+{"project":"sample","suite":"smoke","requestId":"<32 lowercase hex digits>","snapshot":"<reviewed SHA-256>","channel":"auto","portable":true,"network":"offline","load":"light","repeat":2}
+~~~
+
+- Auto routing only considers the sandbox for explicitly portable suites. Offline runs and 2–10 repeats require one sandbox. Host dependencies, required networking or a peak above 1280 MiB require RDP. Explicit choices never fall back. For [external RDP](#use-an-external-rdp-session), obtain a single-use decision and pass `channel=rdp`, optionally `load` and `peakMiB`, to `rdp_submit_external`.
+- `blocked` or `deferred` with `admitted=false` means no new job was queued. When capacity returns, use the original ID. Queued sandbox work waits for resources. Routed RDP work checks capacity again at dispatch and keeps its place if the check fails. Running jobs are left alone.
+- Query the original ID with `rdp_status` or `rdp_wait`. A running ticket can still be starting its desktop. For sandbox runs, check each item, `stopVerified`, `inputRemoved` and application assertions. Stop on `dispatchUnknown` or `needsReview` and follow [recovery guidance](../prototypes/queue/README.md#中断和交接). MCP cannot supply host paths, runtimes or recovery authority.
 
 ## Run a test
 

@@ -166,6 +166,7 @@ function Enter-UpdateLease([string]$Path) {
 function Invoke-RunnerUpdate {
     $gate=Enter-RdpLifecycle
     $lease=$null
+    $sandboxLease=$null
     try {
         if ((Get-UpdateHash "$root\runner.json") -cne $configHash) { throw 'Configuration changed while waiting.' }
 
@@ -191,6 +192,16 @@ function Invoke-RunnerUpdate {
         # across backup, activation, self-check and any rollback.
         if ($config.sharedLockFile) {
             $lease=Enter-UpdateLease $config.sharedLockFile
+        }
+        $background=Join-Path $config.stateRoot 'background'
+        if([IO.Directory]::Exists($background)){
+            Assert-UpdateDirectory $background
+            $file=Join-Path $background 'instance.lock'
+            if([IO.File]::Exists($file) -and ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint)){
+                throw 'Linked sandbox lock.'
+            }
+            $sandboxLease=[IO.File]::Open($file,'OpenOrCreate','ReadWrite','None')
+            if([IO.File]::Exists("$background\owner.json")){throw 'Wait for the original sandbox release.'}
         }
         $probeDir=Join-Path $root 'probe'
         if ((Test-Path -LiteralPath $probeDir) -and (![IO.Directory]::Exists($probeDir) -or
@@ -319,6 +330,7 @@ function Invoke-RunnerUpdate {
             if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage) }
         }
     } finally {
+        if ($sandboxLease) { $sandboxLease.Dispose() }
         if ($lease) { $lease.Dispose() }
         Exit-RdpLifecycle $gate
     }

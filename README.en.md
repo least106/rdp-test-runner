@@ -4,7 +4,7 @@ Run Windows GUI tests in the background. Routine tests run on a separate desktop
 
 [Download and checksum](https://github.com/least106/windows-background-ui-runner/releases/latest) · [Upgrade](docs/installation.en.md#upgrade) · [中文](README.md) · [MIT](LICENSE)
 
-**v0.4 preview** · The [two-lane queue](prototypes/queue/README.md) can run portable, non-elevated tests in [offline Windows Sandbox](prototypes/sandbox/README.md) alongside a dedicated RDP session. Run it explicitly from this branch. The installer, Skill and MCP server still use the stable RDP path.
+**v0.4 preview** · Install the matching Skill and runner from this branch to [plan and route tests through MCP](docs/mcp.en.md#two-lane-preview). Approved portable GUI suites can use a 2 GiB offline Windows Sandbox. Existing calls default to RDP. The stable release above does not include this preview.
 
 ## Use with Codex
 
@@ -14,7 +14,7 @@ After registering a project, call `$rdp-test-runner` in Codex.
 
 On supported machines the runner can create a desktop on demand, reuse it across jobs and sign out after [a configurable idle period](docs/installation.en.md#idle-timeout) (60 seconds by default). You can also use an existing dedicated Remote Desktop (RDP) connection. The runner leaves that connection open.
 
-Tests from all projects and runner upgrades share one queue. [Group related tests](docs/usage.en.md#compare-runs) to run them back to back. [Open a read-only viewer](docs/usage.en.md#watch-a-running-job) to check progress. Closing it leaves the test running.
+RDP tests from all projects and runner upgrades share one queue. [Group related tests](docs/usage.en.md#compare-runs) to run them back to back. [Open a read-only viewer](docs/usage.en.md#watch-a-running-job) to check progress. Closing it leaves the test running.
 
 ## Get started
 

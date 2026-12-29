@@ -11,7 +11,7 @@ function Save-Head($Ticket,[string]$State,[string]$Reason,[bool]$Retire){
     $Ticket.Reason=$Reason
     $gate=$store.Admission()
     try{$store.SetHead($Ticket,$Retire)}finally{$gate.Dispose()}
-    if($Retire -and $Ticket.ClaimedAt){$retired.Add($Ticket.Id)}
+    if($Retire -and ($Ticket.ClaimedAt -or [IO.File]::Exists("$labBase\$($Ticket.Id)\watch.ready"))){$retired.Add($Ticket.Id)}
 }
 function Complete-SandboxHandoff {
     # Keep the witness until a successor has its own watcher or the FIFO
@@ -30,10 +30,12 @@ function Complete-SandboxHandoff {
 function Confirm-SandboxClaim($Ticket){
     if($Ticket.State -cne 'preparing' -or $Ticket.ClaimedAt){throw 'Unexpected sandbox claim.'}
     $Ticket.ClaimedAt=[datetimeoffset]::UtcNow
-    Save-Head $Ticket 'running' '' $false
+    try{Save-Head $Ticket 'running' '' $false}
+    catch{$Ticket.ClaimedAt=$null;throw}
     Complete-SandboxHandoff
 }
 function Confirm-Final($Ticket){
+    if(Test-Path -LiteralPath "$labBase\owner.json"){return $false}
     $path="$labBase\$($Ticket.Id)\result.json"
     if(![IO.File]::Exists($path)){return $false}
     $end=Read-RdpJson $path
@@ -41,6 +43,7 @@ function Confirm-Final($Ticket){
        $end.ownerSid -ne $identity.UserSid -or $end.console -ne $Ticket.Origin -or
        $end.project -cne $Ticket.Project -or $end.suite -cne $Ticket.Suite -or $end.snapshot -cne $Ticket.Snapshot -or
        $end.jobs.Count -ne $Ticket.Repeat -or $end.phase -cne 'finished' -or $end.memoryMiB -ne 2048 -or
+       [string]$end.sandboxApproval -cne [string]$Ticket.SandboxApproval -or $end.logon -ne $Ticket.OriginLogon -or
        ($Ticket.TraceQtShortcuts -and ![object]::Equals($end.traceQtShortcuts,$true)) -or
        $end.state -cnotin 'completed','failed','cancelled' -or
        ($end.stagedMs -and ![object]::Equals($end.stopVerified,$true)) -or
@@ -87,6 +90,8 @@ function Invoke-SandboxPump($pump) {
                     continue
                 }
                 if($head.State -ne 'queued'){return}
+                if($head.CancelRequested){Save-Head $head 'cancelled' 'cancelledByCaller' $true;continue}
+                Assert-SandboxLogin $head
                 if(([datetimeoffset]::UtcNow-$head.QueuedAt) -gt [RdpTest.QueueStore]::Timeout){
                     Save-Head $head 'failed' 'queueTimeout' $true
                     continue
@@ -95,7 +100,7 @@ function Invoke-SandboxPump($pump) {
                 if($head.Channel -cne 'sandbox' -or $head.SessionId -or $head.Repeat -notin 1..10){throw 'Invalid sandbox ticket.'}
                 if($head.VcRuntime){$null=Get-RdpLocalPath $head.VcRuntime -Directory}
                 $cli=Join-Path (Get-LabPackage).InstallLocation 'wsb.exe'
-                if(@(Get-LabInstances).Count){
+                if((Test-Path -LiteralPath "$labBase\owner.json") -or @(Get-LabInstances).Count){
                     if($head.Reason -ne 'sandboxOccupied'){Save-Head $head 'queued' 'sandboxOccupied' $false}
                     Start-Sleep -Seconds 3
                     continue
@@ -111,11 +116,16 @@ function Invoke-SandboxPump($pump) {
                 $plan=@{Project=$head.Project;Suite=$head.Suite;Snapshot=$head.Snapshot;Repeat=$head.Repeat;LabId=$head.Id
                     QueueMember=$true;OnPrepared={Confirm-SandboxClaim $head}}
                 if($head.VcRuntime){$plan.VcRuntime=$head.VcRuntime}
+                if($head.SandboxApproval){$plan.SandboxApproval=$head.SandboxApproval}
                 if($head.TraceQtShortcuts){$plan.TraceQtShortcuts=$true}
-                $null=& "$PSScriptRoot\..\sandbox\Invoke-SandboxLab.ps1" @plan
+                $null=& "$sandboxDir\Invoke-SandboxLab.ps1" @plan -InstallRoot $InstallRoot
                 if(!(Confirm-Final $head)){throw 'No final receipt.'}
             }catch{
                 $message=$_.Exception.GetBaseException().Message
+                if(!$head.ClaimedAt -and $_.Exception.GetBaseException() -is [OperationCanceledException]){
+                    Save-Head $head 'cancelled' 'cancelledByCaller' $true
+                    continue
+                }
                 $uncertain=$head.ClaimedAt -or $head.Origin -ne $identity.Session
                 if($uncertain){
                     Save-Head $head 'needsReview' $message $false

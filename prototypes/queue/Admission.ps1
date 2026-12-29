@@ -1,7 +1,10 @@
 #requires -Version 7.6
 # Observe native state outside the admission lock. Never open, release or choose a manual session here.
 function Get-HostSample {
-    if(!('SandboxLab.HostBudget' -as [type])){Add-Type -Path "$PSScriptRoot\..\..\src\core\HostBudget.cs"}
+    if(!('SandboxLab.HostBudget' -as [type])){
+        $source=if($installed){"$PSScriptRoot\HostBudget.cs"}else{"$PSScriptRoot\..\..\src\core\HostBudget.cs"}
+        Add-Type -LiteralPath $source
+    }
     [SandboxLab.HostBudget]::Sample()
 }
 function Get-RouteView($Ticket) {
@@ -32,7 +35,9 @@ function Get-RdpPeer($Native) {
     if(!$known -or $known.Channel -ne 'rdp' -or $known.Origin -ne $identity.Session -or
        $known.Project -cne $item.project -or $known.Suite -cne $item.suite -or
        $known.Intent -cne (Get-TicketIntent $known)){return 'unknown'}
-    if($known.EffectiveLoad -eq 'light' -and $Native.count -eq 1){return 'light'}
+    # A queued RDP turn may have sampled capacity before the other lane was
+    # reserved. Let it start first, then budget the second launch against it.
+    if($item.state -ceq 'running' -and $known.EffectiveLoad -eq 'light' -and $Native.count -eq 1){return 'light'}
     'active'
 }
 function Get-SandboxPeer($Head) {
@@ -40,6 +45,7 @@ function Get-SandboxPeer($Head) {
     if($Head.State -eq 'needsReview'){return 'unknown'}
     if($Head.State -eq 'preparing'){return 'active'}
     try{
+        if(!$Head.ClaimedAt -and (Test-Path -LiteralPath "$labBase\owner.json")){return 'unknown'}
         if(!$Head.ClaimedAt -and [IO.File]::Exists("$labBase\instance.lock")){
             [IO.File]::Open("$labBase\instance.lock",'Open','Read','ReadWrite').Dispose()
         }
@@ -87,6 +93,17 @@ function Resolve-ChannelPlan($Ticket,[switch]$PreviewOnly) {
     $requirements=Get-RdpRequirements $bound
     $eligible=Test-LabSuite $bound $requirements
     $Ticket.EffectiveLoad=Get-EffectiveLoad $Ticket $bound $requirements
+    $grant=$null
+    if($ApprovedOnly -and $eligible -and $Ticket.Requested -ne 'rdp' -and
+        ($Ticket.Requested -eq 'sandbox' -or $Ticket.Portable)){
+        $grant=Read-LabApproval $config $Ticket.Project $Ticket.Suite $identity.UserSid $bound
+        if(!$grant){
+            if($Ticket.Requested -eq 'sandbox' -or $Ticket.Network -eq 'offline' -or $Ticket.Repeat -gt 1){
+                return [pscustomobject]@{id=$Ticket.Id;state='blocked';channel='none';reason='sandboxApprovalRequired';admitted=$false}
+            }
+            $eligible=$false
+        }
+    }
 
     $head=Get-SandboxHead
     $context=[pscustomobject]@{Eligible=$eligible;SandboxAvailable=$false;SandboxBusy=($null -ne $head)
@@ -128,6 +145,11 @@ function Resolve-ChannelPlan($Ticket,[switch]$PreviewOnly) {
         return [pscustomobject]@{id=$Ticket.Id;state='blocked';channel='none';reason=$route.reason;context=$context;admitted=$false}
     }
     $Ticket.Channel=$route.channel
+    if($ApprovedOnly -and $Ticket.Channel -eq 'sandbox'){
+        if(!$grant){throw 'Sandbox approval missing or changed.'}
+        $Ticket.SandboxApproval=$grant.grantId
+        $Ticket.VcRuntime=$grant.runtime
+    }
     $Ticket.RouteReason=$route.reason
     $Ticket.Intent=Get-TicketIntent $Ticket
     $peer=if($Ticket.Channel -eq 'rdp'){Get-SandboxPeer $head}
@@ -145,6 +167,11 @@ function Test-SameRequest($Ticket,$Known) {
         $Ticket.Requested=$null
     }
     $Ticket.Channel=$Known.Channel
+    if($ApprovedOnly -and $Known.Channel -eq 'sandbox'){
+        if(!$Known.SandboxApproval){return $false}
+        $Ticket.SandboxApproval=$Known.SandboxApproval
+        $Ticket.VcRuntime=$Known.VcRuntime
+    }
     $Ticket.EffectiveLoad=$Known.EffectiveLoad
     $Ticket.Intent=Get-TicketIntent $Ticket
     $Ticket.Matches($Known)

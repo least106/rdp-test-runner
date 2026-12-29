@@ -319,7 +319,7 @@ function Get-RdpCapacitySample {
 
 # Only dual-lane clients request a final check. An unavailable sample keeps
 # the original turn pending. No sleep between retries inside the lifecycle lock.
-function Test-RdpStartCapacity($Request,$Context) {
+function Test-RdpStartCapacity($Request,$Context,$Turn) {
     if (!$Request -or !$Request.PSObject.Properties['startReserveMiB']) { return $true }
     $need=$Request.startReserveMiB
     if (!(Test-IsolatedInteger $need) -or $need -lt 2561 -or $need -gt 1051136) { return $false }
@@ -327,7 +327,15 @@ function Test-RdpStartCapacity($Request,$Context) {
     try {
         $sample=Get-RdpCapacitySample
         if ($null -ne $sample.CpuPercent -and $sample.CpuPercent -ge 0 -and $sample.CpuPercent -lt 85 -and
-            $sample.FreeMiB -ge $need -and $sample.CommitFreeMiB -ge $need) { return $true }
+            $sample.FreeMiB -ge $need -and $sample.CommitFreeMiB -ge $need) {
+            # Only keep the successful, final sample. It is published with the
+            # original request, never used as a substitute for a fresh check.
+            $Turn|Add-Member NoteProperty startCapacity ([ordered]@{
+                sampledAt=[DateTimeOffset]::UtcNow.ToString('o');requiredMiB=$need
+                freeMiB=$sample.FreeMiB;commitFreeMiB=$sample.CommitFreeMiB;cpuPercent=$sample.CpuPercent
+            }) -Force
+            return $true
+        }
     } catch { [Console]::Error.WriteLine("Capacity sample unavailable: $($_.Exception.Message)") }
     if ($Context) { $Context.blockedId=$Request.id; $Context.retry=[Diagnostics.Stopwatch]::StartNew() }
     $false
@@ -346,6 +354,12 @@ function Test-RdpDispatchAvailable($Config,$Task,$Timing) {
 # Later callers keep that viewer alive and are already bound to its logon.
 # Let those callers finish rather than closing their desktop or deadlocking.
 function Test-RdpUpdateViewer($Config,$Identity) {
+    $background=Join-Path $Config.stateRoot 'background'
+    if([IO.File]::Exists("$background\owner.json")){return $true}
+    if([IO.File]::Exists("$background\instance.lock")){
+        try{[IO.File]::Open("$background\instance.lock",'Open','Read','ReadWrite').Dispose()}
+        catch [IO.IOException]{return $true}
+    }
     $path=Get-RdpHostPath $Config $Identity
     if (![IO.File]::Exists($path)) { return $false }
     Test-RdpHostSignal (Read-RdpHostReceipt $path)
@@ -408,7 +422,7 @@ function Invoke-RdpQueuePump($Config,$Identity,$Inbox,$Task,$Join) {
             $timing.scanMs=$context.cycle.ElapsedMilliseconds-$timing.gateWaitMs
             $context.cycle.Restart()
             $available=(Test-RdpDispatchAvailable $Config $Task $timing) -and
-                (Test-RdpStartCapacity $context.rows[0].request $context)
+                (Test-RdpStartCapacity $context.rows[0].request $context $context.rows[0])
             $timing.availabilityMs=$context.cycle.ElapsedMilliseconds
             return $available
         },
@@ -926,6 +940,12 @@ function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
             throw [TimeoutException]::new('Group budget expired before dispatch.')
         }
         $request.requestedAt=$stamp
+        if ($request.startReserveMiB) {
+            if (!$Turn.startCapacity -or $Turn.startCapacity.requiredMiB -ne $request.startReserveMiB) {
+                throw 'Missing dispatch capacity check.'
+            }
+            $request | Add-Member NoteProperty startCapacity $Turn.startCapacity
+        }
         if ($Timing.coordinatorRecovered) { $request | Add-Member NoteProperty coordinatorRecovered $true }
         Write-RdpJson "$Inbox\$id.json" $request
     },{
@@ -1021,7 +1041,7 @@ function Add-RdpSubmission($Config,$Identity,$Inbox,$Request,$Task) {
     if ($Request.mode -notin 'probe','run') { throw 'Exit review requires an explicit decision.' }
     $turn=New-RdpTurn $Identity $Request.id $Request.mode $Request.project $Request.suite $turns
     $ready=[RdpTest.Scheduler]::CanStart($Inbox,@($turns | ForEach-Object { $_.queueTicket }),$Request.id,
-        { (Test-RdpDispatchAvailable $Config $Task) -and (Test-RdpStartCapacity $Request $null) })
+        { (Test-RdpDispatchAvailable $Config $Task) -and (Test-RdpStartCapacity $Request $null $turn) })
     if (!$ready) {
         $turn.owner=Start-RdpCoordinator $turns $Identity $Inbox
         $turn | Add-Member NoteProperty background $true

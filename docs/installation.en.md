@@ -2,6 +2,17 @@
 
 [Home](../README.en.md) · [中文](installation.md) · [Download ZIP and SHA-256](https://github.com/least106/windows-background-ui-runner/releases/latest)
 
+## v0.4 preview
+
+The download above is the stable version. Let any older sandbox experiment finish. From a reviewed checkout of `codex/v0.4-preview`, build a separate kit with 64-bit PowerShell 7.6 or later in the 7.x series.
+
+~~~powershell
+$kit = .\Install-Skill.ps1 -SkillsDirectory (Join-Path $env:TEMP ([guid]::NewGuid().ToString('N')))
+Set-Location -LiteralPath $kit
+~~~
+
+For an existing deployment, [upgrade](#upgrade) from this directory, then update the Skill from the same kit. For a new PC, follow the provisioning steps below. Reconnect MCP and check for `rdp_plan`. The server identifies itself as `0.4.0-preview.1` and retains host assemblies at `0.3.22.0`. RDP works without Windows Sandbox. Offline runs require the tested Microsoft Windows Sandbox package 0.8.114.0 and a [separate snapshot grant](mcp.en.md#two-lane-preview).
+
 ## Requirements
 
 Starting with v0.3.10, the package includes an [optional Codex MCP adapter](mcp.en.md). Configure it after installation or upgrade. Existing Skill and CLI calls work without MCP.

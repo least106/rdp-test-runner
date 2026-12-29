@@ -62,6 +62,21 @@ try {
     . "$runner\AutoDesktop.ps1"
     # Exercise the production precompiled assembly in every child dispatcher.
     New-RdpCoreBinary "$lab\RdpCore.dll"
+    # The original FIFO coordinator may be a legacy host. Exercise its
+    # compiler and runtime from PS7 without invoking Windows PowerShell.
+    New-RdpFrameworkImage "$lab\Sample.exe" @([IO.File]::ReadAllText("$runner\HostBudget.cs"),@'
+class Sample {
+    static int Main() {
+        var s=SandboxLab.HostBudget.Sample();
+        return s.CpuPercent>=0 && s.CpuPercent<=100 && s.FreeMiB>=0 && s.CommitFreeMiB>=0 ? 0 : 1;
+    }
+}
+'@)
+    $sampleProcess=[Diagnostics.Process]::Start([Diagnostics.ProcessStartInfo]@{
+        FileName="$lab\Sample.exe";UseShellExecute=$false;CreateNoWindow=$true})
+    try{Require ($sampleProcess.WaitForExit(10000) -and !$sampleProcess.ExitCode) 'Framework sampler unavailable.'}
+    finally{$sampleProcess.Dispose()}
+    'PASS native capacity sampling under the .NET Framework compiler and runtime'
     New-RdpFrameworkImage "$lab\RdpCleanup.exe" @('[assembly:System.Reflection.AssemblyVersion("0.2.20.0")] public class CheckVersion { public static void Main() {} }')
     [IO.File]::WriteAllText("$lab\AutoDesktop.ps1",@'
 function Get-RdpExecutionIdentity { [pscustomobject]@{Session=1;UserSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value} }
@@ -324,6 +339,8 @@ function Get-RdpCapacitySample {
         Require ($turn.request.startReserveMiB -eq 3328 -and ![IO.File]::Exists("$inbox\$key.json")) 'Insufficient capacity failed to hold the original ticket.'
         [IO.File]::Delete($pressure)
         Wait-ForFile "$lab\state\jobs\$key\result.json"
+        $sample=(Read-RdpJson "$inbox\$key.json").startCapacity
+        Require ($sample.requiredMiB -eq 3328 -and $sample.freeMiB -ge 3328 -and $sample.cpuPercent -lt 85) 'No passing dispatch sample.'
         Require (@(Get-Content "$lab\order.txt" | Where-Object {$_ -ceq $key}).Count -eq 1) 'Capacity recovery replayed a task.'
         'PASS late memory pressure at the queue head, automatic dispatch once after recovery'
     }

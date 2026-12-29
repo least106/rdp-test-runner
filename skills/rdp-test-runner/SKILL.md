@@ -17,6 +17,13 @@ $version = (Get-Item -LiteralPath $shell -ErrorAction Stop).VersionInfo
 if ($version.FileMajorPart -ne 7 -or $version.FileMinorPart -lt 6) { throw 'Install PowerShell 7.6 or later in the 7.x series.' }
 ~~~
 
+## 双通道预览（v0.4）
+
+- 默认调用保持原有 RDP 行为。使用预览前核对本地 `rdp_plan` 可用。用户要求的位置优先，位置冲突、授权不足或资源紧张都不改派到其他桌面。外部 RDP 仍需下节的单次本地决定。
+- 仅对已审核的普通 EXE 快照使用断网沙盒。先核对 [独立沙盒授权](references/setup.md#断网沙盒)，不沿用 RDP 自动审批。用 `rdp_plan` 检查 `project`、`suite`、`snapshot` 和 `channel`。可移植且允许自动分流时设 `channel=auto, portable=true`，必须断网用 `network=offline`，依赖宿主用 `requiresHost=true`。不要猜测可移植性、资源等级或权限。
+- 用同样的参数及预先保存的 `requestId` 调用 `rdp_submit`。已授权的外部会话用 `rdp_submit_external` 加 `channel=rdp`。PowerShell 对应 `-Action plan` 和 `-Action submit`，只接受已登记的快照。没有路径、提权或动态命令参数。
+- `rdp_queue` 顶层是 RDP，`sandbox` 单独排位。`deferred` 且 `admitted=false` 表示尚未入队。查询和等待用原 ID。双通道重复提交仅返回原状态。确需恢复时先查原 ID，再按本机 `-Action resumeBackground -JobId` 核对，遇到 `dispatchUnknown` 或 `needsReview` 停止派发。沙盒成功须核对各项退出码、`stopVerified`、`inputRemoved` 和项目断言。
+
 ## 明确指定主桌面（v0.3.18+）
 
 只有用户明确指定本次用例在工作主桌面直接运行时才考虑。紧急、优先、无人回答或 RDP 忙均不构成同意。先告知测试可能打断输入。项目禁止前台运行、未登记 `allowConsole=true`、要求桌面探测、交互或提权时停止，不能为放行而改清单。

@@ -4,7 +4,7 @@
 
 [下载安装包和校验文件](https://github.com/least106/windows-background-ui-runner/releases/latest) · [升级](docs/installation.md#升级) · [English](README.en.md) · [MIT](LICENSE)
 
-**v0.4 预览** · [双通道队列与资源预算](prototypes/queue/README.md)可以把可移植的普通权限测试交给[断网 Windows 沙盒](prototypes/sandbox/README.md)，与专用 RDP 分开调度。仅供从此分支显式运行，正式安装包、Skill 和 MCP 保持原行为。
+**v0.4 预览** · 从本分支安装配套的 Skill 和执行器后，可用 [MCP 预检与分流](docs/mcp.md#双通道预览)将已审核的便携 GUI 测试交给 2 GiB 断网 Windows 沙盒。默认调用仍走 RDP。上方最新稳定版下载不含此功能。
 
 ## 在 Codex 里使用
 
@@ -14,7 +14,7 @@
 
 在支持的电脑上，工具会按需创建并复用测试桌面，默认空闲 60 秒后自动注销，可[调整等待时间](docs/installation.md#空闲释放)。也可以指定已有的专用远程桌面（RDP）连接，测试结束后会保留连接。
 
-多个项目的测试和执行器升级共用一个队列。需要连续比较时，可以[把相关用例排在一起](docs/usage.md#连续对照测试)。想看进度时，可[打开只读查看器](docs/usage.md#查看运行中的窗口)，关掉它不会停止测试。
+多个项目的 RDP 测试和执行器升级共用一个队列。需要连续比较时，可以[把相关用例排在一起](docs/usage.md#连续对照测试)。想看进度时，可[打开只读查看器](docs/usage.md#查看运行中的窗口)，关掉它不会停止测试。
 
 ## 第一次使用
 

@@ -120,11 +120,15 @@ function Test-RecoveryLedger([string]$root,[guid]$LabId) {
 }
 
 Add-Type -Path "$PSScriptRoot\PrivateDisplay.cs"
-$root=Initialize-LabRoot "$PSScriptRoot\..\.." $id
+$InstallRoot=[IO.Directory]::CreateTempSubdirectory('background-offline-').FullName
+function Get-RdpConfiguration {@{stateRoot="$InstallRoot\state"}}
+$null=[IO.Directory]::CreateDirectory("$InstallRoot\state")
+$root=Initialize-LabRoot (Get-LabBase $InstallRoot) $id
 $base=Split-Path $root -Parent
 $inputRoot=Join-Path $root 'input'
 try {
-    Assert-Refused { Initialize-LabRoot "$PSScriptRoot\..\.." $id } 'exist'
+    Assert-Refused { Initialize-LabRoot $base $id } 'exist'
+    Assert-Refused { Initialize-LabRoot $InstallRoot $id } 'Unexpected lab root'
     $null=New-Item -ItemType Directory -Path $inputRoot
     Test-RecoveryLedger $inputRoot $id
     # The diagnostic reader may inspect a live JSONL file shared by the guest.
@@ -172,5 +176,8 @@ try {
 } finally {
     Remove-LabInput $base $id
     [IO.Directory]::Delete($root,$false)
+    [IO.Directory]::Delete($base,$false)
+    [IO.Directory]::Delete("$InstallRoot\state",$false)
+    [IO.Directory]::Delete($InstallRoot,$false)
 }
 "PASS: $script:checks offline checks"

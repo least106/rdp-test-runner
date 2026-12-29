@@ -28,6 +28,8 @@ namespace SandboxLab {
         public int Repeat {get;set;}
         public string VcRuntime {get;set;}
         public bool TraceQtShortcuts {get;set;}
+        public bool CancelRequested {get;set;}
+        public string SandboxApproval {get;set;}
         public int Origin {get;set;}
         public long OriginLogon {get;set;}
         public string Intent {get;set;}
@@ -42,7 +44,7 @@ namespace SandboxLab {
             return other!=null && other.Id==Id && other.Channel==Channel && other.Intent==Intent &&
                 other.Project==Project && other.Suite==Suite && other.Snapshot==Snapshot &&
                 other.Origin==Origin && other.SessionId==SessionId && other.Repeat==Repeat && other.VcRuntime==VcRuntime &&
-                other.TraceQtShortcuts==TraceQtShortcuts;
+                other.TraceQtShortcuts==TraceQtShortcuts && other.SandboxApproval==SandboxApproval;
         }
     }
 
@@ -90,7 +92,31 @@ namespace SandboxLab {
             throw new TimeoutException("Queue admission busy.");
         }
         // Separate from admission: queue reads must not wait for a native RDP submission.
-        public FileStream TryStart() {return TryLock("start");}
+        // A timed-out caller may leave a CLI running before its native ticket
+        // is visible. The CLI itself holds the handoff handle until it exits.
+        // If it hasn't opened the handle yet, invalidate its one-use intent
+        // before resampling capacity. No history scan or PID timeout needed.
+        public FileStream TryStart() {
+            var gate=TryLock("start");
+            if(gate==null) return null;
+            try {
+                using(var native=TryLock("native")) {
+                    if(native==null) {gate.Dispose(); return null;}
+                    if(native.Length>0) native.SetLength(0);
+                }
+                return gate;
+            } catch {gate.Dispose(); throw;}
+        }
+        // Called only while holding the start lock for this exact submission.
+        public void PrepareNative(string id) {
+            PathFor(history,id);
+            using(var native=TryLock("native")) {
+                if(native==null || native.Length!=0) throw new IOException("Another native submission is pending.");
+                var binding=Encoding.ASCII.GetBytes(id);
+                native.Write(binding,0,binding.Length);
+                native.Flush(true);
+            }
+        }
         public FileStream TryPump() {return TryLock("pump");}
 
         [StructLayout(LayoutKind.Sequential)]
@@ -152,6 +178,15 @@ namespace SandboxLab {
             if(Find(t.Id)!=null) throw new InvalidOperationException("Request ID already bound.");
             Write(t.Channel=="sandbox"?pending:history,t,false);
         }
+        // Called under admission. The pump may be sampling outside that lock.
+        public void Cancel(Ticket ticket) {
+            var saved=ReadFrom(pending,ticket.Id);
+            if(!ticket.Matches(saved) || saved.Sequence!=ticket.Sequence ||
+               (saved.State!="queued" && saved.State!="preparing" && saved.State!="running"))
+                throw new InvalidOperationException("Sandbox is not cancellable.");
+            saved.CancelRequested=true;
+            Write(pending,saved,true);
+        }
         // Under the admission lock, durably consume the right to start the native CLI.
         // A crash from here on is ambiguous. No receipt is NOT proof that a run is safe.
         public void MarkRdpDispatch(Ticket t, int reserveMiB) {
@@ -170,7 +205,13 @@ namespace SandboxLab {
         }
         public void SetHead(Ticket t,bool retire) {
             var head=Pending().FirstOrDefault();
-            if(!t.Matches(head) || t.Sequence!=head.Sequence) throw new InvalidOperationException("Not the queue head.");
+            if(!t.Matches(head) || t.Sequence!=head.Sequence || t.OriginLogon!=head.OriginLogon)
+                throw new InvalidOperationException("Not the queue head.");
+            if(head.CancelRequested) {
+                if (!head.ClaimedAt.HasValue && (t.State=="preparing" || t.State=="running"))
+                    throw new OperationCanceledException("Cancelled before claim.");
+                t.CancelRequested=true;
+            }
             Write(pending,t,true);
             if(retire) File.Move(PathFor(pending,t.Id),PathFor(history,t.Id));
         }

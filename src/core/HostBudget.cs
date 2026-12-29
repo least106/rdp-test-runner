@@ -14,8 +14,8 @@ namespace SandboxLab {
         [StructLayout(LayoutKind.Sequential)]
         struct PerformanceInfo {
             public uint Size;
-            public nuint CommitTotal, CommitLimit, CommitPeak, PhysicalTotal, PhysicalAvailable;
-            public nuint SystemCache, KernelTotal, KernelPaged, KernelNonpaged, PageSize;
+            public UIntPtr CommitTotal, CommitLimit, CommitPeak, PhysicalTotal, PhysicalAvailable;
+            public UIntPtr SystemCache, KernelTotal, KernelPaged, KernelNonpaged, PageSize;
             public uint HandleCount, ProcessCount, ThreadCount;
         }
 
@@ -25,11 +25,18 @@ namespace SandboxLab {
         [DllImport("kernel32", SetLastError=true)]
         static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
 
+        // A coordinator started by a legacy caller may serve a newer ticket.
+        // Keep the sampler compatible with the .NET Framework C# compiler.
+        static long MiB(ulong pages, ulong pageSize) {
+            return checked((long)pages * (long)pageSize) / (1024 * 1024);
+        }
+
         public static HostBudget Sample() {
-            if (!GetSystemTimes(out long idle, out long kernel, out long user))
+            long idle, kernel, user, idle2, kernel2, user2;
+            if (!GetSystemTimes(out idle, out kernel, out user))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             Thread.Sleep(200);
-            if (!GetSystemTimes(out long idle2, out long kernel2, out long user2))
+            if (!GetSystemTimes(out idle2, out kernel2, out user2))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
 
             // Kernel time includes idle. Use deltas from the same pair of readings.
@@ -38,17 +45,19 @@ namespace SandboxLab {
             if (total<=0 || kernel2<kernel || user2<user || busy<0 || busy>total)
                 throw new InvalidOperationException("Inconsistent CPU time sample.");
 
-            if (!K32GetPerformanceInfo(out var info, (uint)Marshal.SizeOf<PerformanceInfo>()))
+            PerformanceInfo info;
+            if (!K32GetPerformanceInfo(out info, (uint)Marshal.SizeOf(typeof(PerformanceInfo))))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
-            if (info.PageSize==0 || info.PhysicalTotal==0 || info.PhysicalAvailable>info.PhysicalTotal ||
-                info.CommitLimit==0 || info.CommitTotal>info.CommitLimit)
+            ulong size=info.PageSize.ToUInt64(), totalPages=info.PhysicalTotal.ToUInt64();
+            ulong available=info.PhysicalAvailable.ToUInt64();
+            ulong limit=info.CommitLimit.ToUInt64(), committed=info.CommitTotal.ToUInt64();
+            if (size==0 || totalPages==0 || available>totalPages || limit==0 || committed>limit)
                 throw new InvalidOperationException("Inconsistent host memory sample.");
 
             // System-wide headroom in pages, independent of the submitter's process limits.
-            long mib(nuint pages) => checked((long)pages*(long)info.PageSize)/(1024*1024);
             return new HostBudget {
-                FreeMiB=mib(info.PhysicalAvailable),
-                CommitFreeMiB=mib(info.CommitLimit-info.CommitTotal),
+                FreeMiB=MiB(available,size),
+                CommitFreeMiB=MiB(limit-committed,size),
                 CpuPercent=(int)Math.Round(100.0*busy/total)
             };
         }

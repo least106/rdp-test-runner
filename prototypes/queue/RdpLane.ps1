@@ -10,7 +10,14 @@ function Invoke-RdpLaneCli([string[]]$Tokens,[int]$TimeoutMs=0) {
     $info.CreateNoWindow=$true
     $info.RedirectStandardOutput=$info.RedirectStandardError=$true
     $info.StandardOutputEncoding=$info.StandardErrorEncoding=[Text.Encoding]::UTF8
-    foreach($token in @('-NoProfile','-NonInteractive','-File',"$InstallRoot\rdp-test.ps1")+$Tokens){
+    $launch=@('-NoProfile','-NonInteractive','-File')
+    if($Tokens[0] -in 'run','submitexternal'){
+        $slot=[array]::IndexOf($Tokens,'--request-id')
+        if($slot -lt 1){throw 'Missing native request ID.'}
+        $store.PrepareNative($Tokens[$slot+1])
+        $launch+=@("$PSScriptRoot\Invoke-NativeHandoff.ps1",$InstallRoot)
+    }else{$launch+="$InstallRoot\rdp-test.ps1"}
+    foreach($token in $launch+$Tokens){
         $info.ArgumentList.Add($token)
     }
     $clock=[Diagnostics.Stopwatch]::StartNew()

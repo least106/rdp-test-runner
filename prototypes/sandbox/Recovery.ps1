@@ -2,8 +2,8 @@
 # Host-only ledger, never in either of the guest mappings. Only the exclusive owner writes it.
 function Get-LabMs { [Environment]::TickCount64-[long]$state.epochMs }
 
-function Write-LabRecord([string]$Name,$Value) {
-    $target=Join-Path $root "$Name.json"
+function Write-LabRecord([string]$Name,$Value,[string]$Directory=$root) {
+    $target=Join-Path $Directory "$Name.json"
     $temp="$target.$([guid]::NewGuid().ToString('N')).tmp"
     $bytes=[Text.Encoding]::UTF8.GetBytes(($Value|ConvertTo-Json -Depth 10)+"`n")
     $stream=[IO.File]::Open($temp,'CreateNew','Write','None')
@@ -11,7 +11,7 @@ function Write-LabRecord([string]$Name,$Value) {
     # Atomic replacement may briefly be denied by a reader. Retry this rename only.
     try {
         for($attempt=0;;$attempt++){
-            try { [IO.File]::Move($temp,$target,$true); return }
+            try { [IO.File]::Move($temp,$target,($Name -cne 'owner')); return }
             catch [UnauthorizedAccessException],[IO.IOException] {
                 $code=$_.Exception.GetBaseException().HResult -band 0xffff
                 if($Name -cne 'checkpoint' -or $code -notin 5,32,33 -or $attempt -ge 12 -or
@@ -23,6 +23,54 @@ function Write-LabRecord([string]$Name,$Value) {
         [IO.File]::Delete($temp)
         throw
     }
+}
+
+# The process lock disappears on a crash. Keep the identity of an outstanding
+# create until there is a verified terminal receipt. This is never a stop permit.
+function Save-LabOwner($Record) {
+    Write-LabRecord owner ([ordered]@{schema=1;lab=$Record.lab;ownerSid=$Record.ownerSid;console=$Record.console
+        logon=$Record.logon;started=$Record.started;controllerCreated=$Record.controllerCreated
+        snapshot=$Record.snapshot;queueMember=$Record.queueMember}) -Directory $base
+}
+
+function Confirm-LabOwner($Record) {
+    $file=Get-Item -LiteralPath "$base\owner.json" -Force -ErrorAction Stop
+    if($file.Attributes -band [IO.FileAttributes]::ReparsePoint -or $file.Length -gt 2048){throw 'Invalid sandbox owner record.'}
+    $owner=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json -AsHashtable -Depth 3 -DateKind String
+    foreach($key in 'schema','lab','ownerSid','console','logon','started','controllerCreated','snapshot','queueMember'){
+        if($null -eq $Record[$key] -or $owner[$key] -cne $Record[$key]){throw 'Sandbox owner mismatch. No action taken.'}
+    }
+}
+
+function Clear-LabOwner($Record) {
+    if($Record.phase -cne 'finished' -or ($Record.stagedMs -and ![object]::Equals($Record.stopVerified,$true))){
+        throw 'Cannot release an unresolved sandbox owner.'
+    }
+    Confirm-LabOwner $Record
+    [IO.File]::Delete("$base\owner.json")
+}
+
+function Assert-StandaloneSlot {
+    $source=if([IO.File]::Exists("$PSScriptRoot\LaneStore.cs")){"$PSScriptRoot\LaneStore.cs"}else{"$PSScriptRoot\..\queue\LaneStore.cs"}
+    if(!('SandboxLab.LaneStore' -as [type])){Add-Type -LiteralPath $source}
+    $index=[SandboxLab.LaneStore]::new($base,$caller.UserSid)
+    $start=$index.TryStart()
+    if(!$start){throw 'Another request is starting.'}
+    try{
+        $gate=$index.Admission()
+        try{
+            if($index.Pending().Length -or $index.Find($LabId.ToString('N'))){
+                throw 'Queued sandbox request or occupied request ID. Use the shared queue.'
+            }
+            $id=$LabId.ToString('N')
+            if((Test-Path -LiteralPath "$InstallRoot\state\jobs\$id") -or
+               (Get-ChildItem -LiteralPath "$InstallRoot\state\inbox\$($caller.UserSid)" -Filter "$id.*" -File -ErrorAction Stop) -or
+               (Test-Path -LiteralPath "$InstallRoot\registry\external.$id.permit")){
+                throw 'Request ID already in use.'
+            }
+            Initialize-LabRoot $base $LabId
+        }finally{$gate.Dispose()}
+    }finally{$start.Dispose()}
 }
 
 function Read-LabRecord([string]$Name) {
@@ -59,7 +107,9 @@ function Resume-LabQueue($Record) {
     # The queue validates the original ticket and release record. A lost wakeup
     # can be repaired by reading the same terminal record again, even post-rename.
     if([object]::Equals($Record.queueMember,$true)){
-        $null=& "$PSScriptRoot\..\queue\Invoke-BackgroundTest.ps1" -Action Resume -RequestId $Record.lab
+        $entry=if([IO.File]::Exists("$PSScriptRoot\Invoke-BackgroundTest.ps1")){"$PSScriptRoot\Invoke-BackgroundTest.ps1"}
+            else{"$PSScriptRoot\..\queue\Invoke-BackgroundTest.ps1"}
+        $null=& $entry -Action Resume -RequestId $Record.lab
     }
 }
 

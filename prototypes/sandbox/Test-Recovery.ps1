@@ -89,6 +89,10 @@ $calls.resumes.Add($RequestId)
 function Get-RdpExecutionIdentity {@{UserSid='test';Session=1}}
 function Get-IsolatedConsoleSessionId {1}
 function Get-RdpConfiguration {}
+function Get-RdpLogonTime { $calls.logon }
+function Get-LabBase { $base }
+function Assert-LabApproval {}
+function Assert-LabRegistration {}
 function Resolve-RdpSuite {@{Snapshot='a'*64}}
 function Get-CimInstance {@{FreePhysicalMemory=8MB}}
 function Start-LabWatch {$state.watchPid=7;$calls.bound=$true}
@@ -102,6 +106,7 @@ function Test-LabOwner($Instances,$Id){$Instances.Count -eq 1 -and $Instances[0]
 function Confirm-LabReady {}
 function Get-LabInstances {
     $calls.reads++
+    if($calls.cancelAt -eq $calls.reads){[IO.File]::WriteAllText("$root\cancel",'')}
     if($calls.appearAt -eq $calls.reads){return @{Id='foreign'}}
     $calls.instances
 }
@@ -133,7 +138,9 @@ function Remove-LabInput {$calls.removals++}
     $caller=@{UserSid='test';Session=1}
     $LabId=[guid]::NewGuid()
     $key=$LabId.ToString('N')
-    $root="$temp\.deps\sandbox040\$key"
+    $base=[IO.Directory]::CreateDirectory("$temp\state\background").FullName
+    $root="$base\$key"
+    $calls.logon=123
     $argsRun=@{LabId=$LabId;Project='sample';Suite='test';Snapshot='a'*64;InstallRoot=$lab;QueueMember=$true}
     $argsRecovery=@{LabId=$LabId;Recover=$true;InstallRoot=$lab}
     Refuse {& $entry @argsRun} 'claim callback'
@@ -144,6 +151,16 @@ function Remove-LabInput {$calls.removals++}
     Refuse {& $entry @argsRun} 'Start uncertain'
     $state=Read-LabRecord checkpoint
     Check ($state.state -ceq 'needsReview' -and $state.phase -ceq 'creating' -and $calls.starts -eq 1) 'No uncertain checkpoint.'
+    Check (Test-Path "$base\owner.json") 'Uncertain start lost its owner.'
+    $calls.logon=456
+    Refuse {& $entry @argsRecovery} 'login changed'
+    $calls.logon=123
+    $bad=Read-LabRecord checkpoint
+    $bad.lab='c'*32
+    Refuse {Confirm-LabOwner $bad} 'owner mismatch'
+    $other=$argsRun.Clone()
+    $other.LabId=[guid]::NewGuid()
+    Refuse {& $entry @other} 'Unresolved sandbox owner'
     Refuse {& $entry @argsRecovery} 'Start not confirmed'
     $calls.instances=@(@{Id=$LabId.ToString('D')})
     Refuse {& $entry @argsRecovery -ConfirmNoInstance} 'still listed'
@@ -167,7 +184,10 @@ function Remove-LabInput {$calls.removals++}
     Check ($done.state -eq 'failed' -and $done.stopVerified -and $done.releaseEvidence -eq 'operatorConfirmedVacant' -and
         (Test-Path "$root\unresolved.json") -and $calls.resumes[0] -ceq $key) 'Manual failed closure.'
     $hash=(Get-FileHash "$root\result.json").Hash
+    Check (!(Test-Path "$base\owner.json")) 'Verified release still holds owner.'
+    Save-LabOwner $state
     $null=& $entry @argsRecovery
+    Check (!(Test-Path "$base\owner.json")) 'Post-terminal crash retained owner.'
     Check ($calls.resumes.Count -eq 2 -and $calls.resumes[1] -ceq $key -and
         (Get-FileHash "$root\result.json").Hash -ceq $hash) 'Terminal read lost resume or rewrote result.'
 
@@ -175,6 +195,7 @@ function Remove-LabInput {$calls.removals++}
     [IO.File]::Delete("$root\result.json")
     $state.phase='closing'
     $state.state='failed'
+    Save-LabOwner $state
     $calls.instances=@(@{Id=$LabId.ToString('D')})
     Save-LabCheckpoint
     Refuse {& $entry @argsRecovery} 'Previous stop'
@@ -201,6 +222,7 @@ function Remove-LabInput {$calls.removals++}
     # Legacy creation record without requested is reviewable only before any job.
     [IO.File]::Delete("$root\result.json")
     $state=Read-LabRecord requested
+    Save-LabOwner $state
     [IO.File]::Delete("$root\requested.json")
     $state.inFlight=@{id=$state.jobs[0]}
     Save-LabCheckpoint
@@ -209,6 +231,15 @@ function Remove-LabInput {$calls.removals++}
     Save-LabCheckpoint
     $done=& $entry @argsRecovery -ConfirmNoInstance | ConvertFrom-Json
     Check ($done.stopVerified -and $done.state -eq 'failed' -and $calls.starts -eq 1 -and $calls.stops -eq 1) 'Legacy closure.'
+    # Cancellation arriving during the last instance enumeration must not
+    # create a VM or leave an ambiguous ownership record for the next ticket.
+    $argsRun.LabId=[guid]::NewGuid()
+    $root=Join-Path $base $argsRun.LabId.ToString('N')
+    $calls.cancelAt=$calls.reads+2
+    $before=$calls.starts
+    $done=& $entry @argsRun |ConvertFrom-Json
+    Check ($done.state -ceq 'cancelled' -and $done.phase -ceq 'finished' -and $done.inputRemoved -and
+        $calls.starts -eq $before -and !(Test-Path "$root\requested.json") -and !(Test-Path "$base\owner.json")) 'Late cancellation still issued a start.'
 }finally{
     if($temp -and (Split-Path $temp -Leaf) -like 'sandbox-recovery-*' -and
         (Split-Path $temp -Parent) -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath())){

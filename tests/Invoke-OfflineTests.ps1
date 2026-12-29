@@ -17,7 +17,7 @@ $catalog=@(
     'core\Core','desktop\DesktopHost','queue\Estimates','core\JobProcess','desktop\JobView','access\Launch',
     'projects\LegacyTiming','desktop\Observation','startup\PicPickStartup','install\Registration',
     'startup\StartupDiagnostics','startup\StartupManagerUI','startup\StartupObservation','startup\StartupPolicy',
-    'startup\StartupStore','core\StatusRecovery','desktop\WindowCapture',
+    'startup\StartupStore','core\StatusRecovery','desktop\WindowCapture','mcp\Background',
     'live\DesktopLoss','live\InputIsolation','live\Recovery'
 )
 if (Test-Path -LiteralPath "$PSScriptRoot\desktop\Test-DesktopResult.ps1" -PathType Leaf) { $catalog+='desktop\DesktopResult' }

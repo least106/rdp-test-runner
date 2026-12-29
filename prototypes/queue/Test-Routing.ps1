@@ -103,6 +103,7 @@ Assert-Lane none @{Channel='auto';RequiresHost=$true;Network='offline'}
 # Exercise the planner as well as the policy. Calling Get-StartBudget with a literal
 # 'light' would miss an interactive request being reclassified before admission.
 . "$PSScriptRoot\Admission.ps1"
+$ApprovedOnly=$false
 . "$PSScriptRoot\..\sandbox\Sandbox.ps1"
 $config=@{}
 $identity=@{UserSid='offline'}

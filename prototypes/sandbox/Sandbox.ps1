@@ -92,23 +92,28 @@ function Wait-LabServerHandoff {
     # Callers must still enumerate all instances and validate the returned creation ID.
 }
 
-# Check path components before creating anything under a potentially redirected directory.
-function Initialize-LabRoot([string]$Repo,[guid]$Id) {
-    if ($Id -eq [guid]::Empty) {throw 'Missing lab ID.'}
-    $dir=[IO.Path]::GetFullPath($Repo)
-    foreach ($name in '.deps','sandbox040',$Id.ToString('N')) {
-        $dir=Join-Path $dir $name
-        $fresh=$name -eq $Id.ToString('N')
-        if ($fresh -and (Test-Path -LiteralPath $dir)) {throw 'Lab ID already exists.'}
-        if ($fresh -or !(Test-Path -LiteralPath $dir)) {
-            $null=New-Item -ItemType Directory -Path $dir -ErrorAction Stop
-        }
-        $item=Get-Item -LiteralPath $dir -Force
-        if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw 'Invalid or linked staging directory.'
-        }
+# Code can live in several checkouts. State belongs to the trusted local installation.
+function Get-LabBase([string]$Installation) {
+    if($Installation -notmatch '\A[A-Za-z]:[\\/]'){throw 'Expected a local runner installation.'}
+    $parent=[IO.Path]::GetFullPath($Installation).TrimEnd('\')
+    $statePath=[IO.Path]::Combine($parent,'state')
+    if((Get-RdpConfiguration).stateRoot -ine $statePath){throw 'Unexpected runner state directory.'}
+    $dir=[IO.Path]::GetPathRoot($parent)
+    foreach($part in $statePath.Substring($dir.Length).Split('\')){
+        $dir=Join-Path $dir $part
+        $info=Get-Item -LiteralPath $dir -Force -ErrorAction Stop
+        if(!$info.PSIsContainer -or $info.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked runner state directory.'}
     }
-    $dir
+    $folder=[IO.Directory]::CreateDirectory("$statePath\background")
+    if($folder.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked background state directory.'}
+    $folder.FullName
+}
+
+function Initialize-LabRoot([string]$Base,[guid]$Id) {
+    if ($Id -eq [guid]::Empty -or $Base -ine (Get-LabBase $InstallRoot)) {throw 'Unexpected lab root.'}
+    $dir=Join-Path $Base $Id.ToString('N')
+    if(Test-Path -LiteralPath $dir){throw 'Lab ID already exists.'}
+    (New-Item -ItemType Directory -Path $dir -ErrorAction Stop).FullName
 }
 
 function Confirm-LabReady($Ready) {
@@ -156,6 +161,47 @@ function Assert-LabSuite($Bound) {
     }
 }
 
+function Get-LabApprovalPath($Config,$Project,$Suite,$Sid) {
+    $path=(Get-RdpApprovalPath $Config $Project $Suite $Sid)+'.sandbox'
+    if((Test-Path -LiteralPath $path) -and ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)){
+        throw 'Linked sandbox approval.'
+    }
+    $path
+}
+
+function Read-LabApproval($Config,$Project,$Suite,$Sid,$Bound) {
+    $path=Get-LabApprovalPath $Config $Project $Suite $Sid
+    if(![IO.File]::Exists($path)){return}
+    $permit=Read-RdpJson $path
+    if($permit.version -ne 1 -or $permit.scope -cne 'sandbox-offline' -or
+       $permit.grantId -isnot [string] -or $permit.grantId -cnotmatch '\A[a-f0-9]{32}\z' -or
+       $permit.project -isnot [string] -or $permit.project -cne $Project -or
+       $permit.suite -isnot [string] -or $permit.suite -cne $Suite -or
+       $permit.sid -isnot [string] -or $permit.sid -cne $Sid -or $Sid -ne $Config.targetSid -or
+       $permit.runtime -isnot [string] -or $permit.snapshot -isnot [string] -or
+       $permit.snapshot -cne $Bound.Snapshot -or $permit.registrationId -isnot [string] -or
+       $permit.registrationId -cne $Bound.RegistrationId -or !$Bound.RegistrationId){return}
+    $permit
+}
+
+function Assert-LabApproval($Record,$Bound,$Sid) {
+    if(!$Record.sandboxApproval){return}
+    $current=Read-LabApproval (Get-RdpConfiguration) $Record.project $Record.suite $Sid $Bound
+    if(!$current -or $Record.sandboxApproval -cne $current.grantId -or
+       $current.runtime -cne [string]$Record.vcRuntime){throw 'Sandbox approval missing or changed.'}
+}
+
+function Assert-LabRegistration($Record,$Bound,$Sid) {
+    if(!$Record.sandboxApproval){return}
+    # Do not rehash the deployed payload on every repeat. The guest already
+    # has a private, verified copy. Recheck registration and revocation only.
+    $cfg=Get-RdpConfiguration
+    $reg=Read-RdpJson (Get-RdpLocalPath (Join-Path $cfg.registryRoot "$($Record.project).json"))
+    if($reg.project -cne $Record.project -or $reg.snapshot -cne $Record.snapshot -or
+       [IO.Path]::GetFileName($reg.snapshotRoot) -cne $Bound.RegistrationId -or
+       $reg.submitterSids -notcontains $Sid){throw 'Sandbox registration changed.'}
+}
+
 function Initialize-LabInput($Bound,[string[]]$Ids,[string]$InputRoot,[string]$RuntimeRoot,[switch]$Step,[switch]$TraceQtShortcuts) {
     Assert-LabSuite $Bound
     $src=$Bound.SnapshotRoot
@@ -194,7 +240,8 @@ function Initialize-LabInput($Bound,[string[]]$Ids,[string]$InputRoot,[string]$R
         timeout=[math]::Min(180,$Bound.TimeoutSeconds)}
     $plan | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$InputRoot\plan.json" -Encoding utf8NoBOM
     $compiler="$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-    $messages=& $compiler /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ /codepage:65001 /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll "/out:$InputRoot\SandboxGuest.exe" "$PSScriptRoot\SandboxGuest.cs" "$PSScriptRoot\GuestToken.cs" "$PSScriptRoot\..\..\src\worker\JobProcess.cs"
+    $jobSource=if(Test-Path "$PSScriptRoot\JobProcess.cs"){"$PSScriptRoot\JobProcess.cs"}else{"$PSScriptRoot\..\..\src\worker\JobProcess.cs"}
+    $messages=& $compiler /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ /codepage:65001 /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll "/out:$InputRoot\SandboxGuest.exe" "$PSScriptRoot\SandboxGuest.cs" "$PSScriptRoot\GuestToken.cs" $jobSource
     if($LASTEXITCODE){throw "Cannot compile guest. $messages"}
     $runtime
 }
@@ -263,7 +310,7 @@ function Stop-LabInstance([guid]$Id,$Display,[scriptblock]$Verify){
 function Remove-LabInput([string]$Base,[guid]$Id) {
     $path=[IO.Path]::GetFullPath((Join-Path $Base "$($Id.ToString('N'))\input"))
     if (![IO.Directory]::Exists($path)){return}
-    $expected=[IO.Path]::GetFullPath("$PSScriptRoot\..\..\.deps\sandbox040")
+    $expected=Get-LabBase $InstallRoot
     if ($Id -eq [guid]::Empty -or $path -ine "$expected\$($Id.ToString('N'))\input") {throw 'Unexpected staging path.'}
     foreach($dir in (Split-Path $expected -Parent),$expected,(Split-Path $path -Parent),$path){
         if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Linked staging path.'}

@@ -1,7 +1,7 @@
 #requires -Version 7.6
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Plan','Submit','Status','Queue','Wait','Resume')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Plan','Submit','Status','Queue','Wait','Resume','Cancel')][string]$Action,
     [string]$RequestId,
     [ValidateSet('Sandbox','Rdp','Auto')][string]$Channel,
     [switch]$Portable,[switch]$RequiresHost,
@@ -13,11 +13,14 @@ param(
     [ValidateRange(1,10)][int]$Repeat=1,
     [string]$VcRuntime,
     [switch]$TraceQtShortcuts,
+    [switch]$ApprovedOnly,
     [ValidateRange(0,600)][int]$BudgetWaitSeconds=0,
-    [ValidateRange(1,600)][int]$WaitSeconds=30
+    [ValidateSet('started','finished')][string]$Until='finished',
+    [ValidateRange(1,86400)][int]$WaitSeconds=30
 )
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot\Channels.ps1"
+if($ApprovedOnly -and ($VcRuntime -or $TraceQtShortcuts)){throw 'Runtime and diagnostics are local-only options.'}
 if($Action -eq 'Plan' -and !$RequestId){$RequestId=[guid]::NewGuid().ToString('N')}
 if($TraceQtShortcuts -and ($Action -notin 'Plan','Submit' -or $Channel -ne 'Sandbox')){
     throw 'Use -TraceQtShortcuts only with an explicit sandbox plan or submission.'
@@ -66,6 +69,7 @@ $answer=switch ($Action) {
         if($t.Channel -eq 'rdp'){Resume-RdpLane $t}else{Read-ChannelStatus $RequestId}
     }
     'Status' {Read-ChannelStatus $RequestId}
+    'Cancel' {Request-ChannelCancellation $RequestId}
     'Wait' {
         $clock=[Diagnostics.Stopwatch]::StartNew()
         $reply=$null
@@ -81,6 +85,7 @@ $answer=switch ($Action) {
             $reply=$latest
             if($reply.queryTimedOut){break}
             $done=$reply.state -in 'completed','cancelled','failed','needsReview','dispatchUnknown','notSubmitted' -or
+                ($Until -eq 'started' -and $reply.state -eq 'running' -and ($reply.channel -eq 'sandbox' -or $reply.session -gt 0)) -or
                 $reply.recoveryPending -or
                 ($reply.channel -eq 'rdp' -and $null -ne $reply.exitCode)
             $left=$WaitSeconds*1000-$clock.ElapsedMilliseconds

@@ -1,7 +1,14 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('sessions','projects','desktop','release','probe','inspect','preflight','preview','authorizeExternal','submitExternal','refresh','queue','resources','pause','resumeQueue','allowHandoff','prioritize','run','group','submitGroup','compare','compareSuites','stages','resume','status','observe','view','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('plan','submit','resumeBackground','sessions','projects','desktop','release','probe','inspect','preflight','preview','authorizeExternal','submitExternal','refresh','queue','resources','pause','resumeQueue','allowHandoff','prioritize','run','group','submitGroup','compare','compareSuites','stages','resume','status','observe','view','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
+    [ValidateSet('auto','sandbox','rdp')][string]$Channel,
+    [ValidateSet('light','normal','heavy')][string]$Load,
+    [ValidateSet('any','offline','required')][string]$Network,
+    [ValidateRange(0,1048576)][int]$PeakMiB,
+    [ValidateRange(1,10)][int]$Repeat,
+    [switch]$Portable,
+    [switch]$RequiresHost,
     [string]$InstallRoot = $env:RDP_TEST_RUNNER_HOME,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Project,
     [ValidateNotNullOrEmpty()][string]$Manifest,
@@ -120,6 +127,77 @@ function Wait-RdpReceipt {
 }
 
 try {
+    # Route only explicit submissions and previously bound IDs. Old callers
+    # keep the native CLI, including its permissions, estimates and recovery.
+    $fields='Channel','Load','Network','PeakMiB','Repeat','Portable','RequiresHost'
+    $newCall=$Action -in 'plan','submit','resumeBackground'
+    if($Action -notin 'plan','submit' -and @($fields|Where-Object {$PSBoundParameters.ContainsKey($_)}).Count){
+        throw 'Routing parameters require plan or submit.'
+    }
+    if(!$InstallRoot){$InstallRoot=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'RdpTestRunner'}
+    $background=Join-Path $InstallRoot 'Invoke-BackgroundTest.ps1'
+    $lanes=$PSVersionTable.PSVersion -ge [version]'7.6' -and $PSVersionTable.PSVersion.Major -eq 7 -and
+        [Environment]::Is64BitProcess -and $InstallRoot -match '\A[A-Za-z]:[\\/]' -and [IO.File]::Exists($background)
+    $indexed=$false
+    $sandboxHints=$false
+    if($lanes -and ($JobId -or $RequestId)){
+        $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $idx="$InstallRoot\state\background\queue\$sid"
+        $key=if($JobId){$JobId}else{$RequestId}
+        $indexed=[IO.File]::Exists("$idx\pending\$key.json") -or [IO.File]::Exists("$idx\history\$key.json")
+        if($indexed -and !$newCall -and $RequestId){throw 'Request ID already bound to another submission. Use status.'}
+        # Pending contains only sandbox jobs. A completed ticket can have moved to
+        # history meanwhile. RDP estimate hints must never redirect a sandbox ID.
+        if($indexed -and $Action -in 'status','wait' -and ($UserUrgency -or $Impact -or $NeededBy)){
+            $sandboxHints=[IO.File]::Exists("$idx\pending\$key.json") -or
+                (([IO.File]::ReadAllText("$idx\history\$key.json")|ConvertFrom-Json -DateKind String).channel -ceq 'sandbox')
+        }
+    }
+    if($newCall -or ($lanes -and $Action -eq 'queue') -or
+       ($indexed -and $Action -in 'status','wait','cancel' -and $Until -in 'started','finished' -and
+           ($sandboxHints -or (!$UserUrgency -and !$Impact -and !$NeededBy)))){
+        if(!$lanes){throw 'The dual-lane entry requires the v0.4 preview and x64 PowerShell 7.6+.'}
+        $allowed=@('Action','InstallRoot')
+        $params=@{Action=$Action;ApprovedOnly=$true}
+        if($Action -in 'plan','submit'){
+            if(!$Channel -or !$Project -or !$Suite -or !$Snapshot -or ($Action -eq 'submit' -and !$RequestId)){
+                throw 'Specify channel, registered project, suite, exact snapshot and a fresh submission ID.'
+            }
+            if($SessionId -and $Channel -ne 'rdp'){throw 'An external decision requires the RDP channel.'}
+            $allowed+=$fields+@('Project','Suite','Snapshot','SessionId','RequestId')
+        }elseif($Action -ne 'queue'){
+            if(!$JobId){throw 'Use the original job ID.'}
+            $allowed+='JobId'
+            $params.RequestId=$JobId
+            if($Action -eq 'resumeBackground'){$params.Action='Resume'}
+            if($Action -eq 'wait'){$allowed+=@('Until','WaitSeconds')}
+        }
+        foreach($key in $PSBoundParameters.Keys){
+            if($sandboxHints -and ($key -eq 'UserUrgency' -or ($Action -eq 'status' -and $key -in 'Impact','NeededBy'))){continue}
+            if($key -notin $allowed){throw "Unsupported parameter for $Action."}
+            if($key -notin 'Action','InstallRoot','JobId'){$params[$key]=$PSBoundParameters[$key]}
+        }
+        if($Action -eq 'wait' -and !$WaitSeconds){
+            $params=@{Action='Status';RequestId=$JobId;ApprovedOnly=$true}
+        }
+        if([Console]::IsOutputRedirected){[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)}
+        $response=& $background @params | ConvertFrom-Json -DateKind String
+        if(!$response){throw 'No background receipt.'}
+        if($Action -eq 'queue'){
+            $response.rdp|Add-Member NoteProperty sandbox $response.sandbox
+            $response=$response.rdp
+        }elseif($response.channel -eq 'sandbox' -and $response.state -in 'completed','failed','cancelled'){
+            $success=$response.state -eq 'completed'
+            if($success -and (!$response.stopVerified -or !$response.inputRemoved -or
+                !$response.repeat -or $response.repeat -ne $response.items.Count)){throw 'Incomplete sandbox release receipt.'}
+            $response.state=if($success){'passed'}elseif($response.state -eq 'failed'){'testFailed'}else{'cancelled'}
+            $response|Add-Member NoteProperty exitCode $(if($success){0}elseif($response.state -eq 'cancelled'){2}else{1})
+        }
+        $response|ConvertTo-Json -Depth 12
+        if($response.waitExpired){exit 3}
+        if($null -ne $response.exitCode){exit $response.exitCode}
+        exit 0
+    }
     # Forward a closed argument list. Even a suite allowing the current RDP must use another session.
     $options = @($Action.ToLowerInvariant())
     if ($Action -eq 'prioritize') {

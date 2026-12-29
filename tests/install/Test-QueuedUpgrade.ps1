@@ -46,7 +46,7 @@ function Receive-Update($item,[switch]$Failure) {
     if ($item.ps.HadErrors) { throw ($item.ps.Streams.Error -join ' ') }
     ConvertFrom-RdpJson ($lines -join ' ')
 }
-function Get-TurnId($item) {
+function Get-TurnId($item,$Position=2) {
     $watch=[Diagnostics.Stopwatch]::StartNew()
     do {
         $gate=Enter-RdpLifecycle -QueueOnly
@@ -55,7 +55,7 @@ function Get-TurnId($item) {
             $turn=@($rows|Where-Object { Test-RdpUpdateTurn $_ })
             if ($turn.Count -eq 1) {
                 $view=Get-RdpQueueView $inbox $rows|Where-Object id -ceq $turn[0].id
-                Require ($view.mode -ceq 'update' -and $view.position -eq 2) 'Wrong FIFO position.'
+                Require ($view.mode -ceq 'update' -and $view.position -eq $Position) 'Wrong FIFO position.'
                 return $turn[0].id
             }
         } finally { Exit-RdpLifecycle $gate }
@@ -114,6 +114,21 @@ try {
     $idle=Receive-Update $item
     Require ($idle.id -ceq $id -and $idle.selfCheck) 'Idle viewer did not release the update.'
     'PASS a live viewer keeps its bound callers, with no forced logoff or new update ID'
+    $bg=[IO.Directory]::CreateDirectory("$lab\state\background").FullName
+    $instance=[IO.File]::Open("$bg\instance.lock",'CreateNew','ReadWrite','None')
+    try {
+        $item=Start-FixtureUpdate
+        $id=Get-TurnId $item 1
+        Start-Sleep -Milliseconds 500
+        Require ((Test-Path "$inbox\$id.turn.json") -and !(Test-Path "$inbox\$id.local")) 'Updater ignored sandbox instance lock.'
+        Write-RdpJson "$bg\owner.json" @{lab='test'}
+    }finally{$instance.Dispose()}
+    Start-Sleep -Milliseconds 500
+    Require ((Test-Path "$inbox\$id.turn.json") -and !(Test-Path "$inbox\$id.local")) 'Updater ignored unresolved sandbox.'
+    [IO.File]::Delete("$bg\owner.json")
+    $released=Receive-Update $item
+    Require ($released.id -ceq $id -and $released.selfCheck) 'Update did not resume after sandbox release.'
+    'PASS active and unresolved sandbox owners defer updates without touching the instance'
     $first=New-LocalTicket before
     $item=Start-FixtureUpdate -Seconds 2
     $id=Get-TurnId $item

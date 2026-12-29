@@ -16,7 +16,7 @@ if($me.Elevated -or $me.Session -ne (Get-IsolatedConsoleSessionId) -or $me.Sessi
     $LabId -eq [guid]::Empty -or $JobId -eq [guid]::Empty){throw 'Expected a separate dedicated RDP and real IDs.'}
 $lab=$LabId.ToString('N')
 $job=$JobId.ToString('N')
-$root=[IO.Path]::GetFullPath("$PSScriptRoot\..\..\..\.deps\sandbox040\$lab")
+$root=Join-Path $InstallRoot "state\background\$lab"
 $rdp="$InstallRoot\state\jobs\$job"
 $logon=Get-RdpLogonTime $SessionId
 if ($logon -le 0){throw 'Missing original logon.'}

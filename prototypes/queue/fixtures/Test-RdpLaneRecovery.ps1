@@ -27,18 +27,38 @@ try{
     # Confirm that a timeout releases the caller but leaves a slow native submission alone.
     Set-Content -LiteralPath "$InstallRoot\rdp-test.ps1" -Value @'
 if($args[0] -eq 'run'){
-    Start-Sleep -Milliseconds 900
-    [IO.File]::WriteAllText("$PSScriptRoot\completed",'late')
+    [IO.File]::WriteAllText("$PSScriptRoot\entered",$args[2])
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    while(!(Test-Path "$PSScriptRoot\release") -and $clock.Elapsed.TotalSeconds -lt 12){Start-Sleep -Milliseconds 30}
+    [IO.File]::AppendAllText("$PSScriptRoot\completed",$args[2])
 }
 '{"state":"failed","exitCode":19}'
 exit 19
 '@
+    $store=[SandboxLab.LaneStore]::new("$InstallRoot\state\background",[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    $late=[guid]::NewGuid().ToString('N')
     $timedOut=$false
-    try{$null=Invoke-RdpLaneCli @('run') -TimeoutMs 100}catch [TimeoutException]{$timedOut=$true}
+    $lock=$store.TryStart()
+    try{$null=Invoke-RdpLaneCli @('run','--request-id',$late) -TimeoutMs 200}catch [TimeoutException]{$timedOut=$true}
+    finally{$lock.Dispose()}
     Check ($timedOut -and !(Test-Path "$InstallRoot\completed")) 'Submission wait was not bounded'
     $clock=[Diagnostics.Stopwatch]::StartNew()
-    while(!(Test-Path "$InstallRoot\completed") -and $clock.Elapsed.TotalSeconds -lt 10){Start-Sleep -Milliseconds 50}
-    Check (Test-Path "$InstallRoot\completed") 'Timeout killed the delayed submission'
+    while(!(Test-Path "$InstallRoot\entered") -and $clock.Elapsed.TotalSeconds -lt 10){Start-Sleep -Milliseconds 50}
+    Check ((Get-Content "$InstallRoot\entered" -Raw) -ceq $late -and !$store.TryStart()) 'Native CLI did not cover the pre-ticket gap.'
+    [IO.File]::WriteAllText("$InstallRoot\release",'')
+    do{Start-Sleep -Milliseconds 50;$lock=$store.TryStart()}while(!$lock -and $clock.Elapsed.TotalSeconds -lt 15)
+    Check ($lock -and (Get-Content "$InstallRoot\completed" -Raw) -ceq $late) 'Delayed submission lost, replayed or stranded the lane.'
+    # A client died before the native child opened the handle. Once a new
+    # check starts, the delayed child cannot consume that stale intent.
+    $store.PrepareNative($late)
+    $lock.Dispose()
+    $lock=$store.TryStart()
+    try{
+        $refused=$false
+        try{& "$queue\Invoke-NativeHandoff.ps1" $InstallRoot run --request-id $late}
+        catch{if($_.Exception.Message -notlike '*handoff expired*'){throw};$refused=$true}
+        Check ($refused -and (Get-Content "$InstallRoot\completed" -Raw) -ceq $late) 'Late child entered a replaced handoff.'
+    }finally{$lock.Dispose()}
     Check ((Invoke-RdpLaneCli @('status')).exitCode -eq 19) 'Nonzero test reply discarded'
 
     Copy-Item -LiteralPath "$src\queue\Queue.ps1","$src\access\ExitChoices.ps1" -Destination $InstallRoot

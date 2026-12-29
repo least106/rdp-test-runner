@@ -1,5 +1,24 @@
 # 部署与接入
 
+## 断网沙盒
+
+v0.4 预览需要同版 Skill 和执行器，64 位 PowerShell 7.6+、已启用的 Windows Sandbox 和已验证的微软沙盒包 0.8.114.0。沙盒固定 2 GiB。只允许审核过、可离线运行的普通 EXE 套件。它会获得已部署的快照，包括其中的数据。先检查内容，不要把凭据或个人数据随快照带入。无需沙盒时原有 RDP 入口照常工作。
+
+每个账号、项目和套件独立登记。操作人核对登记版本和快照后，在本地普通权限的 PowerShell 7 中执行。需要额外 VC 运行库的套件可在 Grant 时提供已核对的 x64 目录 `-VcRuntime`。MCP 不能登记或扩大权限。
+
+~~~powershell
+$tool = "$env:LOCALAPPDATA\RdpTestRunner\Set-SandboxApproval.ps1"
+$suite = @{Project='sample'; Suite='smoke'}
+& $tool -Action Show @suite
+$decision = & $tool -Action Grant @suite -Snapshot '<已审核的完整小写 SHA-256>'
+# 临时授权用完后，按原登记编号撤销
+& $tool -Action Revoke @suite -GrantId $decision.grantId
+~~~
+
+重新登记或换快照后须重新核对。源码、Skill 和 MCP 共用同一安装目录的 `state\background`。不要复制旧队列、重放旧请求或手工删除 `owner.json`。已存在其他实例时保留它。
+
+## 本机安装
+
 在测试程序所在的 Windows 主机安装。可以按需创建独立子会话，也可复用已经登录的测试 RDP。各电脑独立部署，不会通过网络控制另一台电脑。只复制 Skill 文件，不复制原机的任务、账号配置、结果或已安装的执行器目录。
 
 ## 一次性部署

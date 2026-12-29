@@ -3,7 +3,9 @@ function Get-RunnerSourceMap {
     $src=Join-Path (Split-Path $PSScriptRoot -Parent) 'src'
     . "$src\core\Common.ps1"
     $paths=[ordered]@{}
-    $folders=Get-ChildItem -LiteralPath $src -Directory
+    # The v0.4 CLI, Skill and MCP use the same reviewed modules. Only the
+    # explicit runner allowlist is copied, never tests, logs or lab data.
+    $folders=Get-ChildItem -LiteralPath $src,"$src\..\prototypes" -Directory
     foreach ($name in @('Install-Runner.ps1','Update-Runner.ps1','UpgradeHistory.ps1','UpgradeHistory.json') + @(Get-RdpRunnerFiles)) {
         $matchesFound=@(foreach ($folder in $folders) {
             $path=Join-Path $folder.FullName $name

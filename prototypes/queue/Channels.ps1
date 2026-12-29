@@ -1,6 +1,8 @@
 #requires -Version 7.6
 # Only the explicit v0.4 entry shares this ID index. The installed RDP inbox remains authoritative.
-$InstallRoot="$env:LOCALAPPDATA\RdpTestRunner"
+$installed=[IO.File]::Exists("$PSScriptRoot\runner.json")
+$InstallRoot=if($installed){$PSScriptRoot}else{Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'RdpTestRunner'}
+$sandboxDir=if($installed){$PSScriptRoot}else{[IO.Path]::GetFullPath("$PSScriptRoot\..\sandbox")}
 $shell="$env:ProgramFiles\PowerShell\7\pwsh.exe"
 . "$InstallRoot\Common.ps1"
 . "$InstallRoot\Session.ps1"
@@ -9,15 +11,11 @@ $shell="$env:ProgramFiles\PowerShell\7\pwsh.exe"
 . "$PSScriptRoot\RdpLane.ps1"
 . "$PSScriptRoot\Routing.ps1"
 . "$PSScriptRoot\Admission.ps1"
-. "$PSScriptRoot\..\sandbox\Sandbox.ps1"
+. "$sandboxDir\Sandbox.ps1"
 $identity=Get-RdpExecutionIdentity
 if(!$IsWindows -or ![Environment]::Is64BitProcess -or $identity.Elevated -or $identity.Session -le 0 -or
    $identity.Session -ne (Get-IsolatedConsoleSessionId)){throw 'Expected an ordinary local console user.'}
-$labBase=[IO.Path]::GetFullPath("$PSScriptRoot\..\..\.deps\sandbox040")
-$deps=Split-Path $labBase -Parent
-if((Test-Path -LiteralPath $deps) -and ([IO.File]::GetAttributes($deps) -band [IO.FileAttributes]::ReparsePoint)){
-    throw 'Linked project data directory.'
-}
+$labBase=Get-LabBase $InstallRoot
 if(!('SandboxLab.LaneStore' -as [type])){Add-Type -Path "$PSScriptRoot\LaneStore.cs"}
 $store=[SandboxLab.LaneStore]::new($labBase,$identity.UserSid)
 $config=Get-RdpConfiguration
@@ -27,6 +25,11 @@ function Get-TicketIntent($Ticket) {
     if($Ticket.TraceQtShortcuts){
         if($Ticket.Requested -cne 'sandbox' -or $Ticket.Channel -cne 'sandbox'){throw 'Invalid guest diagnostic request.'}
         $format='channels-v2-guest-trace'
+    }
+    if($Ticket.SandboxApproval){
+        if($Ticket.Channel -cne 'sandbox' -or $Ticket.TraceQtShortcuts -or
+           $Ticket.SandboxApproval -cnotmatch '\A[a-f0-9]{32}\z'){throw 'Invalid sandbox authorization.'}
+        $format='channels-approved-'+$Ticket.SandboxApproval
     }
     if($Ticket.Requested){
         return Get-RdpIntent @($format,$Ticket.Requested,$Ticket.Channel,$Ticket.Project,$Ticket.Suite,
@@ -43,6 +46,11 @@ function Assert-Ticket($Ticket) {
     }
     Assert-RdpName $Ticket.Project
     Assert-RdpName $Ticket.Suite
+}
+function Assert-SandboxLogin($Ticket) {
+    if($Ticket.OriginLogon -le 0 -or $Ticket.OriginLogon -ne (Get-RdpLogonTime $identity.Session)){
+        throw 'Original sandbox console login no longer available.'
+    }
 }
 function Assert-AvailableId($Ticket) {
     $id=$Ticket.Id
@@ -61,6 +69,7 @@ function Assert-SandboxRequest($Ticket) {
     $bound=Resolve-RdpSuite $config $Ticket.Project $Ticket.Suite $identity.UserSid
     if($bound.Snapshot -cne $Ticket.Snapshot){throw 'Registered snapshot changed.'}
     Assert-LabSuite $bound
+    Assert-LabApproval $Ticket $bound $identity.UserSid
     if($Ticket.VcRuntime){$null=Get-RdpLocalPath $Ticket.VcRuntime -Directory}
     $null=Get-LabPackage
 }
@@ -77,12 +86,63 @@ function Get-SandboxTicketView($Ticket,$Position) {
         queuedAt=$Ticket.QueuedAt;sequence=$Ticket.Sequence;reason=$Ticket.Reason}
     if($Ticket.ClaimedAt){$view.claimedAt=$Ticket.ClaimedAt}
     if($Ticket.TraceQtShortcuts){$view.traceQtShortcuts=$true}
+    if($Ticket.CancelRequested){$view.cancellationRequested=$true}
+    if($Ticket.SandboxApproval){$view.approvalScope='sandboxSnapshot'}
     if($Ticket.Requested){$view.routing=Get-RouteView $Ticket}
     if($Ticket.State -in 'completed','failed','cancelled'){
         $view.result="$labBase\$($Ticket.Id)\result.json"
-        if(![IO.File]::Exists($view.result)){$view.result=$null}
+        if(![IO.File]::Exists($view.result)){
+            if($Ticket.State -eq 'completed'){throw 'Missing sandbox terminal receipt.'}
+            $view.result=$null
+        }else{
+            $record=Read-RdpJson (Get-RdpLocalPath $view.result)
+            if($record.lab -cne $Ticket.Id -or $record.backend -cne 'sandbox' -or
+               $record.phase -cne 'finished' -or $record.state -cne $Ticket.State -or
+               $record.snapshot -cne $Ticket.Snapshot -or $record.ownerSid -cne $identity.UserSid -or
+               $record.console -ne $Ticket.Origin -or $record.logon -ne $Ticket.OriginLogon -or
+               $record.project -cne $Ticket.Project -or $record.suite -cne $Ticket.Suite -or
+               [string]$record.sandboxApproval -cne [string]$Ticket.SandboxApproval -or
+               $record.jobs.Count -ne $Ticket.Repeat -or !$record.queueMember){throw 'Sandbox result binding changed.'}
+            $view.stopVerified=[object]::Equals($record.stopVerified,$true)
+            $view.inputRemoved=[object]::Equals($record.inputRemoved,$true)
+            $view.elapsedMs=$record.elapsedMs
+            $view.readyMs=$record.readyMs
+            $view.memoryMiB=$record.memoryMiB
+            $view.items=@(for($i=0;$i -lt $record.results.Count;$i++){
+                $part=$record.results[$i]
+                $guest=$part.guest
+                if($record.jobs[$i] -cne $part.id -or $guest.id -cne $part.id -or
+                   ![RdpTest.QueueStore]::ValidId($part.id) -or !(Test-IsolatedInteger $guest.exitCode) -or
+                   ($Ticket.State -ceq 'completed' -and ($guest.exitCode -ne 0 -or
+                   ![object]::Equals($guest.active,$true) -or ![object]::Equals($guest.offline,$true) -or
+                   ![object]::Equals($guest.timedOut,$false)))){throw 'Invalid guest outcome.'}
+                [pscustomobject]@{id=$part.id;exitCode=$guest.exitCode;elapsedMs=$guest.elapsedMs}
+            })
+            if($Ticket.State -ceq 'completed' -and (!$view.stopVerified -or !$view.inputRemoved -or
+                $view.items.Count -ne $Ticket.Repeat)){throw 'Sandbox release or results incomplete.'}
+        }
     }
     [pscustomobject]$view
+}
+function Request-ChannelCancellation($Id) {
+    $gate=$store.Admission()
+    try{
+        $ticket=$store.Find($Id)
+        Assert-Ticket $ticket
+        if($ticket.Channel -eq 'sandbox' -and $ticket.State -in 'queued','preparing','running'){
+            Assert-SandboxLogin $ticket
+            $store.Cancel($ticket)
+            if($ticket.ClaimedAt){
+                $dir=Get-RdpLocalPath "$labBase\$Id" -Directory
+                if(![IO.File]::Exists("$dir\cancel")){[IO.File]::Open("$dir\cancel",'CreateNew','Write','None').Dispose()}
+            }else{Start-QueuePump}
+        }
+    }finally{$gate.Dispose()}
+    if($ticket.Channel -eq 'rdp'){
+        if($ticket.State -ne 'dispatching'){throw 'No verified native submission.'}
+        return Read-RdpLaneReply $ticket (Invoke-RdpLaneCli @('cancel',$Id))
+    }
+    Read-ChannelStatus $Id
 }
 function Read-ChannelStatus([string]$Id,[int]$TimeoutMs=0) {
     if($TimeoutMs){
@@ -172,10 +232,11 @@ function Submit-ChannelRequest($Ticket,[switch]$PlanOnly,[ValidateRange(0,600)][
                 Start-Sleep -Milliseconds ([math]::Min(3000L,$left))
             }
         }
-        if($Ticket.Channel -ceq 'rdp' -and !$Ticket.SessionId){
+        if(!$Ticket.SessionId){
             # A numeric session ID can be recycled across logins. Failure to
             # obtain a stamp disables later adoption of this reservation.
             try{$Ticket.OriginLogon=Get-RdpLogonTime $Ticket.Origin}catch{$Ticket.OriginLogon=0}
+            if($Ticket.Channel -ceq 'sandbox'){Assert-SandboxLogin $Ticket}
         }
         $gate=$store.Admission()
         try{

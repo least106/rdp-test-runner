@@ -60,6 +60,7 @@ CLI 在返回队列视图或未完成任务状态时计算估算。先在锁内�
 | 关注点 | 推荐组 |
 | --- | --- |
 | [MCP](mcp.md) 请求、回执和多客户端交接 | `Mcp` 用临时便携包和模拟 CLI 验证协议。`McpQueue` 使用真实 CLI 和模拟调度器 |
+| 双通道 Skill 与 MCP | `tests/mcp/Test-Background.ps1` 使用两个 stdio 客户端和隔离注册表目录，验证同 ID、重复提交、授权撤销和取消。沙盒进程由测试锁代替。真实回收和项目断言需分别核对 |
 | 交接和退出提醒 | `ReviewDelivery`、`ReviewRecovery`、`Worker`、`JobProcess` |
 | 分组、快照绑定与旧入口 | `Group`、`LegacyGroup`、`ComparisonAdapter`、`ComparisonApproval` |
 | 观察与按需显示 | `Observation`、`WindowCapture`、`JobView` |
