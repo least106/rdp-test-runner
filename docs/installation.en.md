@@ -2,11 +2,11 @@
 
 [Home](../README.en.md) · [中文](installation.md) · [Download ZIP and SHA-256](https://github.com/least106/windows-background-ui-runner/releases/latest)
 
-## v0.4.0
+## v0.4.1
 
-For an existing v0.3.22 or v0.4 preview installation, [queue the upgrade](#upgrade) directly. Update the runner first. Once its self-check passes, install the Skill from the same ZIP. The upgrade waits for an active sandbox to release and keeps manual RDP sessions connected. Check the original job ID after an interruption. Upgrades never replay tests.
+From v0.4.0, a v0.4 preview or v0.3.22, [queue the upgrade](#upgrade) directly. Update the runner first. Once its self-check passes, install the Skill from the same ZIP. The upgrade waits for an active sandbox to release and keeps manual RDP sessions connected. Check the original job ID after an interruption. Upgrades never replay tests.
 
-RDP works without Windows Sandbox. [Two-lane execution](mcp.en.md#two-lane-execution) requires 64-bit PowerShell 7.6+. For offline tests, enable Windows Sandbox, check for Microsoft package version 0.8.114.0 and grant access to each reviewed snapshot separately. Reconnect MCP and check for server version `0.4.0` and tool `rdp_plan`. The host assemblies use version `0.4.0.0`.
+Existing RDP entry points work unchanged. A waiting sandbox can reserve one turn in the RDP queue. Windows Sandbox remains optional. [Two-lane execution](mcp.en.md#two-lane-execution) requires 64-bit PowerShell 7.6+. For offline tests, enable Windows Sandbox, check for Microsoft package version 0.8.114.0 and grant access to each reviewed snapshot separately. Reconnect MCP and check for server version `0.4.1` and tool `rdp_plan`. The host assemblies use version `0.4.1.0`.
 
 ## Requirements
 
@@ -99,7 +99,7 @@ Run `& "$runner\Get-StartupDiagnostics.ps1" -Name example,editor -Json` as a sta
 
 ## Upgrade
 
-Run the updater from a verified release extracted into a new folder. On a stock v0.3.x installation the update joins the queue for the same Windows submitter. Other projects can keep submitting jobs. Stock v0.1.0 and v0.2.0 through v0.2.21 still require an idle runner. Open PowerShell 7 inside the new `rdp-test-runner` folder and adjust `$runner` for custom installations. Keep `UpgradeHistory.ps1` and `UpgradeHistory.json` beside `Update-Runner.ps1` so the updater can verify older sources.
+Run the updater from a verified release extracted into a new folder. On a stock v0.3.x or v0.4.x installation, the update joins the queue for the same Windows submitter. Other projects can keep submitting jobs. Stock v0.1.0 and v0.2.0 through v0.2.21 still require an idle runner. Open PowerShell 7 inside the new `rdp-test-runner` folder and adjust `$runner` for custom installations. Keep `UpgradeHistory.ps1` and `UpgradeHistory.json` beside `Update-Runner.ps1` so the updater can verify older sources.
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'

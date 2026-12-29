@@ -4,7 +4,7 @@
 
 [下载安装包和校验文件](https://github.com/least106/windows-background-ui-runner/releases/latest) · [升级](docs/installation.md#升级) · [English](README.en.md) · [MIT](LICENSE)
 
-**v0.4.0** · 在专用 RDP 里做人工测试时，可把已审核的便携 GUI 测试交给 2 GiB 的断网 Windows 沙盒。两条队列按资源余量并行运行，已有调用仍走 RDP。[配置双通道执行](docs/mcp.md#双通道执行)
+**v0.4.1** · 旧入口连续提交 RDP 测试时，等待中的沙盒可以在队列里保留一次执行机会。两项轻量测试在预算允许时仍可并行，指定的执行位置不变。[双通道排队规则](docs/channels.md#旧入口连续提交时的顺序)
 
 ## 在 Codex 里使用
 

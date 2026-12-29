@@ -2,11 +2,11 @@
 
 [首页](../README.md) · [English](installation.en.md) · [下载 ZIP 和 SHA-256](https://github.com/least106/windows-background-ui-runner/releases/latest)
 
-## v0.4.0
+## v0.4.1
 
-已有安装可从 v0.3.22 或 v0.4 预览版直接[排队升级](#升级)。先更新执行器，自检成功后再用同一份 ZIP 更新 Skill。升级等待在用的沙盒释放，保留手动 RDP 连接。中断的测试请先查原任务 ID，升级不会重放。
+已有安装可从 v0.4.0、v0.4 预览版或 v0.3.22 直接[排队升级](#升级)。先更新执行器，自检成功后再用同一份 ZIP 更新 Skill。升级等待在用的沙盒释放，保留手动 RDP 连接。中断的测试请先查原任务 ID，升级不会重放。
 
-RDP 用法保持不变。要使用[双通道执行](mcp.md#双通道执行)，请安装 64 位 PowerShell 7.6+。断网沙盒还需要启用 Windows Sandbox，核对微软沙盒包版本 0.8.114.0，并为审核过的快照[单独授权](../skills/rdp-test-runner/references/setup.md#断网沙盒)。使用 MCP 时重新连接客户端，核对服务版本 `0.4.0` 和工具 `rdp_plan`。宿主程序集版本为 `0.4.0.0`。
+旧入口无需改动。更新后等待的沙盒可以在 RDP 队列中[临时排位](channels.md#旧入口连续提交时的顺序)。要使用[双通道执行](mcp.md#双通道执行)，请安装 64 位 PowerShell 7.6+。断网沙盒还需要启用 Windows Sandbox，核对微软沙盒包版本 0.8.114.0，并为审核过的快照[单独授权](../skills/rdp-test-runner/references/setup.md#断网沙盒)。使用 MCP 时重新连接客户端，核对服务版本 `0.4.1` 和工具 `rdp_plan`。宿主程序集版本为 `0.4.1.0`。
 
 ## 运行环境
 
@@ -132,7 +132,7 @@ if ($p.ExitCode) { throw 'Check the original PicPick rule and backup.' }
 
 ## 升级
 
-从新版安装包执行更新。使用同一安装和提交账号的 v0.3.x 会自动排队，其他项目可以继续提交。原有 v0.1.0 和 v0.2.0 至 v0.2.21 安装仍须在空闲时升级。仅支持未定制的运行文件。将校验过的压缩包解压到新目录，在其中的 `rdp-test-runner` 目录打开 PowerShell 7。自定义安装请修改 `$runner`。保留 `Update-Runner.ps1` 同目录的 `UpgradeHistory.ps1` 和 `UpgradeHistory.json`，升级时需要它核对旧版源码。
+从新版安装包执行更新。使用同一安装和提交账号时，v0.3.x 和 v0.4.x 的升级会自动排队，其他项目可以继续提交。原有 v0.1.0 和 v0.2.0 至 v0.2.21 安装仍须在空闲时升级。仅支持未定制的运行文件。将校验过的压缩包解压到新目录，在其中的 `rdp-test-runner` 目录打开 PowerShell 7。自定义安装请修改 `$runner`。保留 `Update-Runner.ps1` 同目录的 `UpgradeHistory.ps1` 和 `UpgradeHistory.json`，升级时需要它核对旧版源码。
 
 ~~~powershell
 $runner = Join-Path $env:LOCALAPPDATA 'RdpTestRunner'
