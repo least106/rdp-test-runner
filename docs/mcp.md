@@ -26,9 +26,9 @@ approval_mode = "prompt"
 - 在新对话里先用 `rdp_projects` 核对列表。工具调用超时为首次创建桌面预留时间。取消任务需要单独确认。
 - 执行器默认位于 `%LOCALAPPDATA%\RdpTestRunner`。如需指定其他位置，在脚本路径后追加两个参数 `'-InstallRoot', 'D:\Tools\RdpTestRunner'`。此入口忽略 `RDP_TEST_RUNNER_HOME`。
 
-## 双通道预览
+## 双通道执行
 
-使用预览分支的同版 Skill 与执行器，并重启 MCP 客户端。已有调用不填 `channel`，继续使用原 RDP 路径。双通道按安装目录共用 ID，`rdp_queue` 顶层仍为 RDP，`sandbox` 单独显示排位。
+使用 v0.4.0 或更新版本的配套 Skill 与执行器，并重启 MCP 客户端。已有调用不填 `channel`，继续使用原 RDP 路径。双通道按安装目录共用 ID，`rdp_queue` 顶层仍为 RDP，`sandbox` 单独显示排位。
 
 1. 操作人先在本机为可离线运行的普通 EXE [登记沙盒授权](../skills/rdp-test-runner/references/setup.md#断网沙盒)。授权只覆盖当前账号下的项目、套件、登记版本和快照。沙盒没有网络，固定 2 GiB。RDP 自动审批不包含沙盒许可。
 2. 生成并保存 `requestId`。按下例调用 `rdp_plan`，替换示例值。它会返回选择理由和资源预算，不占队位，也不保留资源。确认后将相同参数交给 `rdp_submit`。
@@ -40,10 +40,10 @@ approval_mode = "prompt"
 - `auto` 只有在明确可移植时才考虑沙盒。`network=offline` 或重复 2 至 10 次均限定同一沙盒。`requiresHost=true`、`network=required` 或 `peakMiB` 超过 1280 均限定 RDP。指定 `sandbox`、`rdp` 或会话号后绝不换位置。专用会话按[原流程](#指定外部-rdp)逐次授权，用 `rdp_submit_external` 加 `channel=rdp`、可选的 `load` 和 `peakMiB`。
 - `blocked` 或 `deferred` 且 `admitted=false` 时没有新任务入队。资源恢复后同一 ID 再提交会先查已有决定。已入队的沙盒会等资源恢复。双通道 RDP 在派发前再采样，不足时保留排位。两边均不抢占在跑的任务。详见[预算规则](../prototypes/queue/README.md)。
 - 用 `rdp_status`、`rdp_wait` 查询原 ID。`running` 表示已领取，应用窗口可能尚未就绪。沙盒的 `passed` 还需核对每项 `exitCode`、回收标记和项目断言。遇到 `dispatchUnknown` 或 `needsReview` 保留原 ID，按[恢复说明](../prototypes/queue/README.md#中断和交接)处理。MCP 不接受本机路径、运行库或恢复授权。
-- 从 `0.4.0-preview.4` 起，`environmentFailed` 且 `reason=sandboxLost` 表示沙盒运行中消失，已核实释放。`items` 只含已完成项，`interruptedItemId` 标识已启动但缺少结果的那一项，`notStarted` 是其后未启动的项数。队列会继续执行下一张票，不重放中断的请求。
+- `environmentFailed` 且 `reason=sandboxLost` 表示沙盒运行中消失，已核实释放。`items` 只含已完成项，`interruptedItemId` 标识已启动但缺少结果的那一项，`notStarted` 是其后未启动的项数。队列会继续执行下一张票，不重放中断的请求。
 
 - `queryTimedOut=true` 说明最后一次查询超时，返回的可能是上次状态。遇到 `sandboxServiceUnavailable`，`queued` 表示仍保留排位，`environmentFailed` 表示创建前重试耗尽，测试没有运行。非控制台调用仍可查询有权读取的 RDP 队列，`sandbox.available=false` 表示无法读取沙盒队列。
-- `sandboxPackageMissing` 和 `sandboxPackageUnsupported` 分别表示沙盒包缺失和不兼容。若已入队，启动前终止的请求返回 `environmentFailed` 和 `beforeCreation=true`。
+- `sandboxPackageMissing` 和 `sandboxPackageUnsupported` 分别表示沙盒包缺失和不兼容。必须使用沙盒的请求在入队前遇到以上两种情况或 `sandboxServiceUnavailable` 时返回 `blocked` 和 `admitted=false`，不会创建任务或改派给 RDP。若已入队，因包缺失或版本不兼容在启动前终止的请求返回 `environmentFailed` 和 `beforeCreation=true`。
 - [旧登录归档](../prototypes/sandbox/README.md#已重启或重新登录)后，`beforeCreation=true` 表示确认尚未发出创建命令，按 `environmentFailed` 处理。`releaseEvidence=verifiedVacant` 表示两次核实实例已不在，也可能与 `beforeCreation=true` 同时出现。`previousLogin` 和 `previousBoot` 只说明中断背景。已派发后中断的任务保留 `testFailed`。
 
 ## 跑一次测试
@@ -150,7 +150,7 @@ approval_mode = "prompt"
 
 ## 指定外部 RDP
 
-v0.4 预览的普通脚本需要 `0.4.0-preview.3` 或更新的连接。若更新后旧连接报 `invalidReceipt`，先在本机用 `& $entry -Action preflight -Project $project -Suite $suite -SessionId $sessionId` 只读核对。如果本机返回 `scriptReviewRequired=true` 而当前连接看不到该字段，重新连接 MCP 再核对。不要换入口提交、补签许可或重发旧任务。
+若更新后旧连接报 `invalidReceipt`，先在本机用 `& $entry -Action preflight -Project $project -Suite $suite -SessionId $sessionId` 只读核对。如果本机返回 `scriptReviewRequired=true` 而当前连接看不到该字段，重新连接 MCP 再核对。不要换入口提交、补签许可或重发旧任务。
 
 1. 用 `rdp_sessions` 列出候选，请用户确认哪一条连接专供本次测试。用 `rdp_preflight` 核对同账号、已连接且独立于工作桌面的外部会话，检查 `requirements`、`snapshot` 和可用的 `cleanupApp`。`rdp_plan` 指定 `channel=rdp` 和 `sessionId` 时会做相同检查，再估算预算。`externalSessionUnavailable` 或 `unsupportedSuite` 时停止。允许普通 `asInvoker` 程序和人工核对的脚本，拒绝管理员和 `uiAccess` 用例。
    - 普通非交互脚本返回 `scriptReviewRequired=true`。先按[脚本快照审核](security.md#审核-powershell-脚本)执行本地 `ReviewScript`，核对内容、解释器、参数和依赖。只做本次授权时，在第 2 步追加 `-ScriptReview $r.reviewHash` 和审核时的 `-ScriptDependency`（如有），第 3 步还要核对 `scriptReviewed=true`。不执行 `Grant`，不接受退出目标。排队或启动时发现审核内容变化会停止执行。MCP 不接收摘要或路径。

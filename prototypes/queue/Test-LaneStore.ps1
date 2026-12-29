@@ -93,9 +93,26 @@ try {
         Assert-Store ($peer.Find($first.Id).State -ceq 'completed') 'Completed ticket lost'
         Assert-StoreRefusal { $peer.Admit($first) } 'already bound'
         Assert-StoreRefusal { $peer.SetHead($first,$true) } 'Not the queue head'
-        $second.State='failed'
-        $second.Reason='fixture'
-        $store.SetHead($second,$true)
+        # The pump must wait until the client finishes replacing the ticket.
+        $reader=[powershell]::Create()
+        $ready=[Threading.ManualResetEventSlim]::new()
+        try {
+            $null=$reader.AddScript({
+                param($peer,$id,$ready)
+                $ErrorActionPreference='Stop'
+                $ready.Set()
+                $peer.IsCancellationRequested($id)
+            }).AddArgument($peer).AddArgument($second.Id).AddArgument($ready)
+            $reading=$reader.BeginInvoke()
+            Assert-Store ($ready.Wait(5000) -and !$reading.AsyncWaitHandle.WaitOne(200)) 'Reader bypassed admission'
+            $store.Cancel($second)
+            $second.State='failed'
+            $second.Reason='fixture'
+            $store.SetHead($second,$true)
+            $lock.Dispose()
+            $seen=$reader.EndInvoke($reading)
+            Assert-Store (!$reader.HadErrors -and $seen.Count -eq 1 -and $seen[0]) 'Cancellation or retirement was lost'
+        } finally { $reader.Dispose(); $ready.Dispose() }
         Assert-Store (!$peer.Pending().Count -and $peer.Find($second.Id).Reason -ceq 'fixture') 'Failed ticket history'
     } finally {$lock.Dispose()}
 

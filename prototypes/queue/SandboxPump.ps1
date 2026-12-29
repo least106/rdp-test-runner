@@ -158,7 +158,7 @@ function Invoke-SandboxPump($pump) {
                     }
                 }
                 $pendingCheck={
-                    !$store.Find($head.Id).CancelRequested -and
+                    !$store.IsCancellationRequested($head.Id) -and
                         ([datetimeoffset]::UtcNow-$head.QueuedAt) -lt [RdpTest.QueueStore]::Timeout
                 }
                 $busy=Test-Path -LiteralPath "$labBase\owner.json"
@@ -203,7 +203,7 @@ function Invoke-SandboxPump($pump) {
                 }
                 $message=$_.Exception.GetBaseException().Message
                 if(!$head.ClaimedAt -and $_.Exception.GetBaseException() -is [OperationCanceledException] -and
-                   $store.Find($head.Id).CancelRequested){
+                   $store.IsCancellationRequested($head.Id)){
                     Save-Head $head 'cancelled' 'cancelledByCaller' $true
                     continue
                 }

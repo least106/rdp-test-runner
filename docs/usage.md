@@ -136,7 +136,7 @@ $id = [guid]::NewGuid().ToString('N')
 
 v0.3.16 起，查询受限时按会话和创建时间复核原 PID。`exited` 表示已退出，`replaced` 表示 PID 已被复用，均不允许操作替代实例。`observedAt` 记录首次确认的时间，实际退出可能更早。证据不足时保留 `unknown`，仅当 `allExited=true` 才能确认所有已记录的原实例均已退出。
 
-v0.4 预览中，`exitReceipt.allOfferedExited=true` 单独确认退出清单内的全部原实例已结束。若额外观察到的进程尚在或状态未知，`allExited` 仍为 `false`。清单为空、缺少目标或观测不完整时不报告清单全部退出。该字段不改变授权或交接条件。
+`exitReceipt.allOfferedExited=true` 单独确认退出清单内的全部原实例已结束。若额外观察到的进程尚在或状态未知，`allExited` 仍为 `false`。清单为空、缺少目标或观测不完整时不报告清单全部退出。该字段不改变授权或交接条件。
 
 ## 排队与交接
 

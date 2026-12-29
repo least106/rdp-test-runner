@@ -152,14 +152,25 @@ namespace SandboxLab {
             string path=PathFor(area,id);
             if(!File.Exists(path)) return null;
             Plain(path);
-            if(new FileInfo(path).Length>32768) throw new IOException("Oversize ticket.");
-            var t=JsonSerializer.Deserialize<Ticket>(File.ReadAllBytes(path));
+            Ticket t;
+            using(var file=File.OpenRead(path)) {
+                if(file.Length>32768) throw new IOException("Oversize ticket.");
+                t=JsonSerializer.Deserialize<Ticket>(file);
+            }
             if(t==null || t.Id!=id || (t.Channel!="sandbox" && t.Channel!="rdp") ||
                t.Sequence<=0 || t.Origin<=0 || (area==pending && t.Channel!="sandbox"))
                 throw new IOException("Invalid ticket.");
             return t;
         }
         public Ticket Find(string id) {return ReadFrom(pending,id) ?? ReadFrom(history,id);}
+        // The pump calls this outside admission. On Windows even a reader with
+        // delete sharing can block replacement of the destination by File.Move.
+        public bool IsCancellationRequested(string id) {
+            using(Admission()) {
+                var ticket=Find(id) ?? throw new IOException("Missing cancellation ticket.");
+                return ticket.CancelRequested;
+            }
+        }
         public Ticket[] Pending() {
             return Directory.EnumerateFiles(Path.Combine(root,pending),"*.json")
               .Select(path=>ReadFrom(pending,Path.GetFileNameWithoutExtension(path)))
@@ -168,11 +179,17 @@ namespace SandboxLab {
         void Write(string area,Ticket t,bool replace) {
             var dest=PathFor(area,t.Id);
             var temp=Path.Combine(root,Guid.NewGuid().ToString("N")+".tmp");
-            using(var f=File.Open(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
-                f.Write(JsonSerializer.SerializeToUtf8Bytes(t));
-                f.Flush(true);
+            var stream=File.Open(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+            try {
+                using(stream) {
+                    stream.Write(JsonSerializer.SerializeToUtf8Bytes(t));
+                    stream.Flush(true);
+                }
+                File.Move(temp,dest,replace);
+            } catch {
+                try { File.Delete(temp); } catch(IOException) {} catch(UnauthorizedAccessException) {}
+                throw;
             }
-            File.Move(temp,dest,replace);
         }
         public void Admit(Ticket t) {
             if(Find(t.Id)!=null) throw new InvalidOperationException("Request ID already bound.");

@@ -2,7 +2,7 @@
 
 ## 断网沙盒
 
-v0.4 预览需要同版 Skill 和执行器，64 位 PowerShell 7.6+、已启用的 Windows Sandbox 和已验证的微软沙盒包 0.8.114.0。沙盒固定 2 GiB。只允许审核过、可离线运行的普通 EXE 套件。它会获得已部署的快照，包括其中的数据。先检查内容，不要把凭据或个人数据随快照带入。无需沙盒时原有 RDP 入口照常工作。
+断网沙盒需要同版 Skill 和执行器，64 位 PowerShell 7.6+、已启用的 Windows Sandbox 和已验证的微软沙盒包 0.8.114.0。沙盒固定 2 GiB。只允许审核过、可离线运行的普通 EXE 套件。它会获得已部署的快照，包括其中的数据。先检查内容，不要把凭据或个人数据随快照带入。无需沙盒时原有 RDP 入口照常工作。
 
 每个账号、项目和套件独立登记。操作人核对登记版本和快照后，在本地普通权限的 PowerShell 7 中执行。需要额外 VC 运行库的套件可在 Grant 时提供已核对的 x64 目录 `-VcRuntime`。MCP 不能登记或扩大权限。
 
@@ -514,7 +514,7 @@ $r
 
 `ReviewScript` 只输出候选记录，`approved=false`。核对 64 位小写 `reviewHash` 及其对应的登记副本、实际调用和依赖。桌面隔离不会限制脚本对用户文件的读写，摘要不能判定行为安全，也无法覆盖全部系统运行时和环境。无法完成审核时停止。
 
-**外部专用 RDP 单次执行（v0.4 预览）**。`rdp_preflight` 要求 `scriptReviewRequired=true` 时，先核对上面的审核结果。用户明确同意此次调用、会话和快照后，用同一份 `$scope` 通过本机入口登记。`$id` 是预先保存的全新任务 ID。仅授权在 5 分钟内提交一次，许可不包含清理、提权或其他桌面。
+**外部专用 RDP 单次执行（v0.4）**。`rdp_preflight` 要求 `scriptReviewRequired=true` 时，先核对上面的审核结果。用户明确同意此次调用、会话和快照后，用同一份 `$scope` 通过本机入口登记。`$id` 是预先保存的全新任务 ID。仅授权在 5 分钟内提交一次，许可不包含清理、提权或其他桌面。
 
 ~~~powershell
 & $entry -Action authorizeExternal @scope -SessionId $sessionId -RequestId $id -ScriptReview $r.reviewHash

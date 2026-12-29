@@ -167,7 +167,7 @@ try {
     }
     if($newCall -or ($lanes -and $Action -eq 'queue') -or
        ($indexed -and $Action -in 'status','wait','cancel' -and $Until -in 'started','finished')){
-        if(!$lanes){throw 'The dual-lane entry requires the v0.4 preview and x64 PowerShell 7.6+.'}
+        if(!$lanes){throw 'The dual-lane entry requires runner v0.4.0 or later and x64 PowerShell 7.6+.'}
         $allowed=@('Action','InstallRoot')
         $params=@{Action=$Action;ApprovedOnly=$true}
         if($Action -in 'plan','submit'){

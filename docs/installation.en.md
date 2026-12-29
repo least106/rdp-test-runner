@@ -2,18 +2,11 @@
 
 [Home](../README.en.md) · [中文](installation.md) · [Download ZIP and SHA-256](https://github.com/least106/windows-background-ui-runner/releases/latest)
 
-## v0.4 preview
+## v0.4.0
 
-The download above is the stable version. Let any older sandbox experiment finish. From a reviewed checkout of `codex/v0.4-preview`, build a separate kit with 64-bit PowerShell 7.6 or later in the 7.x series.
+For an existing v0.3.22 or v0.4 preview installation, [queue the upgrade](#upgrade) directly. Update the runner first. Once its self-check passes, install the Skill from the same ZIP. The upgrade waits for an active sandbox to release and keeps manual RDP sessions connected. Check the original job ID after an interruption. Upgrades never replay tests.
 
-~~~powershell
-$kit = .\Install-Skill.ps1 -SkillsDirectory (Join-Path $env:TEMP ([guid]::NewGuid().ToString('N')))
-Set-Location -LiteralPath $kit
-~~~
-
-For an existing deployment, [upgrade](#upgrade) from this directory, then update the Skill from the same kit. For a new PC, follow the provisioning steps below. Reconnect MCP and check for `rdp_plan`. The server identifies itself as `0.4.0-preview.8` and retains host assemblies at `0.3.22.0`. RDP works without Windows Sandbox. Offline runs require the tested Microsoft Windows Sandbox package 0.8.114.0 and a [separate snapshot grant](mcp.en.md#two-lane-preview).
-
-Queue a direct upgrade from `v0.3.22` or an earlier preview. The updater waits for the active sandbox to release and leaves manual RDP sessions connected. This build includes the fix for watcher binding in `preview.6`. Upgrading preserves old results without replaying jobs. Check the original ID before submitting a new request.
+RDP works without Windows Sandbox. [Two-lane execution](mcp.en.md#two-lane-execution) requires 64-bit PowerShell 7.6+. For offline tests, enable Windows Sandbox, check for Microsoft package version 0.8.114.0 and grant access to each reviewed snapshot separately. Reconnect MCP and check for server version `0.4.0` and tool `rdp_plan`. The host assemblies use version `0.4.0.0`.
 
 ## Requirements
 

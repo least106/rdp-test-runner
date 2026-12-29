@@ -1,6 +1,6 @@
 ---
 name: rdp-test-runner
-description: "在 Windows 后台排队运行 GUI 测试，隔离工作桌面的鼠标和焦点。按需创建或复用独立 RDP 会话，支持同组连续测试、按任务 ID 查询结果、截图和打开只读查看器。用于权限预检、授权快照更新、人工协作、启动与退出确认、跨对话恢复退出提醒。Use for background Windows UI tests, isolated desktops, job queues, read-only previews, permission checks and assisted runs."
+description: "在 Windows 后台排队运行 GUI 测试，隔离工作桌面的鼠标和焦点。按需创建或复用独立 RDP 会话，可将审核过的便携套件分流到断网 Windows 沙盒，支持同组连续测试、按任务 ID 查询结果、截图和打开只读查看器。用于权限预检、授权快照更新、人工协作、启动与退出确认、跨对话恢复退出提醒。Use for background Windows UI tests, isolated desktops, job queues, read-only previews, permission checks and assisted runs."
 ---
 
 # Background UI Runner
@@ -17,9 +17,9 @@ $version = (Get-Item -LiteralPath $shell -ErrorAction Stop).VersionInfo
 if ($version.FileMajorPart -ne 7 -or $version.FileMinorPart -lt 6) { throw 'Install PowerShell 7.6 or later in the 7.x series.' }
 ~~~
 
-## 双通道预览（v0.4）
+## 双通道执行（v0.4）
 
-- 默认调用保持原有 RDP 行为。使用预览前核对本地 `rdp_plan` 可用。用户要求的位置优先，位置冲突、授权不足或资源紧张都不改派到其他桌面。外部 RDP 仍需下节的单次本地决定。
+- 默认调用保持原有 RDP 行为。使用双通道前核对本地 `rdp_plan` 可用。用户要求的位置优先，位置冲突、授权不足或资源紧张都不改派到其他桌面。外部 RDP 仍需下节的单次本地决定。
 - 仅对已审核的普通 EXE 快照使用断网沙盒。先核对 [独立沙盒授权](references/setup.md#断网沙盒)，不沿用 RDP 自动审批。用 `rdp_plan` 检查 `project`、`suite`、`snapshot` 和 `channel`。可移植且允许自动分流时设 `channel=auto, portable=true`，必须断网用 `network=offline`，依赖宿主用 `requiresHost=true`。不要猜测可移植性、资源等级或权限。
 - 用同样的参数及预先保存的 `requestId` 调用 `rdp_submit`。已授权的外部会话用 `rdp_submit_external` 加 `channel=rdp`。PowerShell 对应 `-Action plan` 和 `-Action submit`，只接受已登记的快照。没有路径、提权或动态命令参数。
 - 旧登录留下的沙盒先用 `checkSandbox` 核查，按[本机恢复说明](references/setup.md#断网沙盒)处理。`archived=true` 表示中断已归档，保留原 ID，不重发、不自动清理。`sandboxServiceUnavailable` 时先看状态。`queued` 保留排位，`environmentFailed` 表示本次未能启动测试。`queryTimedOut=true` 时按原 ID 再查。

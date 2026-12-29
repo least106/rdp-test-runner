@@ -2,18 +2,11 @@
 
 [首页](../README.md) · [English](installation.en.md) · [下载 ZIP 和 SHA-256](https://github.com/least106/windows-background-ui-runner/releases/latest)
 
-## v0.4 预览
+## v0.4.0
 
-上方链接指向稳定版。预览请先等待旧沙盒实验结束，再在已核对的 `codex/v0.4-preview` 检出目录用 64 位 PowerShell 7.6+ 构建独立包。
+已有安装可从 v0.3.22 或 v0.4 预览版直接[排队升级](#升级)。先更新执行器，自检成功后再用同一份 ZIP 更新 Skill。升级等待在用的沙盒释放，保留手动 RDP 连接。中断的测试请先查原任务 ID，升级不会重放。
 
-~~~powershell
-$kit = .\Install-Skill.ps1 -SkillsDirectory (Join-Path $env:TEMP ([guid]::NewGuid().ToString('N')))
-Set-Location -LiteralPath $kit
-~~~
-
-已有执行器时从此目录执行[升级](#升级)，成功后用同一包更新 Skill。新机按下文初始化。重新连接 MCP 后应可发现 `rdp_plan`。预览服务标识为 `0.4.0-preview.8`，复用 `0.3.22.0` 的宿主程序集。原 RDP 用法无需开启沙盒。要运行断网沙盒，请先核对[所需组件和快照授权](../skills/rdp-test-runner/references/setup.md#断网沙盒)。
-
-可从 `v0.3.22` 或旧预览版直接排队升级，无需逐版安装。升级会等待已占用的沙盒释放，保留手动 RDP 连接。`preview.6` 的监视器绑定问题已修复。升级不重放旧任务，先查原 ID 再决定是否重新提交。
+RDP 用法保持不变。要使用[双通道执行](mcp.md#双通道执行)，请安装 64 位 PowerShell 7.6+。断网沙盒还需要启用 Windows Sandbox，核对微软沙盒包版本 0.8.114.0，并为审核过的快照[单独授权](../skills/rdp-test-runner/references/setup.md#断网沙盒)。使用 MCP 时重新连接客户端，核对服务版本 `0.4.0` 和工具 `rdp_plan`。宿主程序集版本为 `0.4.0.0`。
 
 ## 运行环境
 

@@ -221,7 +221,7 @@ try {
     'PASS a file created during compilation is preserved and the update stops'
 
     # Reproduce ERROR_UNABLE_TO_REMOVE_REPLACED once in each direction.
-    # The synthetic self-check failure still has to restore the original bytes.
+    # A broken optional lane must roll back even if the RDP core loads.
     $conflict=@'
             if ($Name -eq 'RdpCore.dll') {
                 $phase=if ($installed.Contains($Name)) { 'restore' } else { 'activate' }
@@ -234,18 +234,20 @@ try {
 '@
     $replace='            [IO.File]::Replace($from,$to,'
     $modified=$script.Replace($replace,$conflict+[Environment]::NewLine+$replace)
-    [IO.File]::WriteAllText($installer,$modified.Replace('rdp-test.ps1" selfcheck','rdp-test.ps1" selfcheck extra'))
-    [IO.File]::Delete("$lab\ExitChoices.ps1")
+    [IO.File]::WriteAllText($installer,$modified)
+    [IO.File]::WriteAllText("$copy\Routing.ps1",'function Select-TestLane {')
+    [IO.File]::Copy("$source\ExitChoices.ps1","$lab\ExitChoices.ps1",$true)
+    [IO.File]::Delete("$lab\Routing.ps1")
     $originals=@{}
     foreach ($name in $files+@('runner.json','RdpDesktop.exe','RdpCleanup.exe','RdpCore.dll','StartupManager.exe','StartupFilter.exe')) {
-        if ($name -ne 'ExitChoices.ps1') { $originals[$name]=(Get-FileHash "$lab\$name").Hash }
+        if ($name -ne 'Routing.ps1') { $originals[$name]=(Get-FileHash "$lab\$name").Hash }
     }
     $broken=Start-FixtureUpdate $copy
     Receive-Update $broken -Failure
     $rolled=@(Get-ChildItem "$lab\state\updates\*\result.json"|ForEach-Object { Read-RdpJson $_.FullName }|Where-Object state -ceq 'rolledBack')
     Require ($rolled.Count -eq 1 -and $rolled[0].rolledBack -and !$rolled[0].selfCheck -and
         $rolled[0].error -ceq 'Installed CLI failed its offline self-check.' -and
-        !(Test-Path "$lab\ExitChoices.ps1") -and !(Test-Path "$inbox\*.turn.json") -and !(Test-RdpQueuePaused $inbox)) "Unexpected rollback result. $($broken.failure)"
+        !(Test-Path "$lab\Routing.ps1") -and !(Test-Path "$inbox\*.turn.json") -and !(Test-RdpQueuePaused $inbox)) "Unexpected rollback result. $($broken.failure)"
     foreach ($name in $originals.Keys) {
         Require ((Get-FileHash "$lab\$name").Hash -ceq $originals[$name]) "Rollback changed $name"
     }
@@ -254,7 +256,7 @@ try {
     $again=Receive-Update (Start-FixtureUpdate)
     $noop=Receive-Update (Start-FixtureUpdate)
     Require ($again.selfCheck -and $noop.selfCheck -and $noop.state -ceq 'unchanged' -and !$noop.backup) 'Re-run was not idempotent.'
-    'PASS failing post-install self-check restores every original hash and absence, and a later update succeeds'
+    'PASS broken sandbox policy rolls back every original hash and absence, and a later update succeeds'
 } finally {
     if ($lease) { $lease.Dispose() }
     foreach ($client in $clients) { $client.ps.Dispose() }

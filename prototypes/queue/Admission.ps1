@@ -151,7 +151,16 @@ function Resolve-ChannelPlan($Ticket,[switch]$PreviewOnly) {
             $context.SandboxBusy=$context.SandboxBusy -or @(Get-LabInstances).Count -gt 0
             $context.SandboxAvailable=$true
         }catch{
-            if($Ticket.Requested -eq 'sandbox'){throw}
+            # Only expose a fixed diagnostic. The local exception can contain
+            # a path or inventory data. No ticket has been admitted yet.
+            if($Ticket.Requested -eq 'sandbox' -or $Ticket.Network -eq 'offline' -or $Ticket.Repeat -gt 1){
+                $why=switch -CaseSensitive ($_.Exception.Message) {
+                    'sandboxPackageMissing' { 'sandboxPackageMissing' }
+                    'sandboxPackageUnsupported' { 'sandboxPackageUnsupported' }
+                    default { 'sandboxServiceUnavailable' }
+                }
+                return [pscustomobject]@{id=$Ticket.Id;state='blocked';channel='none';reason=$why;admitted=$false}
+            }
         }
     }
     $native=if($PreviewOnly){Get-NativeQueuePreview}else{Get-RdpLaneQueue}

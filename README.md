@@ -4,7 +4,7 @@
 
 [下载安装包和校验文件](https://github.com/least106/windows-background-ui-runner/releases/latest) · [升级](docs/installation.md#升级) · [English](README.en.md) · [MIT](LICENSE)
 
-**v0.4 预览** · 从本分支安装配套的 Skill 和执行器后，可用 [MCP 预检与分流](docs/mcp.md#双通道预览)将已审核的便携 GUI 测试交给 2 GiB 断网 Windows 沙盒。默认调用仍走 RDP。上方最新稳定版下载不含此功能。
+**v0.4.0** · 在专用 RDP 里做人工测试时，可把已审核的便携 GUI 测试交给 2 GiB 的断网 Windows 沙盒。两条队列按资源余量并行运行，已有调用仍走 RDP。[配置双通道执行](docs/mcp.md#双通道执行)
 
 ## 在 Codex 里使用
 

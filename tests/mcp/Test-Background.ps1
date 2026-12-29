@@ -78,8 +78,13 @@ function Get-RdpLogonTime {123}
 function Get-IsolatedConsoleSessionId {[Diagnostics.Process]::GetCurrentProcess().SessionId}
 '@)
     [IO.File]::AppendAllText("$lab\Sandbox.ps1",[Environment]::NewLine + @'
-function Get-LabPackage {@{InstallLocation=$PSScriptRoot}}
-function Get-LabInstances {}
+function Get-LabPackage {
+    if([IO.File]::Exists("$PSScriptRoot\package.error")){throw [IO.File]::ReadAllText("$PSScriptRoot\package.error")}
+    @{InstallLocation=$PSScriptRoot}
+}
+function Get-LabInstances {
+    if([IO.File]::Exists("$PSScriptRoot\list.error")){throw "Private inventory path $PSScriptRoot"}
+}
 '@)
     . "$lab\Channels.ps1"
     $pump=$store.TryPump()
@@ -95,6 +100,22 @@ function Get-LabInstances {}
     $decision=Call $one rdp_submit $request -Reject
     Check ($decision.reason -ceq 'sandboxApprovalRequired' -and !$store.Find($id)) 'Unapproved sandbox entered the queue.'
     $grant=& "$lab\Set-SandboxApproval.ps1" -Action Grant -Project sample -Suite first -Snapshot $reg.snapshot
+    $explicit=$request.Clone()
+    $explicit.channel='sandbox'
+    foreach($reason in 'sandboxPackageMissing','sandboxPackageUnsupported','sandboxServiceUnavailable'){
+        $fault=if($reason -eq 'sandboxServiceUnavailable'){"$lab\list.error"}else{"$lab\package.error"}
+        [IO.File]::WriteAllText($fault,$reason)
+        try{
+            $blocked=Call $two rdp_plan $explicit -Reject
+            $rejected=Call $one rdp_submit $request -Reject
+            foreach($row in $blocked,$rejected){
+                Check ($row.reason -ceq $reason -and $row.state -ceq 'blocked' -and $row.channel -ceq 'none' -and
+                    $row.admitted -eq $false -and $row.id -ceq $id -and !$store.Find($id) -and
+                    ($row|ConvertTo-Json -Compress) -notmatch 'Private inventory|mcp-lanes-') 'Unclear or unsafe sandbox refusal.'
+            }
+        }finally{[IO.File]::Delete($fault)}
+    }
+    'PASS sandbox preflight distinguishes missing packages, unsupported versions and unavailable inventory before admission'
     $plan=Call $two rdp_plan $request
     Check ($plan.channel -ceq 'sandbox' -and $plan.budget.requiredMiB -eq 4352 -and !$store.Find($id)) 'Plan reserved or misrouted.'
     $first=Call $one rdp_submit $request

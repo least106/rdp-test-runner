@@ -4,7 +4,7 @@ Run Windows GUI tests in the background. Routine tests run on a separate desktop
 
 [Download and checksum](https://github.com/least106/windows-background-ui-runner/releases/latest) · [Upgrade](docs/installation.en.md#upgrade) · [中文](README.md) · [MIT](LICENSE)
 
-**v0.4 preview** · Install the matching Skill and runner from this branch to [plan and route tests through MCP](docs/mcp.en.md#two-lane-preview). Approved portable GUI suites can use a 2 GiB offline Windows Sandbox. Existing calls default to RDP. The stable release above does not include this preview.
+**v0.4.0** · Run reviewed portable GUI tests in a 2 GiB offline Windows Sandbox while someone uses the dedicated RDP desktop. The queues run concurrently when resources allow. Existing calls still default to RDP. [Configure two-lane execution](docs/mcp.en.md#two-lane-execution)
 
 ## Use with Codex
 

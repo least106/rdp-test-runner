@@ -196,7 +196,27 @@ try {
         $id=[guid]::NewGuid().ToString('N')
         $item=[RdpTest.Ticket]::new($id,'refresh',1,[DateTimeOffset]::UtcNow)
         if (!$item.Synchronous -or $item.State -cne 'queued') { throw 'Queue self-check failed.' }
-        Write-RdpReply @{state='verified';version=[RdpTest.QueueStore].Assembly.GetName().Version.ToString()}
+        $checkedLanes=$PSVersionTable.PSVersion -ge [version]'7.6'
+        if ($checkedLanes) {
+            # Validate the optional lane without opening a queue, starting a
+            # viewer or requiring Windows Sandbox on an RDP-only machine.
+            foreach ($name in Get-RdpRunnerFiles) {
+                if ($name -notlike '*.ps1') { continue }
+                $errors=$null
+                $null=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot\$name",[ref]$null,[ref]$errors)
+                if ($errors.Count) { throw "Installed script failed to parse: $name" }
+            }
+            Add-Type -LiteralPath "$PSScriptRoot\LaneStore.cs","$PSScriptRoot\HostBudget.cs","$PSScriptRoot\PrivateDisplay.cs"
+            . "$PSScriptRoot\Routing.ps1"
+            $request=@{Channel='auto';Network='offline';Portable=$true;Repeat=1}
+            $route=Select-TestLane $request @{Eligible=$true;SandboxAvailable=$true;RdpAvailable=$true}
+            $missing=Select-TestLane $request @{Eligible=$true;SandboxAvailable=$false;RdpAvailable=$true}
+            if ($route.channel -cne 'sandbox' -or $missing.channel -cne 'none' -or
+                (Get-StartBudget sandbox light 0 $null idle).allowed) {
+                throw 'Offline routing self-check failed.'
+            }
+        }
+        Write-RdpReply @{state='verified';version=[RdpTest.QueueStore].Assembly.GetName().Version.ToString();dualLane=$checkedLanes}
         exit 0
     }
     if ($command -notin 'sessions','projects','desktop','release','probe','inspect','preflight','preview','authorizeexternal','submitexternal','comparesuites','stages','refresh','queue','resources','pause','resumequeue','allowhandoff','prioritize','run','resume','status','observe','view','group','submitgroup','group-worker','compare','compare-worker','cancel','stop','review','remind','claim','recover','delivered','drain','preparelaunch','launch') {
