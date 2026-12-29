@@ -10,7 +10,8 @@
 | --- | --- |
 | [src/core](../src/core) | `Session.cs` 筛选 WTS 会话，`Queue.cs` 管理排序、暂停、存活检查与估时，`Dispatch.cs` 处理跨进程互斥、唤醒、派发与回执。`Common.ps1`、`Session.ps1` 提供共享接口 |
 | [src/cli](../src/cli) | `rdp-test.ps1` 分发命令。`Invoke-ConsoleTest.ps1` 单独校验控制台和排队任务。同目录还有项目登记、自动授权与空闲时间设置 |
-| [src/queue](../src/queue) | `Queue.ps1`、`External.ps1` 处理交接与外部会话。`Group.ps1`、`LegacyGroup.ps1` 共用一个队列位置连续派发，单项结果以各自的执行回执为准 |
+| [src/queue](../src/queue) | [双通道入口](channels.md)、路由、预算、排队和交接。`RdpLane.ps1` 对接已有 RDP 调度，`SandboxPump.ps1` 派发沙盒任务。`Group.ps1`、`LegacyGroup.ps1` 管理连续分组 |
+| [src/sandbox](../src/sandbox) | 沙盒授权、启动、来宾执行与状态监视。`Recovery.ps1` 核对实例归属并恢复，`Archive.ps1` 处理重启或重新登录后的归档 |
 | [src/desktop](../src/desktop) | `AutoDesktop.ps1` 管理连接生命周期。`JobView.cs`、`ViewClient.cs` 绑定单个任务，查看器不持有队列位置或桌面租约 |
 | [src/worker](../src/worker) | `Worker.ps1`、`WorkerSupport.ps1` 执行测试并验证产物。`JobProcess.cs`、`Observation.cs` 校验进程归属并按需观察窗口，`probe/` 存放会话探测脚本 |
 | [src/access](../src/access) | `Launch.cs`、`ExitReview.cs` 实现启动与退出助手，`ExitChoices.ps1` 处理逐次确认、跨对话提醒和送达回执 |
@@ -19,9 +20,10 @@
 | [skills/rdp-test-runner](../skills/rdp-test-runner) | Skill 与调用脚本。`McpServer.cs` 负责协议收发和并发控制，`McpTools.cs` 处理工具参数与回执筛选 |
 | [projects](../projects) | 独立窗口示例和 [FrameRai 旧入口适配器](installation.md#framerai-reimportmonitor)，按项目单独部署。`Install-Comparison.ps1`、`Resolve-Comparison.ps1` 为每个任务校验并绑定对照清单 |
 | [tests](../tests) | 按职责分组的离线回归、测试辅助程序及 `live/` 中的真实桌面验收 |
+| [prototypes/queue](../prototypes/queue) 与 [prototypes/sandbox](../prototypes/sandbox) | 故障注入、资源采样、人工演练和旧命令的转发脚本。发布包不依赖这两个目录 |
 | [tools](../tools) | 源码与发布包路径映射、发布前升级历史维护 |
 
-[RunnerLayout.ps1](../tools/RunnerLayout.ps1) 按 `Get-RdpRunnerFiles` 文件清单和安装工具清单查找源码。同一个部署路径必须只对应一个源文件。在模块间移动文件时保留文件名和模块内相对路径。新增部署文件还需核对升级历史。请勿直接执行 `src/setup` 中尚未与依赖放在一起的安装脚本。
+[RunnerLayout.ps1](../tools/RunnerLayout.ps1) 只在 `src/<模块>` 下查找 `Get-RdpRunnerFiles` 和安装工具清单中的文件。每个部署路径必须恰好对应一个源文件。移动模块时保留文件名和模块内相对路径，核对源码入口的路径校验及升级历史。请勿直接执行 `src/setup` 中尚未与依赖放在一起的安装脚本。
 
 安装和升级时，系统编译器把会话、队列、调度和桌面连接所需的非图形代码编译为 `RdpCore.dll`，普通权限进程按需加载。Viewer.cs 的 ActiveX 连接和登录逻辑只编入桌面宿主，桌面查询无需反复编译。源码回归可在进程内编译。提升权限的临时助手编入所需的会话查询代码，不加载该调度库。
 
@@ -49,7 +51,7 @@ CLI 在返回队列视图或未完成任务状态时计算估算。先在锁内�
 
 在仓库根目录使用普通权限的 64 位 PowerShell 7.6+（7.x）。回归入口也会运行双通道队列、路由、恢复、命令超时和轮换的离线测试。需要已安装执行器或真实沙盒的演练独立运行。每组使用独立进程，默认同时运行两组，用 `-Parallelism` 设置 1 到 6 组。失败不自动重试，每次运行的日志和 `summary.json` 位于 `.deps/offline/<ID>/`。
 
-验证跨版本升级时，准备 [v0.3.22 的原始 ZIP](https://github.com/least106/windows-background-ui-runner/releases/tag/v0.3.22) 和当前检出构建的候选包。将 `$stableZip` 指向旧包，`$kit` 指向解压后的 `rdp-test-runner` 目录，运行 `.\tests\install\Test-QueuedUpgrade.ps1 -StablePackage $stableZip -CandidateRoot "$kit\scripts\runner"`。脚本核对旧包摘要和候选源码，在临时目录编译原版，用文件占用触发回滚，再验证升级和重复安装。计划任务使用替身，队列和锁与日常安装隔离。
+验证升级时，准备 [v0.4.0](https://github.com/least106/windows-background-ui-runner/releases/tag/v0.4.0) 或 [v0.3.22](https://github.com/least106/windows-background-ui-runner/releases/tag/v0.3.22) 的原始 ZIP 和当前检出构建的候选包。将 `$stableZip` 指向旧包，`$kit` 指向解压后的 `rdp-test-runner` 目录，运行 `.\tests\install\Test-QueuedUpgrade.ps1 -StablePackage $stableZip -CandidateRoot "$kit\scripts\runner"`。脚本核对旧包摘要和候选源码，在临时目录编译原版，用文件占用触发回滚，再验证升级和重复安装。计划任务使用替身，队列和锁与日常安装隔离。
 
 ~~~powershell
 .\tests\Invoke-OfflineTests.ps1 -List
@@ -66,7 +68,9 @@ CLI 在返回队列视图或未完成任务状态时计算估算。先在锁内�
 | 交接和退出提醒 | `ReviewDelivery`、`ReviewRecovery`、`Worker`、`JobProcess` |
 | 分组、快照绑定与旧入口 | `Group`、`LegacyGroup`、`ComparisonAdapter`、`ComparisonApproval` |
 | 观察与按需显示 | `Observation`、`WindowCapture`、`JobView` |
-| 安装与升级 | `Skill`、`Upgrade`、`QueuedUpgrade`、`UpgradeHistory` |
+| 双通道队列 | `LaneStore`、`Routing`、`RdpLaneRecovery`、`SandboxFairness` |
+| 沙盒执行与回收 | `SandboxLab`、`SandboxRecovery`、`SandboxRotation`、`SandboxCommandTimeout` |
+| 安装与升级 | `RunnerLayout`、`Skill`、`Upgrade`、`QueuedUpgrade`、`UpgradeHistory` |
 
 ## 打包和升级历史
 

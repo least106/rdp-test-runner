@@ -2,7 +2,7 @@
 # Observe native state outside the admission lock. Never open, release or choose a manual session here.
 function Get-HostSample {
     if(!('SandboxLab.HostBudget' -as [type])){
-        $source=if($installed){"$PSScriptRoot\HostBudget.cs"}else{"$PSScriptRoot\..\..\src\core\HostBudget.cs"}
+        $source=if($installed){"$PSScriptRoot\HostBudget.cs"}else{"$PSScriptRoot\..\core\HostBudget.cs"}
         Add-Type -LiteralPath $source
     }
     [SandboxLab.HostBudget]::Sample()

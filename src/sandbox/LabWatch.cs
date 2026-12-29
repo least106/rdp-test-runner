@@ -21,6 +21,14 @@ internal static class LabWatch {
     static readonly string Shell=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
         @"PowerShell\7\pwsh.exe");
     static bool Same(string a,string b) { return String.Equals(a,b,StringComparison.OrdinalIgnoreCase); }
+    // The compatibility launcher forwards to this script. Never recover
+    // through a second launcher or a similarly named experimental copy.
+    static bool CheckoutEntry(string entry) {
+        if (!entry.EndsWith(@"\src\sandbox\Invoke-SandboxLab.ps1",StringComparison.OrdinalIgnoreCase)) return false;
+        var src=Path.GetDirectoryName(Path.GetDirectoryName(entry));
+        return File.Exists(Path.Combine(src,@"queue\SandboxPump.ps1")) &&
+               File.Exists(Path.Combine(src,@"core\Common.ps1"));
+    }
     static bool ExpectedFiles(string root,string script,string id) {
         var install=new DirectoryInfo(root).Parent.Parent.Parent.FullName;
         if (!Same(root,Path.Combine(install,@"state\background",id))) return false;
@@ -28,7 +36,7 @@ internal static class LabWatch {
         if (!Same(entry,script) || !File.Exists(Path.Combine(install,"runner.json"))) return false;
         if (!Same(entry,Path.Combine(install,"Invoke-SandboxLab.ps1")) &&
             !(Same(install,Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"RdpTestRunner")) &&
-              entry.EndsWith(@"\prototypes\sandbox\Invoke-SandboxLab.ps1",StringComparison.OrdinalIgnoreCase))) return false;
+              CheckoutEntry(entry))) return false;
         if (!Same(Assembly.GetExecutingAssembly().Location,Path.Combine(root,"LabWatch.exe")))
             return false;
         foreach (string file in new[]{entry,Assembly.GetExecutingAssembly().Location}) {

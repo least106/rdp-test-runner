@@ -1,0 +1,173 @@
+#requires -Version 7.6
+# Run both real FIFO implementations over a private inbox. No scheduled task,
+# WTS query, user queue, application or Windows Sandbox is involved.
+$ErrorActionPreference='Stop'
+$src=& "$PSScriptRoot\..\Get-TestRunner.ps1"
+. "$src\Common.ps1"
+. "$src\Session.ps1"
+. "$src\Queue.ps1"
+. "$src\Routing.ps1"
+. "$src\Admission.ps1"
+Add-Type -Path "$src\LaneStore.cs"
+$parent=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+$leaf='rdp-fair-'+[guid]::NewGuid().ToString('N')
+$root=Join-Path $parent $leaf
+$identity=[pscustomobject]@{UserSid='S-1-5-21-19';Session=1;Elevated=$false}
+$InstallRoot=$root
+$config=@{stateRoot="$root\state";submitterSids=@($identity.UserSid)}
+$inbox="$root\state\inbox\$($identity.UserSid)"
+$labBase="$root\state\background"
+$sandboxDir=$root
+$retired=[Collections.Generic.List[string]]::new()
+$sim=@{cpu=10;free=9000;commit=9000;gates=0;logon=123}
+function Expect($Test,[string]$Message) {
+    if(!$Test){throw $Message}
+    "PASS $Message"
+}
+function Get-RdpTask { 'fake' }
+function Assert-SandboxLogin($Ticket) { if($Ticket.OriginLogon -ne $sim.logon){throw 'Session changed'} }
+function Test-RdpTaskBusy { $false }
+function Get-HostSample { @{FreeMiB=$sim.free;CommitFreeMiB=$sim.commit;CpuPercent=$sim.cpu} }
+function Get-RdpLaneQueue { Get-RdpQueueControl $inbox @(Get-RdpTurns $config $identity $inbox) }
+function Enter-RdpLifecycle {
+    if($sim.gates){throw 'Nested lifecycle lock'}
+    $sim.gates++
+}
+function Exit-RdpLifecycle { $sim.gates-- }
+function New-LegacyTurn([string]$Name) {
+    $r=New-RdpTurn $identity ([guid]::NewGuid().ToString('N')) legacy arbitrary $Name @(Get-RdpTurns $config $identity $inbox)
+    Write-RdpJson "$inbox\$($r.id).turn.json" $r
+    $r.id
+}
+function New-Head {
+    $t=[SandboxLab.Ticket]@{Id=[guid]::NewGuid().ToString('N');Channel='sandbox';State='queued';Project='test'
+        Suite='sample';Origin=1;OriginLogon=123;Repeat=1;QueuedAt=[datetimeoffset]::UtcNow;Sequence=1
+        Intent='c'*64;Snapshot='b'*64;EffectiveLoad='light';Requested='sandbox';Network='offline'}
+    $store.Admit($t)
+    $t
+}
+try{
+    [void][IO.Directory]::CreateDirectory($inbox)
+    $store=[SandboxLab.LaneStore]::new($labBase,$identity.UserSid)
+    Copy-Item -LiteralPath "$src\SandboxPump.ps1" -Destination $root
+    [IO.File]::WriteAllText("$root\Channels.ps1",'# Use the private state and test doubles above.')
+    . "$root\SandboxPump.ps1"
+    $head=New-Head
+    $first=New-LegacyTurn first
+    [IO.File]::WriteAllText("$inbox\$first.local",'')
+    $fair=@{}
+    Expect ((Reserve-SandboxStart $head -Turn $fair) -ceq 'peerBusy' -and $fair.wait) 'a busy legacy turn requests a FIFO position'
+    foreach($field in 'paused','handoffBlocked'){
+        $view=Get-RdpLaneQueue
+        $view.$field=$true
+        Expect (!(Test-SandboxTurnCandidate $view)) "$field prevents a new reservation"
+    }
+    $view=Get-RdpLaneQueue
+    $view.items[0].mode='update'
+    Expect (!(Test-SandboxTurnCandidate $view)) 'updates alone do not trigger a sandbox turn'
+    $view.items[0].mode='run'
+    $view.items[0].state='awaitingExitChoice'
+    Expect (!(Test-SandboxTurnCandidate $view)) 'pending user choices keep their original window'
+    $sim.cpu=85
+    $blocked=@{}
+    Expect ((Reserve-SandboxStart $head -Turn $blocked) -ceq 'peerBusy' -and !$blocked.wait) 'host pressure cannot reserve the other channel'
+    $sim.cpu=10
+    $sim.timer=[Diagnostics.Stopwatch]::StartNew()
+    Enter-SandboxTurn $head $fair {
+        if($sim.gates -or $sim.timer.Elapsed.TotalSeconds -gt 6){throw 'Deadlock or duplicate wait'}
+        if($fair.joined -and !$sim.next){
+            $start=$store.TryStart()
+            if(!$start){throw 'Held the launch lock while waiting'}
+            $start.Dispose()
+            $sim.next=New-LegacyTurn next
+            $view=Get-RdpLaneQueue
+            if(($view.items.id -join ',') -cne "$first,$($fair.id),$($sim.next)" -or $view.items[0].state -ne 'running'){
+                throw 'Reordered running or queued jobs'
+            }
+            # A later, explicitly prioritized group can move ahead of waiting
+            # jobs. Neither the active legacy task nor a claimed slot moves.
+            $urgent=New-LegacyTurn group
+            $path="$inbox\$urgent.turn.json"
+            $group=Read-RdpJson $path
+            $tickets=@(Get-RdpTurns $config $identity $inbox).queueTicket
+            $group.priorityOrder=[RdpTest.QueueStore]::PriorityFor($tickets,1,$urgent,$true)
+            Write-RdpJson $path $group -Replace
+            $view=Get-RdpLaneQueue
+            if(($view.items.id -join ',') -cne "$first,$urgent,$($fair.id),$($sim.next)"){
+                throw 'Did not respect explicit priority'
+            }
+            $sim.priority=$true
+            [RdpTest.QueueStore]::Retire($inbox,$urgent,$true)
+            [RdpTest.QueueStore]::Retire($inbox,$first,$true)
+        }
+        $true
+    }
+    $native=Get-RdpLaneQueue
+    Expect $sim.priority 'explicit priority moves only waiting turns'
+    Expect ($fair.active -and $native.items[0].id -ceq $fair.id -and $native.items[1].id -ceq $sim.next) 'one turn between continuous legacy submissions'
+    Expect (!(Test-Path "$inbox\$($fair.id).json") -and !$sim.gates) 'a slot dispatches no RDP worker and holds no lifecycle lock'
+    $copy=$fair.Clone()
+    $copy.sequence++
+    Expect (!(Test-SandboxTurnActive $native $head $copy)) 'wrong sequence is never a permit'
+    $native.items[1].state='running'
+    Expect (!(Test-SandboxTurnActive $native $head $fair)) 'another running owner is not ignored'
+    $native=Get-RdpLaneQueue
+    $native.paused=$true
+    Expect (!(Test-SandboxTurnActive $native $head $fair)) 'a pause during the wait blocks admission'
+    $native.paused=$false
+    $native.count++
+    Expect (!(Test-SandboxTurnActive $native $head $fair)) 'a partial view cannot prove exclusive ownership'
+    $sim.free=4351
+    Expect ((Reserve-SandboxStart $head -Turn $fair) -ceq 'physicalMemory' -and !$head.ClaimedAt) 'post-wait physical memory check'
+    $sim.free=9000
+    Expect (!(Reserve-SandboxStart $head -Turn $fair) -and $head.State -ceq 'preparing') 'verified turn admits only the original sandbox'
+    $head.ClaimedAt=[datetimeoffset]::UtcNow
+    Save-Head $head running '' $false
+    $sim.commit=4351
+    Expect ((Reserve-SandboxStart $head -Turn $fair -Recheck) -ceq 'commitMemory') 'final create checks commit headroom'
+    $sim.commit=9000
+    $sim.cpu=85
+    Expect ((Reserve-SandboxStart $head -Turn $fair -Recheck) -ceq 'cpuBusy') 'final create checks CPU'
+    $sim.cpu=10
+    Expect (!(Reserve-SandboxStart $head -Turn $fair -Recheck)) 'the same claim can proceed once pressure clears'
+    Exit-SandboxTurn $copy
+    Expect (Test-Path "$inbox\$($fair.id).local") 'unrelated cleanup cannot retire a reservation'
+    Exit-SandboxTurn $fair
+    Exit-SandboxTurn $fair
+    $view=Get-RdpLaneQueue
+    Expect ($view.count -eq 1 -and $view.items[0].id -ceq $sim.next -and !(Test-Path "$inbox\$($fair.id).local")) 'handoff returns the original next turn'
+    Save-Head $head failed 'synthetic' $true
+    $head=New-Head
+    $fair=@{}
+    $caught=$false
+    try{
+        Enter-SandboxTurn $head $fair {
+            if($fair.joined){$store.Cancel($head)}
+            !$store.IsCancellationRequested($head.Id)
+        }
+    }catch{$caught=$_.Exception.GetBaseException() -is [OperationCanceledException]}
+    finally{Exit-SandboxTurn $fair}
+    Expect ($caught -and (Get-RdpLaneQueue).count -eq 1 -and !$store.Find($head.Id).ClaimedAt) 'a cancelled wait releases its turn without a sandbox claim'
+    Save-Head $head cancelled 'cancelledByCaller' $true
+    $head=New-Head
+    $fair=@{}
+    $lost=$false
+    try{
+        Enter-SandboxTurn $head $fair {
+            if($fair.joined){$sim.logon++}
+            $true
+        }
+    }catch{$lost=$_.Exception.GetBaseException().Message -match 'Session changed'}
+    finally{Exit-SandboxTurn $fair}
+    Expect ($lost -and (Get-RdpLaneQueue).count -eq 1 -and !$sim.gates) 'changing logon releases the turn without using a replacement desktop'
+    $dead=New-RdpTurn $identity ([guid]::NewGuid().ToString('N')) refresh rdp-test-runner sandbox @(Get-RdpTurns $config $identity $inbox)
+    $dead.owner.start++
+    Write-RdpJson "$inbox\$($dead.id).turn.json" $dead
+    [IO.File]::WriteAllText("$inbox\$($dead.id).local",'')
+    Expect ((Get-RdpLaneQueue).count -eq 1 -and !(Test-Path "$inbox\$($dead.id).local")) 'PID reuse retires a dead reservation without dispatch'
+}finally{
+    if((Test-Path -LiteralPath $root) -and (Resolve-Path -LiteralPath $root).Path -ceq (Join-Path $parent $leaf) -and
+        $leaf -cmatch '^rdp-fair-[a-f0-9]{32}$' -and !((Get-Item -LiteralPath $root).Attributes -band [IO.FileAttributes]::ReparsePoint)){
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
+}

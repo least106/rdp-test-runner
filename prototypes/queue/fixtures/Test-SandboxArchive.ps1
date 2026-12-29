@@ -2,7 +2,7 @@
 # Exercise the real store, admission path and pump in disposable directories.
 # No live sandbox commands, controller locks, login changes or guest calls.
 $ErrorActionPreference='Stop'
-. "$PSScriptRoot\..\SandboxPump.ps1"
+. "$PSScriptRoot\..\..\..\src\queue\SandboxPump.ps1"
 $scratch=[IO.Directory]::CreateTempSubdirectory('sandbox-archive-')
 $mutex='Local\archive-'+[guid]::NewGuid().ToString('N')
 $copy=Join-Path $scratch.FullName 'Lease.ps1'

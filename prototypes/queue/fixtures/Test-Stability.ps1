@@ -2,7 +2,7 @@
 # Real queue, gates, receipts and status queries. Synthetic peers and capacity.
 param([ValidateRange(0,3600)][int]$Seconds=0)
 $ErrorActionPreference='Stop'
-. "$PSScriptRoot\..\SandboxPump.ps1"
+. "$PSScriptRoot\..\..\..\src\queue\SandboxPump.ps1"
 $scratch=[IO.Directory]::CreateTempSubdirectory('sandbox-stability-')
 $labBase=$sandboxDir=$scratch.FullName
 $store=[SandboxLab.LaneStore]::new($labBase,$identity.UserSid)

@@ -263,7 +263,7 @@ function Initialize-LabInput($Bound,[string[]]$Ids,[string]$InputRoot,[string]$R
         timeout=[math]::Min(180,$Bound.TimeoutSeconds)}
     $plan | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$InputRoot\plan.json" -Encoding utf8NoBOM
     $compiler="$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-    $jobSource=if(Test-Path "$PSScriptRoot\JobProcess.cs"){"$PSScriptRoot\JobProcess.cs"}else{"$PSScriptRoot\..\..\src\worker\JobProcess.cs"}
+    $jobSource=if(Test-Path "$PSScriptRoot\JobProcess.cs"){"$PSScriptRoot\JobProcess.cs"}else{"$PSScriptRoot\..\worker\JobProcess.cs"}
     $messages=& $compiler /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ /codepage:65001 /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll "/out:$InputRoot\SandboxGuest.exe" "$PSScriptRoot\SandboxGuest.cs" "$PSScriptRoot\GuestToken.cs" $jobSource
     if($LASTEXITCODE){throw "Cannot compile guest. $messages"}
     $runtime

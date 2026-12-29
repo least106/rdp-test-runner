@@ -1,7 +1,7 @@
 #requires -Version 7.6
 # Needs the installed runner for common types. No real queue locks, session creation or native calls.
 $ErrorActionPreference='Stop'
-. "$PSScriptRoot\..\Channels.ps1"
+. "$PSScriptRoot\..\..\..\src\queue\Channels.ps1"
 $store=[pscustomobject]@{attempts=0;handles=[Collections.Generic.List[IO.MemoryStream]]::new()}
 $store | Add-Member ScriptMethod TryStart {
     $this.attempts++

@@ -18,6 +18,8 @@ $catalog=@(
     'projects\LegacyTiming','desktop\Observation','startup\PicPickStartup','install\Registration',
     'startup\StartupDiagnostics','startup\StartupManagerUI','startup\StartupObservation','startup\StartupPolicy',
     'startup\StartupStore','core\StatusRecovery','desktop\WindowCapture','mcp\Background',
+    'install\RunnerLayout','queue\LaneStore','queue\Routing','queue\RdpLaneRecovery','queue\SandboxFairness',
+    'sandbox\SandboxLab','sandbox\SandboxRecovery','sandbox\SandboxRotation','sandbox\SandboxCommandTimeout',
     'live\DesktopLoss','live\InputIsolation','live\Recovery'
 )
 if (Test-Path -LiteralPath "$PSScriptRoot\desktop\Test-DesktopResult.ps1" -PathType Leaf) { $catalog+='desktop\DesktopResult' }
@@ -34,23 +36,6 @@ $found=@(Get-ChildItem -LiteralPath $PSScriptRoot -Recurse -File -Force -Filter 
     ForEach-Object { $_.FullName })
 $drift=Compare-Object @($paths.Values) $found -CaseSensitive
 if ($drift) { throw "Check the suite list and desktop requirements: $($drift.InputObject -join ', ')" }
-# Only these dual-lane fixtures run without a registered runner. Never auto-discover
-# adjacent drills that start a real sandbox or deliberately interrupt a dispatcher.
-$laneChecks=[ordered]@{
-    LaneStore='queue\Test-LaneStore.ps1'
-    Routing='queue\Test-Routing.ps1'
-    RdpLaneRecovery='queue\fixtures\Test-RdpLaneRecovery.ps1'
-    SandboxLab='sandbox\Test-Lab.ps1'
-    SandboxRecovery='sandbox\Test-Recovery.ps1'
-    SandboxRotation='sandbox\fixtures\Test-Rotation.ps1'
-    SandboxCommandTimeout='sandbox\fixtures\Test-CommandTimeout.ps1'
-}
-foreach ($name in $laneChecks.Keys) {
-    $file=Join-Path "$PSScriptRoot\..\prototypes" $laneChecks[$name]
-    if ($paths.ContainsKey($name) -or ![IO.File]::Exists($file)) { throw "Check offline fixture: $name" }
-    $paths[$name]=$file
-    $offline+=$name
-}
 if ($PSBoundParameters.ContainsKey('Suite')) {
     if (!$Suite.Count -or @($Suite | Sort-Object -Unique).Count -ne $Suite.Count) { throw 'Expected distinct offline suite names.' }
     foreach ($name in $Suite) {

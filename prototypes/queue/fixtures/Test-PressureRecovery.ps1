@@ -5,7 +5,7 @@
 param([Parameter(Mandatory)][ValidatePattern('\A[a-f0-9]{64}\z')][string]$Snapshot,
       [Parameter(Mandatory)][string]$VcRuntime)
 $ErrorActionPreference='Stop'
-$queue=Split-Path $PSScriptRoot -Parent
+$queue=[IO.Path]::GetFullPath("$PSScriptRoot\..\..\..\src\queue")
 . "$queue\SandboxPump.ps1"
 $drillId=[guid]::NewGuid().ToString('N')
 $instance="$labBase\$drillId"
@@ -62,7 +62,7 @@ foreach($point in $observed){
     if($point.state -cne 'queued' -or $point.claimed -or $point.created -or
         $point.sequence -ne $ticket.sequence){throw 'Changed queue identity or dispatched while blocked.'}
 }
-$report=@(& "$queue\..\sandbox\fixtures\Confirm-Dropdowns.ps1" -Directory $instance -Snapshot $Snapshot)
+$report=@(& "$PSScriptRoot\..\..\sandbox\fixtures\Confirm-Dropdowns.ps1" -Directory $instance -Snapshot $Snapshot)
 if($report.Count -ne 1 -or $report[0].checks -ne 55){throw 'Expected a single complete job.'}
 [pscustomobject]@{id=$drillId;state=$final.state;waitMs=$final.routing.budgetWaitMs
     decision=$observed.reason -join ' -> ';checks=$report[0].checks}

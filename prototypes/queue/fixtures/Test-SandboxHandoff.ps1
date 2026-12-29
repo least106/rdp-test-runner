@@ -1,7 +1,7 @@
 #requires -Version 7.6
 # Exercise the real pump against a disposable ledger. Never run wsb or the native CLI.
 $ErrorActionPreference='Stop'
-. "$PSScriptRoot\..\SandboxPump.ps1"
+. "$PSScriptRoot\..\..\..\src\queue\SandboxPump.ps1"
 $sandbox=[IO.Directory]::CreateTempSubdirectory('sandbox-handoff-')
 $labBase=$sandbox.FullName
 $store=[SandboxLab.LaneStore]::new($labBase,$identity.UserSid)
@@ -204,7 +204,7 @@ try{
     $requests=@(20..22|ForEach-Object {New-Head $_ queued})
     $order.Clear()
     $outage=@{queries=0;delays=@()}
-    . "$PSScriptRoot\..\..\sandbox\Sandbox.ps1"
+    . "$PSScriptRoot\..\..\..\src\sandbox\Sandbox.ps1"
     function Get-AppxPackage {
         $outage.queries++
         if($outage.queries -le 12){throw 'Package inventory offline.'}

@@ -47,6 +47,7 @@ Run only trusted, silent tests. Sessions under one account share file permission
 | Review observed startup apps, memory and restrictions, then choose which to skip | [Startup manager and recovery](docs/installation.en.md#startup-manager) |
 | Try the sample or inspect a result | [Usage](docs/usage.en.md) |
 | Run preapproved suites, inspect windows and request screenshots from Codex | [Local MCP](docs/mcp.en.md) |
+| Route jobs to RDP or offline Sandbox and check resource limits | [Two-lane execution](docs/mcp.en.md#two-lane-execution) · [CLI guide in Chinese](docs/channels.md) |
 | Share a desktop or handle a fullscreen app | [Queue and handoff](docs/usage.en.md#share-one-desktop-across-projects) |
 | Approve a suite, launch or clean up apps | [Permissions and consent](docs/security.en.md) |
 | Build or test the runner | [Development](docs/development.md) |

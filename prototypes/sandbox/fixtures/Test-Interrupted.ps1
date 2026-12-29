@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference='Stop'
 $lab=[guid]::NewGuid().ToString('N')
 $dir=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "RdpTestRunner\state\background\$lab"
-$entry=[IO.Path]::GetFullPath("$PSScriptRoot\..\Invoke-SandboxLab.ps1")
+$entry=[IO.Path]::GetFullPath("$PSScriptRoot\..\..\..\src\sandbox\Invoke-SandboxLab.ps1")
 $pwsh="$env:ProgramFiles\PowerShell\7\pwsh.exe"
 function Wait-Drill([scriptblock]$Condition,[int]$Seconds) {
     $clock=[Diagnostics.Stopwatch]::StartNew()

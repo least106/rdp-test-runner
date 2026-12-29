@@ -9,7 +9,7 @@ $shell="$env:ProgramFiles\PowerShell\7\pwsh.exe"
 . "$InstallRoot\Session.ps1"
 . "$InstallRoot\AutoDesktop.ps1"
 . "$InstallRoot\Queue.ps1"
-if ($installed) { . "$InstallRoot\External.ps1" } else { . "$PSScriptRoot\..\..\src\queue\External.ps1" }
+. "$PSScriptRoot\External.ps1"
 . "$PSScriptRoot\RdpLane.ps1"
 . "$PSScriptRoot\Routing.ps1"
 . "$PSScriptRoot\Admission.ps1"

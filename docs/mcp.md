@@ -38,13 +38,14 @@ approval_mode = "prompt"
 ~~~
 
 - `auto` 只有在明确可移植时才考虑沙盒。`network=offline` 或重复 2 至 10 次均限定同一沙盒。`requiresHost=true`、`network=required` 或 `peakMiB` 超过 1280 均限定 RDP。指定 `sandbox`、`rdp` 或会话号后绝不换位置。专用会话按[原流程](#指定外部-rdp)逐次授权，用 `rdp_submit_external` 加 `channel=rdp`、可选的 `load` 和 `peakMiB`。
-- `blocked` 或 `deferred` 且 `admitted=false` 时没有新任务入队。资源恢复后同一 ID 再提交会先查已有决定。已入队的沙盒会等资源恢复。双通道 RDP 在派发前再采样，不足时保留排位。两边均不抢占在跑的任务。详见[预算规则](../prototypes/queue/README.md)。
-- 用 `rdp_status`、`rdp_wait` 查询原 ID。`running` 表示已领取，应用窗口可能尚未就绪。沙盒的 `passed` 还需核对每项 `exitCode`、回收标记和项目断言。遇到 `dispatchUnknown` 或 `needsReview` 保留原 ID，按[恢复说明](../prototypes/queue/README.md#中断和交接)处理。MCP 不接受本机路径、运行库或恢复授权。
+- `blocked` 或 `deferred` 且 `admitted=false` 时没有新任务入队。资源恢复后同一 ID 再提交会先查已有决定。已入队的沙盒会等资源恢复。双通道 RDP 在派发前再采样，不足时保留排位。两边均不抢占在跑的任务。详见[预算规则](channels.md)。
+- 当旧入口持续提交时，`rdp_queue` 可能显示 `rdp-test-runner / sandbox`。这是[临时排位](channels.md#旧入口连续提交时的顺序)，不会在 RDP 运行沙盒用例。请查询原沙盒 ID。
+- 用 `rdp_status`、`rdp_wait` 查询原 ID。`running` 表示已领取，应用窗口可能尚未就绪。沙盒的 `passed` 还需核对每项 `exitCode`、回收标记和项目断言。遇到 `dispatchUnknown` 或 `needsReview` 保留原 ID，按[恢复说明](channels.md#中断和交接)处理。MCP 不接受本机路径、运行库或恢复授权。
 - `environmentFailed` 且 `reason=sandboxLost` 表示沙盒运行中消失，已核实释放。`items` 只含已完成项，`interruptedItemId` 标识已启动但缺少结果的那一项，`notStarted` 是其后未启动的项数。队列会继续执行下一张票，不重放中断的请求。
 
 - `queryTimedOut=true` 说明最后一次查询超时，返回的可能是上次状态。遇到 `sandboxServiceUnavailable`，`queued` 表示仍保留排位，`environmentFailed` 表示创建前重试耗尽，测试没有运行。非控制台调用仍可查询有权读取的 RDP 队列，`sandbox.available=false` 表示无法读取沙盒队列。
 - `sandboxPackageMissing` 和 `sandboxPackageUnsupported` 分别表示沙盒包缺失和不兼容。必须使用沙盒的请求在入队前遇到以上两种情况或 `sandboxServiceUnavailable` 时返回 `blocked` 和 `admitted=false`，不会创建任务或改派给 RDP。若已入队，因包缺失或版本不兼容在启动前终止的请求返回 `environmentFailed` 和 `beforeCreation=true`。
-- [旧登录归档](../prototypes/sandbox/README.md#已重启或重新登录)后，`beforeCreation=true` 表示确认尚未发出创建命令，按 `environmentFailed` 处理。`releaseEvidence=verifiedVacant` 表示两次核实实例已不在，也可能与 `beforeCreation=true` 同时出现。`previousLogin` 和 `previousBoot` 只说明中断背景。已派发后中断的任务保留 `testFailed`。
+- [旧登录归档](channels.md#已重启或重新登录)后，`beforeCreation=true` 表示确认尚未发出创建命令，按 `environmentFailed` 处理。`releaseEvidence=verifiedVacant` 表示两次核实实例已不在，也可能与 `beforeCreation=true` 同时出现。`previousLogin` 和 `previousBoot` 只说明中断背景。已派发后中断的任务保留 `testFailed`。
 
 ## 跑一次测试
 

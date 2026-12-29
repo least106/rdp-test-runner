@@ -47,6 +47,7 @@ $entry = Join-Path $codex 'skills\rdp-test-runner\scripts\Invoke-RdpTest.ps1'
 | 查看自动桌面的启动采样、工作集和只读原因，勾选要跳过的程序 | [自启动管理器与恢复](docs/installation.md#自启动管理器) |
 | 运行示例、查询或取消任务 | [使用指南](docs/usage.md) |
 | 从 Codex 运行用例、查看测试窗口和按需截图 | [本地 MCP 接口](docs/mcp.md) |
+| 给 RDP 和断网沙盒分流、检查预算与恢复任务 | [双通道队列](docs/channels.md) |
 | 多项目排队、全屏程序占用桌面 | [排队与交接](docs/usage.md#排队与交接) |
 | 自动审批、管理员程序、退出清理 | [权限与安全](docs/security.md) |
 | 开发、打包、回归 | [开发指南](docs/development.md) |

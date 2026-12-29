@@ -1,6 +1,6 @@
 # v0.4 实验 · 在 RDP 旁运行断网 Windows 沙盒
 
-专用 RDP 正由人操作时，另一份普通权限 GUI 套件可在资源允许时交给断网沙盒。日常使用请走[双通道队列](../queue/README.md)或[本地 MCP](../../docs/mcp.md#双通道执行)。本文是单实例实验入口，复用同一安装的状态目录和实例保护，遇到排队任务或归属未决时停止。它不会创建自动授权。
+专用 RDP 正由人操作时，另一份普通权限 GUI 套件可在资源允许时交给断网沙盒。日常使用请走[双通道队列](../../docs/channels.md)或[本地 MCP](../../docs/mcp.md#双通道执行)。本目录只保留演练、测量和旧路径转发。下面的单实例入口位于 [src/sandbox](../../src/sandbox)，复用同一安装的状态目录和实例保护，遇到排队任务或归属未决时停止。它不会创建自动授权。
 
 ## 运行一份已核对的快照
 
@@ -8,9 +8,10 @@
 
 ~~~powershell
 $pwsh = 'C:\Program Files\PowerShell\7\pwsh.exe'
-$lab = '.\prototypes\sandbox'
+$lab = '.\src\sandbox'
+$fixtures = '.\prototypes\sandbox\fixtures'
 $state = "$env:LOCALAPPDATA\RdpTestRunner\state\background"
-& $pwsh -NoProfile -NonInteractive -File "$lab\Test-Lab.ps1"
+& $pwsh -NoProfile -NonInteractive -File ".\tests\sandbox\Test-SandboxLab.ps1"
 
 # 查看登记记录，核对套件与源快照后填写预期的完整摘要。不要自动信任最新的登记记录。
 Get-Content "$env:LOCALAPPDATA\RdpTestRunner\registry\framerai.json"
@@ -20,7 +21,7 @@ $id = [guid]::NewGuid().ToString('N')
 & $pwsh -NoProfile -NonInteractive -File "$lab\Invoke-SandboxLab.ps1" `
     -Project framerai -Suite dropdowns -Snapshot $snapshot -LabId $id -VcRuntime $crt -Repeat 3
 if ($LASTEXITCODE) { throw "核对 $state\$id\result.json" }
-& "$lab\fixtures\Confirm-Dropdowns.ps1" -Directory "$state\$id" -Snapshot $snapshot
+& "$fixtures\Confirm-Dropdowns.ps1" -Directory "$state\$id" -Snapshot $snapshot
 ~~~
 
 - 通用入口读取项目清单，要求普通权限、无交互、无高负载程序声明的 `asInvoker` EXE。只引用快照内资源及 `{output}`，宿主机上的工具、盘符和环境不会自动带入。所有依赖都随快照提供时可省略 `-VcRuntime`。本次 FrameRai 另带 5 个经过微软签名检查的 VC++ DLL，哈希单列在回执中。
@@ -39,7 +40,7 @@ if ($LASTEXITCODE) { throw "核对 $state\$id\result.json" }
 5. 用同一份时间线核实任务顺序、断开期间的执行情况和重连身份。默认第 7 项为断线期间的最后一项。如果安排第 8 项也在断线期间完成，在观察器和核验器上同时使用 `-LastOfflineStep 8`。实际状态与计划不符时核验会失败。
 
 ~~~powershell
-& "$lab\fixtures\Confirm-Disconnect.ps1" -Directory "$state\$id" `
+& "$fixtures\Confirm-Disconnect.ps1" -Directory "$state\$id" `
     -Snapshot $snapshot -JobId $rdpJobId -ManualSnapshot $manualSnapshot -LastOfflineStep 8
 ~~~
 
@@ -59,7 +60,7 @@ if ($LASTEXITCODE) { throw "核对 $state\$id\result.json" }
 
 ### 创建或关闭结果不明
 
-创建、停止、派发和输入都不自动重发。每次调用 `wsb.exe` 都将进程退出与输出管道读取计入同一时限。列表查询超时或服务取消时重查一次。创建前若仍不可用，排队任务按[队列状态](../queue/README.md#中断和交接)处理，独立实验最多再查三轮。上次回收后 8 至 11 秒内，若旧沙盒服务的会话、路径、PID 和创建时间仍然匹配，最多等待 3 秒。即使服务退出也须重新核对实例。
+创建、停止、派发和输入都不自动重发。每次调用 `wsb.exe` 都将进程退出与输出管道读取计入同一时限。列表查询超时或服务取消时重查一次。创建前若仍不可用，排队任务按[队列状态](../../docs/channels.md#中断和交接)处理，独立实验最多再查三轮。上次回收后 8 至 11 秒内，若旧沙盒服务的会话、路径、PID 和创建时间仍然匹配，最多等待 3 秒。即使服务退出也须重新核对实例。
 
 `fixtures/Test-CommandTimeout.ps1` 用两个后台 PowerShell 7 进程验证父进程退出、子进程仍持有输出管道的情况。该检查不调用 Windows 沙盒。
 
@@ -73,31 +74,14 @@ if ($LASTEXITCODE) { throw "核对 $state\$id\result.json" }
 
 ### 已重启或重新登录
 
-同一账号重新登录后，下一次唤醒沙盒队列或提交双通道 RDP 任务时会核对旧记录。没有登录脚本或常驻服务。需要提前检查时，在同账号的本机控制台运行下列命令。预览版升级遇到旧实例占位时，也可从新版源码目录先核查原安装。
-
-~~~powershell
-$cli = '.\prototypes\queue\Invoke-BackgroundTest.ps1'
-$check = & $cli -Action CheckSandbox | ConvertFrom-Json
-$check
-# 若已核对原 ID 且状态为 eligible，可显式归档
-if ($check.state -eq 'eligible') { & $cli -Action ArchiveSandbox -RequestId $check.id }
-~~~
-
-`CheckSandbox` 优先检查占位记录，缺少占位时检查沙盒队首。也可用 `-RequestId` 指明原 ID。它不会改动票据或控制实例。`ArchiveSandbox` 重新核查后才提交，成功后可唤醒后续队列。两者都不会向旧实例发送创建、输入或关闭请求。
-
-- 原登录须已结束。核对账号、WTS 登录时间、控制台、控制进程创建时间、快照和任务顺序。会话号可能重复，断开连接或单调时钟重置不足以证明原登录已结束。
-- 有占位记录时，持有实例锁并两次确认沙盒列表为空，排除在途客户端和查看器。仅允许同一路径、同一新登录、两次身份一致的新版沙盒服务进程留在场。旧服务、其他实例和身份不明都会阻止归档。
-- 已核实的终态原样保留。未开始的旧任务记为 `staleBeforeStart`，其他未完成任务按 `previousBoot` 或 `previousLogin` 失败归档。已完成的子项不会重跑。先写终态，再把占位记录移入原 ID 目录的 `archived-owner.json`，最后将队首移到历史。原检查点、输入和输出留在原处。
-- 已有失败回执的任务即使随后收到取消请求，也保留原失败。归档锁冲突时按 5 秒间隔重试 3 次，仍被占用则保留队首，待下一次唤醒再核查。`staleBeforeStart` 及 `releaseEvidence=beforeCreation` 对应未启动的环境失败。后者需要空的结果列表且无派发或实例创建证据。
-- `-WaitForStart` 保留原始启动选项，`startReleased` 记录已放行。旧版独立实验只在有派发进度时接受等待标记由真变假。旧任务仅剩创建前失败或取消回执时，须核实原登录、票据、控制器退出及没有领取、占位或派发证据。遇锁保留原终态，下次唤醒重试归档。
-- `blocked` 时按原因处理。`currentLogin` 走上方同登录恢复流程。`instancePresent`、`otherInstance` 或 `clientActive` 等原使用方结束后再查。`evidenceUnverified`、`ownerMissing` 等情况保留现场。不要删除锁、手工改票或用新 ID 重放测试。
+按[登录后核查与归档](../../docs/channels.md#已重启或重新登录)检查原任务。不要手工删除占位文件或重发旧请求。
 
 ## 前台诊断
 
 单实例和显式沙盒队列均可加 `-TraceQtShortcuts`。来宾在受限令牌和断网检查后记录前台进程名、PID、窗口类与相对时间，覆盖部署、等待、运行和用例间隔。前台时间线 `output/foreground.jsonl` 不采集标题、键入内容或工作桌面，事件最多 1024 条，截断另有标志。Qt 自身的快捷键日志可能包含测试键值，仅对无敏感输入的合成测试开启。
 
 ~~~powershell
-& "$lab\fixtures\Read-Foreground.ps1" -Directory "$state\$id" |
+& "$fixtures\Read-Foreground.ps1" -Directory "$state\$id" |
     Format-Table step,phase,traceMs,ms,maxGapMs,processName,windowClass,own
 ~~~
 
@@ -110,7 +94,7 @@ if ($check.state -eq 'eligible') { & $cli -Action ArchiveSandbox -RequestId $che
 仅在沙盒空闲并已核对快照后运行。下列命令启动默认 2 GiB 沙盒，使用本次创建的调度器句柄中断该进程，保留检查点。`BeforeReady` 和 `BeforeStart` 验证取消后零派发，后者还验证并发领取只有一个成功。`Running` 要求恢复第一个用例的原进程，完成 3 次下拉框测试。每轮结束后再次读取终态并检查结果文件未被改写。
 
 ~~~powershell
-& $pwsh -NoProfile -NonInteractive -File "$lab\fixtures\Test-Interrupted.ps1" `
+& $pwsh -NoProfile -NonInteractive -File "$fixtures\Test-Interrupted.ps1" `
     -Stage Running -Snapshot $snapshot -VcRuntime $crt
 ~~~
 
@@ -126,7 +110,7 @@ if ($check.state -eq 'eligible') { & $cli -Action ArchiveSandbox -RequestId $che
 `fixtures\New-ManualCheck.ps1 -Destination <新的绝对路径>` 生成临时套件 `sandbox-manual/confirm`。按现有执行器流程登记，仅向本人确认过的可见专用 RDP 提交该交互任务。不要在宿主直接打开样例。短码输入框只收四位数字，在该控件禁用输入法，避免输入法启动的辅助进程拖延任务退出。只记录状态和时间，不保存短码。确认后保留约 30 秒进度记录，窗口自行关闭。沙盒预热后启动连续测试，人在 RDP 输入短码并点击确认。结束后运行下列核验。
 
 ~~~powershell
-& "$lab\fixtures\Confirm-Overlap.ps1" -Directory "$state\$id" `
+& "$fixtures\Confirm-Overlap.ps1" -Directory "$state\$id" `
     -Snapshot $snapshot -JobId $rdpJobId -ManualSnapshot $manualSnapshot
 ~~~
 
@@ -139,7 +123,7 @@ if ($check.state -eq 'eligible') { & $cli -Action ArchiveSandbox -RequestId $che
 在宿主上按提交顺序传入 ID 数组，核对同一快照、同一重复次数的一组 2 GiB 成功任务。例如每个实例跑三次时，执行
 
 ~~~powershell
-$runs = & "$lab\fixtures\Read-Rotation.ps1" -Directory $state -MeterDirectory $meter -LabId $ids -Snapshot $snapshot -Repeat 3
+$runs = & "$fixtures\Read-Rotation.ps1" -Directory $state -MeterDirectory $meter -LabId $ids -Snapshot $snapshot -Repeat 3
 $runs | Format-Table lab,readyMs,releaseMs,vmmemMiB,viewerMiB,viewerHandles,watcherHandles,serverHandles
 ~~~
 

@@ -16,8 +16,11 @@ Confirm-MigrationSources $candidate ($files+@('Update-Runner.ps1','UpgradeHistor
 # Keep one read handle from verification through extraction.
 $zip=[IO.File]::Open((Get-Item -LiteralPath $StablePackage).FullName,'Open','Read','Read')
 try{
-    Require ((Get-FileHash -InputStream $zip).Hash -ceq
-        'D23F329FE77BFE1B9B908C983C54256CD7D5E903FFAE882E348B6F0C70B78872') 'Expected the published v0.3.22 ZIP.'
+    $releases=@(
+        'D23F329FE77BFE1B9B908C983C54256CD7D5E903FFAE882E348B6F0C70B78872' # v0.3.22
+        'DFC35E62930440C9B4AA3683B801A0319E7151B65A2A1F652B3A5B40ADC516C8' # v0.4.0
+    )
+    Require ((Get-FileHash -InputStream $zip).Hash -cin $releases) 'Expected a published v0.3.22 or v0.4.0 ZIP.'
     $zip.Position=0
     [IO.Compression.ZipFile]::ExtractToDirectory($zip,"$lab\stable")
 }finally{$zip.Dispose()}
