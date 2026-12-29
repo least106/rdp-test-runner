@@ -132,4 +132,20 @@ if ($check.state -eq 'eligible') { & $cli -Action ArchiveSandbox -RequestId $che
 
 核验要求每个沙盒用例的宿主回执时间段内至少有两次 RDP 窗口进度记录，且确认点击恰好落在其中一个时间段内。FrameRai 的 11 个控件、5 种状态、对比度、Qt 日志和两张 PNG 仅在 `fixtures` 中校验。
 
-可选采样器 `Measure-Lab.ps1 -Directory <独立空目录> -Seconds 120 -IntervalMs 500 [-RdpSessionId <会话号>]` 单独运行。看到 `meter.ready` 后向 `meter.phase` 写阶段名，创建 `meter.stop` 可提前结束。`meter.csv` 和 `meter.json` 包含整机负载与分组工作集，其中 `watcherMiB` 仅统计临时监视器，不含恢复时的 PowerShell。虚拟机计数可能包括其他 VM，工作集有共享页，不能累加当成净占用。采样器本身也消耗资源。
+## 轮换和回收
+
+在另一个普通权限进程中启动 `Measure-Lab.ps1 -Directory <独立空目录> -Seconds 1800 -IntervalMs 1500 -SkipGpu`。看到 `meter.ready` 后，按队列入口逐次提交已核对的快照，保存每次的请求 ID。每张票创建一个新实例，`-Repeat` 只控制同一实例内执行的次数。可向 `meter.phase` 写阶段名。最后一张交接后预留一段空闲时间，再创建 `meter.stop` 让采样器写出 CSV 和 JSON。需要 GPU 数据时去掉 `-SkipGpu`，指定 `-RdpSessionId` 可额外统计对应会话。
+
+在宿主上按提交顺序传入 ID 数组，核对同一快照、同一重复次数的一组 2 GiB 成功任务。例如每个实例跑三次时，执行
+
+~~~powershell
+$runs = & "$lab\fixtures\Read-Rotation.ps1" -Directory $state -MeterDirectory $meter -LabId $ids -Snapshot $snapshot -Repeat 3
+$runs | Format-Table lab,readyMs,releaseMs,vmmemMiB,viewerMiB,viewerHandles,watcherHandles,serverHandles
+~~~
+
+报告按 UTC 起止时间给出各组的采样峰值，核对来宾启动标识、子任务 ID、停止回执、输入目录移除和交接标记。每组需要相同的项目、套件和快照。项目断言仍需单独核对。可用 `fixtures/Test-Rotation.ps1` 离线验证报告。
+
+要观察回收，在选中的轮次结束后留出至少 20 秒。报告只看结束后 30 秒以内，遇到下一实例开始即截止。`firstEmptyMs` 是首次采到查看器、监视器、虚拟机候选和沙盒服务同时为零时的间隔。`drainSamples` 统计第 15 至 30 秒内的样本数，`drainViewerCount` 等列给出该区间的进程数峰值。连续交接可能没有空闲样本，相关列会留空。新的清单查询可能在下一实例开始前唤起服务，需要结合时间和实例清单判读。
+
+- `MiB` 是工作集，含共享页。`PrivateMiB` 是进程专用提交量，`Handles` 是打开的句柄数。峰值未必同时发生，不能相加当作宿主净占用。
+- `viewer` 为查看器，`watcher` 为临时监视器，`server` 为微软沙盒服务。`vmmem` 可能包含其他虚拟机。服务仍在或单个样本为零都不能单独证明实例状态，应结合停止回执、空闲期采样和实例清单核对。

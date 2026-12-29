@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][string]$Directory,
     [ValidateRange(1,3600)][int]$Seconds = 120,
     [ValidateRange(200,10000)][int]$IntervalMs = 750,
-    [ValidateRange(0,2147483647)][int]$RdpSessionId = 0
+    [ValidateRange(0,2147483647)][int]$RdpSessionId = 0,
+    [switch]$SkipGpu
 )
 $ErrorActionPreference='Stop'
 $root=Get-Item -LiteralPath $Directory
@@ -16,14 +17,16 @@ foreach ($file in 'ready','csv','json','stop') {
     if (Test-Path -LiteralPath "$dir\meter.$file") { throw 'Use a fresh directory for each measurement.' }
 }
 $cores=[Environment]::ProcessorCount
-$groups=@('viewer','vmmem','rdp','watcher')
+$groups=@('viewer','vmmem','rdp','watcher','server')
 if ($RdpSessionId) { $groups+='session' }
 $processes=[Diagnostics.PerformanceCounterCategory]::new('Process')
 $processor=[Diagnostics.PerformanceCounterCategory]::new('Processor')
 $memory=[Diagnostics.PerformanceCounterCategory]::new('Memory')
-$engines=[Diagnostics.PerformanceCounterCategory]::new('GPU Engine')
-$adapters=[Diagnostics.PerformanceCounterCategory]::new('GPU Adapter Memory')
-$script:gpuEnabled=$true
+$script:gpuEnabled=!$SkipGpu
+if($script:gpuEnabled){
+    $engines=[Diagnostics.PerformanceCounterCategory]::new('GPU Engine')
+    $adapters=[Diagnostics.PerformanceCounterCategory]::new('GPU Adapter Memory')
+}
 
 function Read-Phase {
     try {
@@ -59,15 +62,16 @@ function Read-LabSample {
             finally { $p.Dispose() }
         }
     }
-    foreach ($key in $groups) { $snapshot[$key]=@{ws=0L;cpu=@{}} }
+    foreach ($key in $groups) { $snapshot[$key]=@{ws=0L;privateBytes=0L;handles=0L;cpu=@{}} }
     $data=$processes.ReadCategory()
     $ids=$data['id process']
-    if (!$ids.Count) { throw 'Process counter unavailable.' }
+    if (!$ids.Count -or !$data['handle count'] -or !$data['private bytes']) { throw 'Process counters unavailable.' }
     foreach ($name in $ids.Keys) {
         $id=[int]$ids[$name].Sample.RawValue
         if ($id -le 0) { continue }
         $key=switch -Regex ($name) {
             '^windowssandbox(remotesession|client)?(#\d+)?$' { 'viewer' }
+            '^windowssandboxserver(#\d+)?$' { 'server' }
             '^labwatch(#\d+)?$' { 'watcher' }
             '^vmmem(?!cmzygote|wsl|wsa)' { 'vmmem' }
             '^(rdpdesktop|mstsc|msrdc)(#\d+)?$' { 'rdp' }
@@ -78,6 +82,8 @@ function Read-LabSample {
         foreach ($bucket in $key,$(if ($inside) { 'session' })) {
             if (!$bucket) { continue }
             $snapshot[$bucket].ws+=$data['working set'][$name].Sample.RawValue
+            $snapshot[$bucket].privateBytes+=$data['private bytes'][$name].Sample.RawValue
+            $snapshot[$bucket].handles+=$data['handle count'][$name].Sample.RawValue
             $snapshot[$bucket].cpu["$id/$birth"]=$data['% processor time'][$name].Sample
         }
     }
@@ -111,6 +117,8 @@ function New-LabRow($previous,$sample) {
         }
         $row[$key+'Count']=$item.cpu.Count
         $row[$key+'MiB']=[math]::Round($item.ws/1MB,1)
+        $row[$key+'PrivateMiB']=[math]::Round($item.privateBytes/1MB,1)
+        $row[$key+'Handles']=$item.handles
         $row[$key+'CpuPct']=if ($valid) { [math]::Round($cpu/$cores,2) }
     }
     [pscustomobject]$row
@@ -118,7 +126,8 @@ function New-LabRow($previous,$sample) {
 
 $previous=Read-LabSample
 $rows=[Collections.Generic.List[object]]::new()
-$cpuStart=[Diagnostics.Process]::GetCurrentProcess().TotalProcessorTime
+$self=[Diagnostics.Process]::GetCurrentProcess()
+try{$cpuStart=$self.TotalProcessorTime}finally{$self.Dispose()}
 $timer=[Diagnostics.Stopwatch]::StartNew()
 [IO.File]::Open("$dir\meter.ready",'CreateNew','Write','Read').Dispose()
 $next=0
@@ -160,5 +169,6 @@ $phases=foreach ($phase in $rows | Group-Object phase -CaseSensitive | Sort-Obje
         'Viewer covers WindowsSandbox, Client and RemoteSession. VM candidates exclude CmZygote, WSL and WSA but can include unrelated VMs.'
         'RDP covers RdpDesktop, mstsc and msrdc. Optional session includes all processes in the selected session. Groups can overlap.'
         'Working sets can double-count shared memory. Sampling misses short peaks. Blank CPU indicates phase or process turnover.'
+        'PrivateMiB is process private bytes, not resident RAM. Handles are open process handles. Server counts WindowsSandboxServer separately from the viewer and VM.'
     )
 } |ConvertTo-Json -Depth 6|Out-File -LiteralPath "$dir\meter.json" -NoClobber

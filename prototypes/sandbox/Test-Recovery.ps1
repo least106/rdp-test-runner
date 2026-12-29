@@ -56,11 +56,46 @@ function Test-WatchAck {
     Check ($settled.Invoke($null,@($dir,$labKey,$true))) 'Missing handoff acknowledgement.'
 }
 
+function Test-WatchBinding {
+    # Exercise the actual PowerShell binding and finally block. The stub
+    # installation has no sandbox, queue or recovery action.
+    $install=[IO.Directory]::CreateDirectory("$temp\watch").FullName
+    foreach($file in 'LabWatch.cs','Recovery.ps1'){
+        [IO.File]::Copy("$PSScriptRoot\$file","$install\$file")
+    }
+    [IO.File]::WriteAllText("$install\runner.json",'{}')
+    [IO.File]::WriteAllText("$install\Invoke-SandboxLab.ps1","throw 'Unexpected recovery.'")
+    . "$install\Recovery.ps1"
+    $key=[guid]::NewGuid().ToString('N')
+    $root=[IO.Directory]::CreateDirectory("$install\state\background\$key").FullName
+    $self=[Diagnostics.Process]::GetCurrentProcess()
+    try{$created=$self.StartTime.ToUniversalTime().ToFileTimeUtc()}finally{$self.Dispose()}
+    $state=@{lab=$key;controllerPid=$PID;controllerCreated=$created;queueMember=$true}
+    $watcher=$null
+    try{
+        Start-LabWatch
+        $watcher=[Diagnostics.Process]::GetProcessById($state.watchPid)
+        Check (!$watcher.HasExited -and $watcher.Path -ieq "$root\LabWatch.exe") 'Incorrect watcher binding.'
+    }finally{
+        if(!$watcher -and $state.watchPid){$watcher=[Diagnostics.Process]::GetProcessById($state.watchPid)}
+        if($watcher){$null=$watcher.Handle}
+        [IO.File]::WriteAllText("$root\handoff.done",$key)
+        if($watcher){
+            try{
+                Check ($watcher.WaitForExit(5000)) 'Watcher did not release after handoff.'
+                Check ($watcher.ExitCode -eq 0) "Unexpected watcher exit code $($watcher.ExitCode)."
+            }
+            finally{$watcher.Dispose()}
+        }
+    }
+}
+
 . "$PSScriptRoot\Recovery.ps1"
 $temp=[IO.Directory]::CreateTempSubdirectory('sandbox-recovery-').FullName
 try{
     Test-RecordContention
     Test-WatchAck
+    Test-WatchBinding
     $lab=[IO.Directory]::CreateDirectory("$temp\prototypes\sandbox").FullName
     $queue=[IO.Directory]::CreateDirectory("$temp\prototypes\queue").FullName
     foreach($name in 'Invoke-SandboxLab.ps1','Recovery.ps1'){

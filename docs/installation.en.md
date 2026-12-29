@@ -11,7 +11,9 @@ $kit = .\Install-Skill.ps1 -SkillsDirectory (Join-Path $env:TEMP ([guid]::NewGui
 Set-Location -LiteralPath $kit
 ~~~
 
-For an existing deployment, [upgrade](#upgrade) from this directory, then update the Skill from the same kit. For a new PC, follow the provisioning steps below. Reconnect MCP and check for `rdp_plan`. The server identifies itself as `0.4.0-preview.6` and retains host assemblies at `0.3.22.0`. RDP works without Windows Sandbox. Offline runs require the tested Microsoft Windows Sandbox package 0.8.114.0 and a [separate snapshot grant](mcp.en.md#two-lane-preview).
+For an existing deployment, [upgrade](#upgrade) from this directory, then update the Skill from the same kit. For a new PC, follow the provisioning steps below. Reconnect MCP and check for `rdp_plan`. The server identifies itself as `0.4.0-preview.7` and retains host assemblies at `0.3.22.0`. RDP works without Windows Sandbox. Offline runs require the tested Microsoft Windows Sandbox package 0.8.114.0 and a [separate snapshot grant](mcp.en.md#two-lane-preview).
+
+In `preview.6`, sandbox runs could fail after the recovery watcher attached and before instance creation. Upgrade to `preview.7` first. Check the original ID for a terminal result and `beforeCreation` before submitting a new request. The original result is preserved.
 
 ## Requirements
 

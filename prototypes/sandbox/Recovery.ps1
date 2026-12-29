@@ -313,7 +313,7 @@ function Start-LabWatch {
             Start-Sleep -Milliseconds 50
         }
         throw 'Recovery watcher timeout.'
-    } finally {$watch.Dispose();$current.Dispose()}
+    } finally {$watch.Dispose()}
 }
 
 function Confirm-LabProgress([switch]$Historical) {
