@@ -23,6 +23,7 @@ if ($version.FileMajorPart -ne 7 -or $version.FileMinorPart -lt 6) { throw 'Inst
 - 仅对已审核的普通 EXE 快照使用断网沙盒。先核对 [独立沙盒授权](references/setup.md#断网沙盒)，不沿用 RDP 自动审批。用 `rdp_plan` 检查 `project`、`suite`、`snapshot` 和 `channel`。可移植且允许自动分流时设 `channel=auto, portable=true`，必须断网用 `network=offline`，依赖宿主用 `requiresHost=true`。不要猜测可移植性、资源等级或权限。
 - 用同样的参数及预先保存的 `requestId` 调用 `rdp_submit`。已授权的外部会话用 `rdp_submit_external` 加 `channel=rdp`。PowerShell 对应 `-Action plan` 和 `-Action submit`，只接受已登记的快照。没有路径、提权或动态命令参数。
 - 旧登录留下的沙盒先用 `checkSandbox` 核查，按[本机恢复说明](references/setup.md#断网沙盒)处理。`archived=true` 表示中断已归档，保留原 ID，不重发、不自动清理。`sandboxServiceUnavailable` 时先看状态。`queued` 保留排位，`environmentFailed` 表示本次未能启动测试。`queryTimedOut=true` 时按原 ID 再查。
+- 已归档的 `staleBeforeStart` 或已核实的 `beforeCreation=true` 表示测试未启动，按环境失败报告。`previousLogin`、`previousBoot` 不能单独证明未派发。`cancellationRequested` 只说明有人请求取消，以原 ID 的最终结果为准。
 - 同一登录期内若返回 `environmentFailed` / `sandboxLost`，按原 ID 报告 `items` 已完成项、`interruptedItemId` 中断项和 `notStarted` 未启动数。已核实释放，队列自行交接。不要自动补跑或把中断项算作断言失败。
 - `rdp_queue` 顶层是 RDP，`sandbox` 单独排位。`deferred` 且 `admitted=false` 表示尚未入队。查询和等待用原 ID。双通道重复提交仅返回原状态。确需恢复时先查原 ID，再按本机 `-Action resumeBackground -JobId` 核对，遇到 `dispatchUnknown` 或 `needsReview` 停止派发。沙盒成功须核对各项退出码、`stopVerified`、`inputRemoved` 和项目断言。
 

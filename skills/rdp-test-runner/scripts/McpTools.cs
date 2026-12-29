@@ -874,11 +874,20 @@ internal sealed class McpTools(string shell, string entry, string root)
             or "controllerActive" or "ownerMissing" or "ownerMismatch" or "instancePresent" or "otherInstance"
             or "clientActive" or "serverBusy" or "changedDuringCheck" or "evidenceUnverified") result["reason"]=Text(obj["reason"]);
         if(obj["archived"]?.GetValueKind()==JsonValueKind.True) {
-            if(Text(obj["state"])!="testFailed" || Text(result["reason"]) is not ("previousLogin" or "previousBoot" or "staleBeforeStart"))
-                throw new InvalidDataException();
+            var before=result["beforeCreation"]!=null;
+            var stopped=obj["stopVerified"]?.GetValueKind();
+            var evidence=Text(obj["releaseEvidence"]);
+            var valid=(Text(result["reason"]), evidence) switch {
+                ("staleBeforeStart", null) => before && obj["claimedAt"]==null && obj["items"]==null &&
+                    obj["releaseEvidence"]==null && stopped==null,
+                ("previousLogin" or "previousBoot", "beforeCreation") => before &&
+                    stopped==JsonValueKind.False && obj["items"] is JsonArray { Count: 0 },
+                ("previousLogin" or "previousBoot", "verifiedVacant") => !before && stopped==JsonValueKind.True,
+                _ => false
+            };
+            if (!valid || Text(obj["state"])!=(before ? "environmentFailed" : "testFailed")) throw new InvalidDataException();
             result["archived"]=true;
-            if(Text(obj["releaseEvidence"]) is "verifiedVacant" or "beforeCreation")
-                result["releaseEvidence"]=Text(obj["releaseEvidence"]);
+            if(evidence!=null) result["releaseEvidence"]=evidence;
         }
         if (Text(obj["reason"])=="sandboxLost") {
             if (Text(obj["state"])!="environmentFailed" || obj["archived"]!=null ||

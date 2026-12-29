@@ -73,7 +73,7 @@ $route = @('-Channel','Auto','-Portable','-Load','light','-VcRuntime',$crt)
 | 沙盒 running | 已绑定监视器并领取。监视器在结果写入后继续等待，直到原票归档且下一项接手或队列为空。 |
 | 沙盒 sandboxLost | 已收到启动回执，尚未收到结果时实例消失。两次确认空闲并核实原查看器已退出后，以环境失败交接。已完成的项保留，中断项和未启动的项不重发。 |
 | 沙盒 sandboxServiceUnavailable | 调度器或控制器领取前查列表失败，保留原排位与时限，间隔从 2 秒逐步增加到 20 秒。领取后由原控制器在创建前按 2、4、8 秒退避，期间检查取消和时限。耗尽后返回环境失败，不重新领取。 |
-| 沙盒 archived | 原登录已结束。查看原 ID 的失败原因、子项和释放证据。已核实的原终态仍返回原结果。 |
+| 沙盒 archived | 旧登录结束。未启动的 `staleBeforeStart` 和有 `beforeCreation` 证据的归档返回 `environmentFailed`。已派发后中断的任务保留 `testFailed`。归档锁被占用时，未领取的原票和取消标记保留，下一次唤醒先核对既有回执。 |
 | RDP notSubmitted | 已预登记，尚未进入提交阶段。仅原控制台登录、预登记未满两小时且 `canResume=true` 的受管单项可用原 ID 调用 Resume，复核快照、授权和预算。外部连接须用新 ID 重新取得独立决定。 |
 | RDP recoveryPending | 仅受管单项可在 Resume 时核验原生队位、原登录和权限，接管一次。 |
 | RDP dispatchUnknown | 派发证据不充分。只查询原 ID，不重发。原生调用限时返回，超时不会结束已提交的测试。 |

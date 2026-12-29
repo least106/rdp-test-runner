@@ -24,7 +24,7 @@ function Get-IsolatedTestSessions {
     if($script:fixture.other){@{Id=99;State=4;Protocol=2;UserSid=$identity.UserSid}}
 }
 function Get-CimInstance {$script:fixture.os}
-function Start-Sleep {}
+function Start-Sleep($Seconds){if($Seconds -eq 5){$script:fixture.retries++}}
 function Get-LabPackage {@{InstallLocation=$scratch.FullName}}
 function Get-LabInstances {
     $script:fixture.reads++
@@ -77,7 +77,7 @@ function Add-Successor {
     $store.Admit($next)
     $next
 }
-function New-EarlyResult {
+function New-EarlyResult([switch]$Checkpoint,[switch]$Interrupted) {
     New-History -Queued
     $t.State='preparing'
     $store.SetHead($t,$false)
@@ -87,7 +87,15 @@ function New-EarlyResult {
         started=[datetime]::UtcNow.AddMinutes(-75).ToString('o');controllerCreated=$t.QueuedAt.ToFileTime()
         controllerPid=2147483647;epochMs=123;phase='finished';state='failed';reason='sandboxServiceUnavailable'
         jobs=@('b'*32);results=@();stopVerified=$false;finished=[datetime]::UtcNow.AddMinutes(-74).ToString('o')}
-    Write-LabRecord result $r
+    if($Checkpoint){
+        $early=$r + @{}
+        $early.phase='preparing'
+        $early.state='preflight'
+        $early.Remove('reason')
+        $early.Remove('finished')
+        Write-LabRecord checkpoint $early
+    }
+    if(!$Interrupted){Write-LabRecord result $r}
 }
 try{
     $script:unexpected=0
@@ -156,7 +164,36 @@ try{
     Expect-Blocked ownerMissing
     New-History -Queued
     Invoke-SandboxPump ($store.TryPump())
-    Check ((Read-ChannelStatus $id).reason -eq 'staleBeforeStart' -and !(Test-Path $root)) 'Started an old unclaimed request.'
+    $stale=Read-ChannelStatus $id
+    Check ($stale.reason -ceq 'staleBeforeStart' -and $stale.archived -and $stale.beforeCreation -and
+        !$stale.stopVerified -and !$stale.claimedAt -and !(Test-Path $root)) 'Started an old unclaimed request.'
+    foreach($reason in 'previousLogin','previousBoot'){
+        New-EarlyResult -Checkpoint -Interrupted
+        if($reason -ceq 'previousLogin'){$fixture.os.LastBootUpTime=[datetime]::UtcNow.AddDays(-1)}
+        $digest=(Get-FileHash "$root\checkpoint.json").Hash
+        Invoke-SandboxPump ($store.TryPump())
+        $early=Read-ChannelStatus $id
+        Check ($early.archived -and $early.reason -ceq $reason -and $early.releaseEvidence -ceq 'beforeCreation' -and
+            $early.beforeCreation -and !$early.stopVerified -and !$early.items.Count -and !$fixture.reads -and
+            !$store.Pending().Length -and (Get-FileHash "$root\checkpoint.json").Hash -ceq $digest) "Lost $reason preflight."
+        $invalid=Read-LabRecord result -Historical
+        $invalid.inFlight=@{id=$invalid.jobs[0]}
+        Write-LabRecord result $invalid
+        $rejected=$false
+        try{$null=Read-ChannelStatus $id}catch{$rejected=$true}
+        Check $rejected 'An in-flight job was reported as never dispatched.'
+    }
+    foreach($contradiction in 'guest','inFlight','stopVerified'){
+        New-EarlyResult -Checkpoint
+        $r.archivedAt=$r.finished
+        $r.reason='previousLogin'
+        $r.releaseEvidence='beforeCreation'
+        $r[$contradiction]=if($contradiction -eq 'stopVerified'){$true}else{@{id=$r.jobs[0]}}
+        Write-LabRecord result $r
+        $answer=Invoke-SandboxArchive $id -Commit
+        Check (!$answer.archived -and $answer.reason -ceq 'evidenceUnverified' -and
+            $store.Pending().Length -eq 1) "Accepted contradictory beforeCreation evidence: $contradiction"
+    }
     New-History -Queued
     $t.State='cancelled'
     $t.Reason='cancelledByCaller'
@@ -193,6 +230,33 @@ try{
         Write-LabRecord checkpoint $r
         $answer=Invoke-SandboxArchive $id -Commit
         Check (!$answer.archived -and $fixture.reads -eq 0 -and (Test-Path "$base\owner.json")) 'Unproven gate transition accepted.'
+    }
+    # Cancel after the original controller wrote a failure but before the
+    # pump retired it. Keep a real exclusive lock through all archive retries.
+    foreach($checkpoint in $false,$true){
+        New-EarlyResult -Checkpoint:$checkpoint
+        $digest=(Get-FileHash "$root\result.json").Hash
+        $next=Add-Successor
+        $login=$fixture.login
+        $fixture.login=$t.OriginLogon
+        $pump=$store.TryPump()
+        if(!$pump){throw 'Expected an exclusive fixture pump.'}
+        try{
+            $null=Request-ChannelCancellation $id
+        }finally{$pump.Dispose()}
+        $fixture.login=$login
+        Check ((Invoke-SandboxArchive $id).reason -ceq 'preserveResult') 'Expected a verified preflight failure.'
+        $hold=[IO.File]::Open("$base\instance.lock",'OpenOrCreate','ReadWrite','None')
+        try{Invoke-SandboxPump ($store.TryPump())}finally{$hold.Dispose()}
+        $pending=$store.Pending()
+        Check ($fixture.retries -eq 3 -and $pending.Length -eq 2 -and $pending[0].Id -ceq $id -and
+            $pending[0].State -ceq 'preparing' -and $pending[0].CancelRequested -and !$pending[0].ClaimedAt -and
+            $pending[1].Id -ceq $next.Id -and !$pending[1].ClaimedAt) "Lock plus cancellation rewrote the head (checkpoint=$checkpoint)."
+        Invoke-SandboxPump ($store.TryPump())
+        $end=Read-ChannelStatus $id
+        Check ($end.state -ceq 'failed' -and $end.reason -ceq $r.reason -and $end.beforeCreation -and
+            $store.Find($id).CancelRequested -and (Get-FileHash "$root\result.json").Hash -ceq $digest -and
+            !$store.Pending().Length -and $store.Find($next.Id).State -ceq 'cancelled') 'Original failure or successor lost.'
     }
     foreach($terminal in 'failed','cancelled'){
         New-EarlyResult

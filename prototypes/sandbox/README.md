@@ -86,6 +86,7 @@ if ($check.state -eq 'eligible') { & $cli -Action ArchiveSandbox -RequestId $che
 - 原登录须已结束。核对账号、WTS 登录时间、控制台、控制进程创建时间、快照和任务顺序。会话号可能重复，断开连接或单调时钟重置不足以证明原登录已结束。
 - 有占位记录时，持有实例锁并两次确认沙盒列表为空，排除在途客户端和查看器。仅允许同一路径、同一新登录、两次身份一致的新版沙盒服务进程留在场。旧服务、其他实例和身份不明都会阻止归档。
 - 已核实的终态原样保留。未开始的旧任务记为 `staleBeforeStart`，其他未完成任务按 `previousBoot` 或 `previousLogin` 失败归档。已完成的子项不会重跑。先写终态，再把占位记录移入原 ID 目录的 `archived-owner.json`，最后将队首移到历史。原检查点、输入和输出留在原处。
+- 已有失败回执的任务即使随后收到取消请求，也保留原失败。归档锁冲突时按 5 秒间隔重试 3 次，仍被占用则保留队首，待下一次唤醒再核查。`staleBeforeStart` 及 `releaseEvidence=beforeCreation` 对应未启动的环境失败。后者需要空的结果列表且无派发或实例创建证据。
 - `-WaitForStart` 保留原始启动选项，`startReleased` 记录已放行。旧版独立实验只在有派发进度时接受等待标记由真变假。旧任务仅剩创建前失败或取消回执时，须核实原登录、票据、控制器退出及没有领取、占位或派发证据。遇锁保留原终态，下次唤醒重试归档。
 - `blocked` 时按原因处理。`currentLogin` 走上方同登录恢复流程。`instancePresent`、`otherInstance` 或 `clientActive` 等原使用方结束后再查。`evidenceUnverified`、`ownerMissing` 等情况保留现场。不要删除锁、手工改票或用新 ID 重放测试。
 

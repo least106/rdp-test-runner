@@ -92,22 +92,22 @@ function Invoke-SandboxPump($pump) {
             }finally{$gate.Dispose()}
             $labPath="$labBase\$($head.Id)"
             if($head.Id -cne $waitingId){$waitingId=$head.Id;$delay=2;$attempts=0}
-            try{
-                Assert-Ticket $head -Historical
-                # A fresh pump may be the first caller after sign-in. Never take
-                # a live action on behalf of an earlier login, even on ID reuse.
-                if($head.Origin -ne $identity.Session -or
-                   ($head.OriginLogon -gt 0 -and $head.OriginLogon -ne (Get-RdpLogonTime $identity.Session))){
-                    $review=Invoke-SandboxArchive $head.Id -Commit
-                    if($review.archived){$attempts=0;continue}
-                    if(Wait-ArchiveRetry $review ([ref]$attempts)){continue}
-                    # The terminal write and the move to history are separate.
-                    # A blocked move never replaces a durable test outcome.
-                    if($head.State -cin 'completed','failed','cancelled'){return}
-                    $blocked=if(!$head.ClaimedAt -and $head.State -cin 'queued','preparing'){$head.State}else{'needsReview'}
-                    Save-Head $head $blocked $review.reason $false
-                    return
+            Assert-Ticket $head -Historical
+            # Reconciliation is not an attempt to claim the ticket. A late
+            # cancellation must never override a previous controller's receipt.
+            if($head.Origin -ne $identity.Session -or
+               ($head.OriginLogon -gt 0 -and $head.OriginLogon -ne (Get-RdpLogonTime $identity.Session))){
+                $review=Invoke-SandboxArchive $head.Id -Commit
+                if($review.archived){continue}
+                if(Wait-ArchiveRetry $review ([ref]$attempts)){continue}
+                # Leave unclaimed and already terminal tickets untouched. In
+                # particular, writing 'preparing' again would re-run the claim guard.
+                if($head.ClaimedAt -and $head.State -cin 'running','needsReview'){
+                    Save-Head $head 'needsReview' $review.reason $false
                 }
+                return
+            }
+            try{
                 if($head.State -ceq 'preparing' -and !$head.ClaimedAt){
                     # The pump is exclusive. A previous owner could not issue a
                     # start before durably switching this ticket to running.

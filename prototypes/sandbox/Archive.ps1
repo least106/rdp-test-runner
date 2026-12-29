@@ -56,6 +56,13 @@ function Get-ArchiveServerStamp {
     "$($server.id)-$($server.created)"
 }
 
+# Never infer absence of a guest dispatch from the login change alone.
+function Assert-BeforeCreation($Record) {
+    if($Record.stagedMs -or $Record.createdMs -or $Record.guest -or $Record.stopIssued -or
+       $Record.inFlight -or $Record.results -isnot [array] -or $Record.results.Count -or
+       ![object]::Equals($Record.stopVerified,$false)){throw 'recordMismatch'}
+}
+
 function Assert-ArchiveRecord($Record,$Ticket) {
     if($Record.console -isnot [long] -or $Record.console -le 0 -or $Record.logon -isnot [long] -or
        $Record.logon -le 0 -or $Record.controllerPid -isnot [long] -or $Record.controllerPid -le 0 -or
@@ -74,9 +81,7 @@ function Assert-ArchiveRecord($Record,$Ticket) {
     $state=$Record
     Confirm-LabProgress -Historical
     $null=Get-SandboxItems $Record ($Record.phase -ceq 'finished' -and $Record.state -ceq 'completed')
-    if($Record.phase -ceq 'preparing' -and ($Record.stagedMs -or $Record.inFlight -or $Record.results.Count)){
-        throw 'recordMismatch'
-    }
+    if($Record.phase -ceq 'preparing'){Assert-BeforeCreation $Record}
     if($Ticket -and ($Record.project -cne $Ticket.Project -or $Record.suite -cne $Ticket.Suite -or
        $Record.snapshot -cne $Ticket.Snapshot -or $Record.console -ne $Ticket.Origin -or
        $Record.logon -ne $Ticket.OriginLogon -or $Record.jobs.Count -ne $Ticket.Repeat -or
@@ -166,6 +171,10 @@ function Get-ArchiveEvidence {
         if($result.archivedAt -and ($result.state -cne 'failed' -or $result.reason -cnotin 'previousLogin','previousBoot' -or
            $result.releaseEvidence -cnotin 'verifiedVacant','beforeCreation' -or
            ($result.releaseEvidence -ceq 'verifiedVacant' -and ![object]::Equals($result.stopVerified,$true)))){throw 'recordMismatch'}
+        if($result.archivedAt -and $result.releaseEvidence -ceq 'beforeCreation'){
+            if($hasOwner -or $requested -or $record.phase -cne 'preparing'){throw 'recordMismatch'}
+            Assert-BeforeCreation $result
+        }
     }elseif(!$hasOwner -and ($record.stagedMs -or $requested)){throw 'ownerMissing'}
     [pscustomobject]@{record=$record;owner=$hasOwner;result=$result;requested=$requested}
 }

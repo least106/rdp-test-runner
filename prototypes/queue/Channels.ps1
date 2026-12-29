@@ -140,12 +140,19 @@ function Get-SandboxTicketView($Ticket,$Position) {
     if($Ticket.TraceQtShortcuts){$view.traceQtShortcuts=$true}
     if($Ticket.CancelRequested){$view.cancellationRequested=$true}
     if($Ticket.SandboxApproval){$view.approvalScope='sandboxSnapshot'}
-    if($Ticket.State -ceq 'failed' -and $Ticket.Reason -ceq 'staleBeforeStart'){$view.archived=$true}
     if($Ticket.Requested){$view.routing=Get-RouteView $Ticket}
     if($Ticket.State -in 'completed','failed','cancelled'){
         $view.result="$labBase\$($Ticket.Id)\result.json"
-        if(![IO.File]::Exists($view.result)){
-            if($Ticket.State -eq 'completed' -or $Ticket.Reason -ceq 'sandboxLost'){throw 'Missing sandbox terminal receipt.'}
+        $hasResult=[IO.File]::Exists($view.result)
+        if($Ticket.State -ceq 'failed' -and $Ticket.Reason -ceq 'staleBeforeStart'){
+            if($Ticket.ClaimedAt -or $hasResult){throw 'Unexpected stale ticket evidence.'}
+            $view.archived=$true
+            $view.beforeCreation=$true
+        }
+        if(!$hasResult){
+            if($Ticket.State -eq 'completed' -or $Ticket.Reason -cin 'sandboxLost','previousLogin','previousBoot'){
+                throw 'Missing sandbox terminal receipt.'
+            }
             $view.result=$null
         }else{
             $record=Read-RdpJson (Get-RdpLocalPath $view.result)
@@ -164,10 +171,15 @@ function Get-SandboxTicketView($Ticket,$Position) {
                 $view.interruptedItemId=$record.inFlight.id
                 $view.notStarted=$record.jobs.Count-$record.results.Count-1
             }
-            if($record.archivedAt){
-                if($record.state -cne 'failed' -or $record.reason -cnotin 'previousLogin','previousBoot' -or
+            if($record.archivedAt -or $Ticket.Reason -cin 'previousLogin','previousBoot'){
+                if(!$record.archivedAt -or $record.state -cne 'failed' -or $record.reason -cne $Ticket.Reason -or
+                    $record.reason -cnotin 'previousLogin','previousBoot' -or
                     $record.releaseEvidence -cnotin 'verifiedVacant','beforeCreation' -or
                     ($record.releaseEvidence -eq 'verifiedVacant' -and !$view.stopVerified)){throw 'Invalid archive outcome.'}
+                if($record.releaseEvidence -ceq 'beforeCreation'){
+                    Assert-BeforeCreation $record
+                    $view.beforeCreation=$true
+                }
                 $view.archived=$true
                 $view.archivedAt=$record.archivedAt
                 $view.releaseEvidence=$record.releaseEvidence

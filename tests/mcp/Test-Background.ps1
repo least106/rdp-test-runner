@@ -182,6 +182,40 @@ function Get-LabInstances {}
     }
     Check ((@($plan,$first,$q,$pending,$end,$done,$archived,$waited)|ConvertTo-Json -Depth 10) -notmatch 'mcp-lanes-|S-1-5-|grantId|approvalId|sandboxApproval') 'Private fields returned.'
     'PASS dual-lane schemas, local approval, plan, shared queue, replay, wait, revocation, cancellation and archive'
+    # A different login can archive an unclaimed request or an initial
+    # checkpoint. Neither is a failed guest test. Query both clients by ID.
+    foreach($why in 'previousLogin','previousBoot','staleBeforeStart','sandboxServiceUnavailable'){
+        $head.Sequence++
+        $early=[SandboxLab.Ticket]@{Id=[guid]::NewGuid().ToString('N');Project=$head.Project;Suite=$head.Suite
+            Snapshot=$reg.snapshot;Origin=$head.Origin;OriginLogon=$head.OriginLogon;Repeat=1;Channel='sandbox'
+            Sequence=$head.Sequence;QueuedAt=[datetimeoffset]::UtcNow;State='failed';Reason=$why
+            CancelRequested=($why -ceq 'sandboxServiceUnavailable')}
+        $early.Intent=Get-TicketIntent $early
+        $store.Admit($early)
+        $store.SetHead($early,$true)
+        $stale=$why -ceq 'staleBeforeStart'
+        $preserved=$why -ceq 'sandboxServiceUnavailable'
+        if(!$stale){
+            $record=$outcome.Clone()
+            $record.lab=$early.Id
+            $record.Remove('sandboxApproval')
+            $record.stopVerified=$false
+            $record.reason=$why
+            $record.releaseEvidence='beforeCreation'
+            if($preserved){$record.Remove('archivedAt');$record.Remove('releaseEvidence')}
+            $folder=[IO.Directory]::CreateDirectory("$labBase\$($early.Id)").FullName
+            Write-RdpJson "$folder\result.json" $record
+        }
+        foreach($receipt in @((Call $one rdp_status @{jobId=$early.Id} -Reject),
+                              (Call $two rdp_wait @{jobId=$early.Id;waitSeconds=1} -Reject))){
+            Check ($receipt.id -ceq $early.Id -and $receipt.state -ceq 'environmentFailed' -and
+                $receipt.reason -ceq $why -and $receipt.beforeCreation -and !$receipt.waitExpired -and
+                [bool]$receipt.archived -eq (!$preserved) -and [bool]$receipt.cancellationRequested -eq $preserved -and
+                !$receipt.items.Count -and !$receipt.stopVerified -and
+                ($stale -or $preserved -or $receipt.releaseEvidence -ceq 'beforeCreation')) "Unexpected pre-creation result for $why"
+        }
+    }
+    'PASS pre-creation archives and original preflight failures via status and wait'
     # A live guest disappeared after accepting item two. Preserve item one
     # and distinguish this from a failed assertion or a previous login.
     $lost=[SandboxLab.Ticket]@{Id=[guid]::NewGuid().ToString('N');Project=$head.Project;Suite=$head.Suite
