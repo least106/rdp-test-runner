@@ -90,10 +90,38 @@ function Test-WatchBinding {
     }
 }
 
+function Test-InventoryDeadline {
+    . "$PSScriptRoot\Sandbox.ps1"
+    function Get-LabMs { $clock.now }
+    function Invoke-Wsb($Tokens){
+        if($Tokens[0] -cne 'list'){throw 'Unexpected sandbox mutation.'}
+        $clock.calls++
+        if($clock.calls -eq 1){
+            if($case -eq 'cancel'){[IO.File]::WriteAllText("$root\cancel",'')}
+            if($case -in 'late','timeout'){$clock.now+=10000}
+            if($case -eq 'timeout'){throw [TimeoutException]::new()}
+            if($case -ne 'late'){throw [OperationCanceledException]::new()}
+        }
+        @{WindowsSandboxEnvironments=@()}
+    }
+    $root=[IO.Directory]::CreateDirectory("$temp\inventory").FullName
+    foreach($case in 'retry','late','timeout','cancel'){
+        $clock=@{now=419000L;calls=0}
+        switch($case){
+            retry {Confirm-LabStartSlot}
+            late {Refuse {Confirm-LabStartSlot} 'sandboxPreparationTimeout'}
+            timeout {Refuse {Confirm-LabStartSlot} 'sandboxServiceUnavailable'}
+            cancel {Refuse {Confirm-LabStartSlot} 'Cancelled by caller.'}
+        }
+        Check ($clock.calls -eq (1+[int]($case -eq 'retry'))) "Unexpected list retry in $case."
+    }
+}
+
 . "$PSScriptRoot\Recovery.ps1"
 $temp=[IO.Directory]::CreateTempSubdirectory('sandbox-recovery-').FullName
 try{
     Test-RecordContention
+    Test-InventoryDeadline
     Test-WatchAck
     Test-WatchBinding
     $lab=[IO.Directory]::CreateDirectory("$temp\prototypes\sandbox").FullName

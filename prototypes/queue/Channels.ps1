@@ -144,6 +144,12 @@ function Get-SandboxTicketView($Ticket,$Position) {
     if($Ticket.State -in 'completed','failed','cancelled'){
         $view.result="$labBase\$($Ticket.Id)\result.json"
         $hasResult=[IO.File]::Exists($view.result)
+        if($Ticket.Reason -cin 'sandboxPackageMissing','sandboxPackageUnsupported'){
+            if($Ticket.State -cne 'failed' -or $Ticket.ClaimedAt -or (Test-Path -LiteralPath "$labBase\$($Ticket.Id)")){
+                throw 'Unexpected sandbox package failure evidence.'
+            }
+            $view.beforeCreation=$true
+        }
         if($Ticket.State -ceq 'failed' -and $Ticket.Reason -ceq 'staleBeforeStart'){
             if($Ticket.ClaimedAt -or $hasResult){throw 'Unexpected stale ticket evidence.'}
             $view.archived=$true
@@ -178,6 +184,15 @@ function Get-SandboxTicketView($Ticket,$Position) {
                     ($record.releaseEvidence -eq 'verifiedVacant' -and !$view.stopVerified)){throw 'Invalid archive outcome.'}
                 if($record.releaseEvidence -ceq 'beforeCreation'){
                     Assert-BeforeCreation $record
+                    $view.beforeCreation=$true
+                }elseif($record.beforeCreation){
+                    Assert-BeforeCreation $record -Vacant
+                    $proof=Read-RdpJson (Get-RdpLocalPath "$labBase\$($Ticket.Id)\checkpoint.json")
+                    if(![object]::Equals($record.beforeCreation,$true) -or $proof.phase -cne 'preparing' -or
+                       $proof.lab -cne $Ticket.Id -or $proof.snapshot -cne $Ticket.Snapshot -or
+                       $proof.logon -ne $Ticket.OriginLogon -or $proof.ownerSid -cne $identity.UserSid -or
+                       ($proof.jobs -join ',') -cne ($record.jobs -join ',')){throw 'Missing pre-creation checkpoint.'}
+                    Assert-BeforeCreation $proof
                     $view.beforeCreation=$true
                 }
                 $view.archived=$true

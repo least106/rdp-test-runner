@@ -157,10 +157,14 @@ function Invoke-SandboxPump($pump) {
                         return
                     }
                 }
+                $pendingCheck={
+                    !$store.Find($head.Id).CancelRequested -and
+                        ([datetimeoffset]::UtcNow-$head.QueuedAt) -lt [RdpTest.QueueStore]::Timeout
+                }
                 $busy=Test-Path -LiteralPath "$labBase\owner.json"
                 if(!$busy){
                     $cli=Join-Path (Get-LabPackage).InstallLocation 'wsb.exe'
-                    try{$busy=@(Get-LabInstances).Count -gt 0}
+                    try{$busy=@(Get-LabInstances -CanRetry $pendingCheck).Count -gt 0}
                     catch{
                         # A cancelled list RPC is not a user cancellation. Retry
                         # only this read, without consuming a claim or the FIFO.
@@ -182,7 +186,7 @@ function Invoke-SandboxPump($pump) {
                     continue
                 }
                 $plan=@{Project=$head.Project;Suite=$head.Suite;Snapshot=$head.Snapshot;Repeat=$head.Repeat;LabId=$head.Id
-                    QueueMember=$true;OnPrepared={Confirm-SandboxClaim $head}
+                    QueueMember=$true;OnPrepared={Confirm-SandboxClaim $head};Pending=$pendingCheck
                     BeforeCreate={Reserve-SandboxStart $head -Recheck}}
                 if($head.VcRuntime){$plan.VcRuntime=$head.VcRuntime}
                 if($head.SandboxApproval){$plan.SandboxApproval=$head.SandboxApproval}
@@ -223,7 +227,7 @@ function Reserve-SandboxStart($Ticket,[switch]$Recheck){
     if(!$start){return 'startBusy'}
     try{
         try{
-            $peer=Get-RdpPeer (Get-RdpLaneQueue)
+            $peer=Get-RdpPeer (Get-RdpLaneQueue) -HoldingSandbox:$Recheck
             $budget=Get-LaneBudget $Ticket (Get-HostSample) $peer
         }catch{return 'sampleUnavailable'}
         if(!$budget.allowed){return $budget.reason}

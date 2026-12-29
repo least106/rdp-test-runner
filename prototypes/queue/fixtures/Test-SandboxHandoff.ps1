@@ -7,7 +7,10 @@ $labBase=$sandbox.FullName
 $store=[SandboxLab.LaneStore]::new($labBase,$identity.UserSid)
 function Invoke-RdpLaneCli {throw 'Unexpected RDP request.'}
 function Get-LabPackage {throw 'Unexpected sandbox launch.'}
-function Get-RdpLaneQueue { [pscustomobject]@{count=0;paused=$false;handoffBlocked=$false} }
+function Get-RdpLaneQueue {
+    if($peerQueue){return $peerQueue}
+    [pscustomobject]@{count=0;paused=$false;handoffBlocked=$false}
+}
 function Get-HostSample { [pscustomobject]@{FreeMiB=$script:free;CommitFreeMiB=9999;CpuPercent=0} }
 function Resolve-RdpSuite {throw 'Polling attempted to rehash a deployment.'}
 function New-Head([long]$Sequence,[string]$State,[int]$Repeat=1){
@@ -54,6 +57,22 @@ try{
     }
     $second=New-Head 3 preparing
     Confirm-SandboxClaim $second
+    $update=@{id='1'*32;mode='update';project='rdp-test-runner';suite='update';state='queued'}
+    $peerQueue=@{count=1;items=@($update);paused=$false;handoffBlocked=$false}
+    if((Get-RdpPeer $peerQueue) -eq 'idle'){throw 'New sandbox skipped a queued update.'}
+    if(Reserve-SandboxStart $second -Recheck){throw 'Claim and update waited on each other.'}
+    $script:free=1
+    if((Reserve-SandboxStart $second -Recheck) -cne 'physicalMemory'){throw 'Lost budget while update waited.'}
+    $script:free=9999
+    foreach($field in 'paused','handoffBlocked'){
+        $peerQueue[$field]=$true
+        if((Reserve-SandboxStart $second -Recheck) -cne 'peerBusy'){throw "Ignored $field during upgrade."}
+        $peerQueue[$field]=$false
+    }
+    $peerQueue.count=2
+    $peerQueue.items+=@{id='2'*32;mode='legacy';state='queued'}
+    if((Reserve-SandboxStart $second -Recheck) -cne 'peerBusy'){throw 'Ignored a pending project.'}
+    $peerQueue=$null
     Add-VerifiedReceipt $second
     # Reopen with a second client after the lab wrote its receipt.
     $store=[SandboxLab.LaneStore]::new($labBase,$identity.UserSid)
@@ -210,6 +229,21 @@ try{
         throw 'Persistent package outage drained the FIFO.'
     }
     'PASS long package outage retains all queued tickets, cancellation and FIFO under capped backoff'
+    function Get-AppxPackage {
+        if($scenario -eq 'missing'){return}
+        @{InstallLocation=$labBase;Version='unsupported';Status='Ok';PublisherId='cw5n1h2txyewy'}
+    }
+    foreach($scenario in 'missing','unsupported'){
+        $order.Clear()
+        $batch=@(30..32|ForEach-Object {New-Head $_ queued})
+        Invoke-SandboxPump ($store.TryPump())
+        foreach($job in $batch){
+            $view=Read-ChannelStatus $job.Id
+            if($view.state -cne 'failed' -or !$view.beforeCreation -or $view.claimedAt -or $view.result -or
+               $view.reason -ne "sandboxPackage$scenario" -or $order.Count){throw "Wrong package verdict: $scenario"}
+        }
+    }
+    'PASS unavailable package classified without claims, creation or FIFO blockage'
 }finally{
     if($sandbox.Parent.FullName -eq [IO.Path]::GetTempPath().TrimEnd('\') -and $sandbox.Name.StartsWith('sandbox-handoff-')){
         $sandbox.Delete($true)

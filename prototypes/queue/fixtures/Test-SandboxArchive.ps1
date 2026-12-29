@@ -183,6 +183,24 @@ try{
         try{$null=Read-ChannelStatus $id}catch{$rejected=$true}
         Check $rejected 'An in-flight job was reported as never dispatched.'
     }
+    foreach($hasRequest in $false,$true){
+        New-History
+        if(!$hasRequest){[IO.File]::Delete("$root\requested.json")}
+        foreach($name in 'inFlight','stamp','watchPid','stagedMs'){$r.Remove($name)}
+        $r.phase='preparing'
+        $r.state='preflight'
+        Write-LabRecord checkpoint $r
+        Invoke-SandboxPump ($store.TryPump())
+        $early=Read-ChannelStatus $id
+        Check ($early.archived -and $early.releaseEvidence -ceq 'verifiedVacant' -and
+            $early.beforeCreation -and $early.stopVerified -and !$early.items.Count -and $fixture.reads -eq 2 -and
+            !$store.Pending().Length -and (Test-Path "$root\archived-owner.json")) 'Owner was treated as creation.'
+        $r.phase='creating'
+        Write-LabRecord checkpoint $r
+        $rejected=$false
+        try{$null=Read-ChannelStatus $id}catch{$rejected=$true}
+        Check $rejected 'Creating was treated as preparing.'
+    }
     foreach($contradiction in 'guest','inFlight','stopVerified'){
         New-EarlyResult -Checkpoint
         $r.archivedAt=$r.finished

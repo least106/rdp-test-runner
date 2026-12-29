@@ -8,9 +8,12 @@ function Get-LabPackage([switch]$Optional) {
         $_.Exception.Data['sandboxWait']='sandboxServiceUnavailable'
         throw
     }
-    if($Optional -and !$apps.Count){return}
+    if(!$apps.Count){
+        if($Optional){return}
+        throw 'sandboxPackageMissing'
+    }
     if ($apps.Count -ne 1 -or $apps[0].Version -ne '0.8.114.0' -or $apps[0].Status -ne 'Ok' -or $apps[0].PublisherId -ne 'cw5n1h2txyewy') {
-        throw 'Prototype requires the tested Microsoft Windows Sandbox 0.8.114.0 viewer.'
+        throw 'sandboxPackageUnsupported'
     }
     $apps[0]
 }
@@ -50,10 +53,11 @@ function Invoke-Wsb([string[]]$Arguments,[int]$Timeout=40) {
     }finally{$reads.Dispose();$p.Dispose()}
 }
 
-function Get-LabInstances {
+function Get-LabInstances([scriptblock]$CanRetry) {
     # The server can exit while a read is connecting. Never replay start, stop or guest input.
     try {$all=Invoke-Wsb @('list') 10}
     catch [TimeoutException],[OperationCanceledException] {
+        if($CanRetry -and !(& $CanRetry)){throw}
         $all=Invoke-Wsb @('list') 10
     }
     if ($all.WindowsSandboxEnvironments -isnot [array] -or @($all.WindowsSandboxEnvironments | Where-Object { $_.Id -isnot [string] -or !$_.Id }).Count) {throw 'Unexpected Windows Sandbox list response.'}

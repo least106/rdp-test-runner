@@ -1,5 +1,7 @@
 ﻿# Real FIFO, real compiler and CLI, fake Task Scheduler. No desktop is created.
+param([string]$StablePackage,[string]$CandidateRoot)
 $ErrorActionPreference='Stop'
+if([bool]$StablePackage -ne [bool]$CandidateRoot){throw 'Supply both packages or neither.'}
 $source=& "$PSScriptRoot\..\Get-TestRunner.ps1"
 . "$source\Common.ps1"
 . "$source\Session.ps1"
@@ -15,8 +17,15 @@ $cfg=[pscustomobject]@{version=1;taskName='synthetic';targetSid=$sid;submitterSi
     stateRoot="$lab\state";sharedLockFile="$lab\shared.lock"}
 function Require($test,$message) { if (!$test) { throw $message } }
 $run={
-    param($Installer,$Directory,$Sid,$Seconds)
+    param($Installer,$Directory,$Sid,$Seconds,$Migration)
     $ErrorActionPreference='Stop'
+    if($Migration){
+        # Use the temporary queue's own mutex, never the user's desktop mutex.
+        function Enter-MigrationGate([int]$Milliseconds=50000,[switch]$QueueOnly) {
+            [RdpTest.LifecycleGate]::Acquire([IO.Path]::GetFileName($Directory),$true,$Milliseconds)
+        }
+        Set-Alias -Name Enter-RdpLifecycle -Value Enter-MigrationGate
+    }
     $fixture=[pscustomobject]@{State=3;Enabled=$true;Type=0;WorkingDirectory=$Directory;Definition=$null;Count=1
         Path="$Directory\RdpDesktop.exe";Arguments='--worker "$(Arg0)"'}
     $fixture.Definition=[pscustomobject]@{Actions=$fixture;Settings=@{AllowDemandStart=$true;MultipleInstances=0}
@@ -34,6 +43,7 @@ $run={
 function Start-FixtureUpdate($Path=$source,$Seconds=25) {
     $ps=[PowerShell]::Create()
     $null=$ps.AddScript($run.ToString()).AddArgument("$Path\Update-Runner.ps1").AddArgument($lab).AddArgument($sid).AddArgument($Seconds)
+    $null=$ps.AddArgument([bool]$StablePackage)
     $item=@{ps=$ps;work=$ps.BeginInvoke()}
     $clients.Add($item)
     $item
@@ -84,6 +94,10 @@ try {
     Write-RdpJson "$lab\runner.json" $cfg
     [IO.File]::WriteAllText($cfg.sharedLockFile,'marker')
     $files=@(Get-RdpRunnerFiles)
+    if($StablePackage){
+        & "$PSScriptRoot\Invoke-PreviewMigration.ps1"
+        return
+    }
     foreach ($f in $files) { [IO.File]::Copy("$source\$f","$lab\$f") }
     # Pre-core installs are idle-only. Provision the test binaries there.
     $seed=Receive-Update (Start-FixtureUpdate)

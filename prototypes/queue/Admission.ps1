@@ -24,7 +24,7 @@ function Get-SandboxHead {
     $gate=$store.Admission()
     try{$store.Pending()|Select-Object -First 1}finally{$gate.Dispose()}
 }
-function Get-RdpPeer($Native) {
+function Get-RdpPeer($Native,[switch]$HoldingSandbox) {
     # Only a matching light request from this entry qualifies for concurrency.
     if($Native.handoffBlocked -or $Native.paused){return 'active'}
     if($Native.count -isnot [int] -and $Native.count -isnot [long]){return 'unknown'}
@@ -32,6 +32,18 @@ function Get-RdpPeer($Native) {
     if($Native.count -lt 1 -or !$Native.items){return 'unknown'}
     $item=$Native.items[0]
     if(!$item.id -or ![RdpTest.QueueStore]::ValidId($item.id)){return 'unknown'}
+    # The queued updater must acquire instance.lock. Only the controller
+    # already holding that file may finish its own pre-create check first.
+    if($HoldingSandbox -and $Native.items.Count -eq $Native.count -and
+       [object]::Equals($Native.paused,$false) -and [object]::Equals($Native.handoffBlocked,$false)){
+        $onlyUpdates=$true
+        foreach($turn in $Native.items){
+            if($turn.mode -cne 'update' -or $turn.state -cne 'queued' -or
+               $turn.project -cne 'rdp-test-runner' -or $turn.suite -cne 'update' -or
+               ![RdpTest.QueueStore]::ValidId($turn.id)){$onlyUpdates=$false;break}
+        }
+        if($onlyUpdates){return 'idle'}
+    }
     $gate=$store.Admission()
     try{$known=$store.Find($item.id)}finally{$gate.Dispose()}
     if(!$known -or $known.Channel -ne 'rdp' -or $known.Origin -ne $identity.Session -or

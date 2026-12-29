@@ -43,7 +43,8 @@ approval_mode = "prompt"
 - 从 `0.4.0-preview.4` 起，`environmentFailed` 且 `reason=sandboxLost` 表示沙盒运行中消失，已核实释放。`items` 只含已完成项，`interruptedItemId` 标识已启动但缺少结果的那一项，`notStarted` 是其后未启动的项数。队列会继续执行下一张票，不重放中断的请求。
 
 - `queryTimedOut=true` 说明最后一次查询超时，返回的可能是上次状态。遇到 `sandboxServiceUnavailable`，`queued` 表示仍保留排位，`environmentFailed` 表示创建前重试耗尽，测试没有运行。非控制台调用仍可查询有权读取的 RDP 队列，`sandbox.available=false` 表示无法读取沙盒队列。
-- [旧登录归档](../prototypes/sandbox/README.md#已重启或重新登录)后，先看 `beforeCreation`。从 `0.4.0-preview.5` 起，`staleBeforeStart` 或 `releaseEvidence=beforeCreation` 且确认没有派发时，返回 `environmentFailed` 和 `isError=true`，不计入用例失败。`previousLogin` 和 `previousBoot` 只说明中断背景。`releaseEvidence=verifiedVacant` 表示两次核实实例已不在，已派发的中断任务保留 `testFailed`。已写出的结果按原 ID 读取。
+- `sandboxPackageMissing` 和 `sandboxPackageUnsupported` 分别表示沙盒包缺失和不兼容。若已入队，启动前终止的请求返回 `environmentFailed` 和 `beforeCreation=true`。
+- [旧登录归档](../prototypes/sandbox/README.md#已重启或重新登录)后，`beforeCreation=true` 表示确认尚未发出创建命令，按 `environmentFailed` 处理。`releaseEvidence=verifiedVacant` 表示两次核实实例已不在，也可能与 `beforeCreation=true` 同时出现。`previousLogin` 和 `previousBoot` 只说明中断背景。已派发后中断的任务保留 `testFailed`。
 
 ## 跑一次测试
 

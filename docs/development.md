@@ -49,6 +49,8 @@ CLI 在返回队列视图或未完成任务状态时计算估算。先在锁内�
 
 在仓库根目录使用普通权限的 64 位 PowerShell 7.6+（7.x）。每组使用独立进程，默认同时运行两组，用 `-Parallelism` 设置 1 到 6 组。失败不自动重试，每次运行的日志和 `summary.json` 位于 `.deps/offline/<ID>/`。
 
+验证跨版本升级时，准备 [v0.3.22 的原始 ZIP](https://github.com/least106/windows-background-ui-runner/releases/tag/v0.3.22) 和当前检出构建的预览包。将 `$stableZip` 指向旧包，`$kit` 指向解压后的 `rdp-test-runner` 目录，运行 `.\tests\install\Test-QueuedUpgrade.ps1 -StablePackage $stableZip -CandidateRoot "$kit\scripts\runner"`。脚本核对旧包摘要和候选源码，在临时目录编译原版，用文件占用触发回滚，再验证升级和重复安装。计划任务使用替身，队列和锁与日常安装隔离。
+
 ~~~powershell
 .\tests\Invoke-OfflineTests.ps1 -List
 .\tests\Invoke-OfflineTests.ps1

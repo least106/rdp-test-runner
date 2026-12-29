@@ -57,10 +57,11 @@ function Get-ArchiveServerStamp {
 }
 
 # Never infer absence of a guest dispatch from the login change alone.
-function Assert-BeforeCreation($Record) {
-    if($Record.stagedMs -or $Record.createdMs -or $Record.guest -or $Record.stopIssued -or
+function Assert-BeforeCreation($Record,[switch]$Vacant) {
+    if($null -ne $Record.stagedMs -or $null -ne $Record.createdMs -or $Record.guest -or $Record.stopIssued -or
+       $null -ne $Record.readyMs -or $Record.viewerDesktop -or $Record.startReleased -or
        $Record.inFlight -or $Record.results -isnot [array] -or $Record.results.Count -or
-       ![object]::Equals($Record.stopVerified,$false)){throw 'recordMismatch'}
+       ![object]::Equals($Record.stopVerified,[bool]$Vacant)){throw 'recordMismatch'}
 }
 
 function Assert-ArchiveRecord($Record,$Ticket) {
@@ -174,6 +175,10 @@ function Get-ArchiveEvidence {
         if($result.archivedAt -and $result.releaseEvidence -ceq 'beforeCreation'){
             if($hasOwner -or $requested -or $record.phase -cne 'preparing'){throw 'recordMismatch'}
             Assert-BeforeCreation $result
+        }elseif($result.beforeCreation){
+            if(!$result.archivedAt -or $record.phase -cne 'preparing' -or
+                ![object]::Equals($result.beforeCreation,$true)){throw 'recordMismatch'}
+            Assert-BeforeCreation $result -Vacant
         }
     }elseif(!$hasOwner -and ($record.stagedMs -or $requested)){throw 'ownerMissing'}
     [pscustomobject]@{record=$record;owner=$hasOwner;result=$result;requested=$requested}
@@ -262,6 +267,9 @@ function Invoke-SandboxArchive([string]$Id,[switch]$Commit) {
             $done=$evidence.result
             if(!$done){
                 $done=$state
+                # owner/requested are written before the creating checkpoint.
+                # A verified release does not imply that creation was sent.
+                if($done.phase -ceq 'preparing'){$done.beforeCreation=$true}
                 $done.state='failed'
                 $done.reason=$answer.reason
                 $done.phase='finished'

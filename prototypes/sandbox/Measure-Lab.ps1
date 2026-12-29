@@ -147,7 +147,8 @@ $self=[Diagnostics.Process]::GetCurrentProcess()
 $meterCpu=($self.TotalProcessorTime-$cpuStart).TotalSeconds/$timer.Elapsed.TotalSeconds*100/$cores
 $meterPeak=[math]::Round($self.PeakWorkingSet64/1MB,1)
 $self.Dispose()
-$rows|Export-Csv -LiteralPath "$dir\meter.csv" -NoTypeInformation -NoClobber
+. "$PSScriptRoot\Export-LabMeter.ps1"
+Export-LabMeter $rows "$dir\meter.csv"
 $phases=foreach ($phase in $rows | Group-Object phase -CaseSensitive | Sort-Object {$_.Group[0].utc}) {
     $summary=[ordered]@{phase=$phase.Name;samples=$phase.Count}
     foreach ($name in $rows[0].PSObject.Properties.Name) {

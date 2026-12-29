@@ -91,8 +91,9 @@ Import-Csv -LiteralPath $csv | ForEach-Object {
         $fields='ViewerCount','VmmemCount','WatcherCount','ServerCount'
     }else{return}
     foreach($column in $fields){
-        $value=[double]::Parse($_.$column,[cultureinfo]::InvariantCulture)
-        if(![double]::IsFinite($value) -or $value -lt 0){throw "Invalid $column."}
+        $value=0.0
+        if(![double]::TryParse($_.$column,[Globalization.NumberStyles]::Float,[cultureinfo]::InvariantCulture,[ref]$value) -or
+            ![double]::IsFinite($value) -or $value -lt 0){throw "Invalid $column."}
         if(!$prefix -and $column -eq 'viewerCount' -and $value -gt 0){$row.viewerSamples++}
         $key=$prefix+$column
         $row[$key]=[math]::Max([double]$row[$key],$value)

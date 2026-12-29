@@ -14,6 +14,7 @@ param(
     [Parameter(ParameterSetName='Run')][switch]$QueueMember,
     [Parameter(ParameterSetName='Run')][ValidatePattern('\A[a-f0-9]{32}\z')][string]$SandboxApproval,
     [Parameter(ParameterSetName='Run')][scriptblock]$OnPrepared,
+    [Parameter(ParameterSetName='Run')][scriptblock]$Pending,
     [Parameter(ParameterSetName='Run')][scriptblock]$BeforeCreate,
     [Parameter(Mandatory,ParameterSetName='Recovery')][switch]$Recover,
     [Parameter(ParameterSetName='Recovery')][switch]$ConfirmNoInstance,
@@ -246,7 +247,7 @@ try{
         if(Test-Path -LiteralPath "$base\owner.json"){throw 'Unresolved sandbox owner. Check the original ID.'}
         # Leave no directory on a retryable queue wait. Once the directory
         # exists, persist its binding before any further system query.
-        if($QueueMember){Confirm-LabStartSlot -BeforeClaim}
+        if($QueueMember){Confirm-LabStartSlot -BeforeClaim -Pending $Pending}
         $root=if($QueueMember){Initialize-LabRoot $base $LabId}else{Assert-StandaloneSlot}
         Save-LabCheckpoint
         $canFinalize=$true

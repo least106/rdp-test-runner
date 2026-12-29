@@ -136,7 +136,7 @@ function Save-LabCheckpoint { Write-LabRecord checkpoint $state }
 
 # Only the list operation is retryable. Before a queued claim the pump
 # still owns the wait. Afterwards this controller must retain the claim.
-function Confirm-LabStartSlot([switch]$BeforeClaim,[scriptblock]$CheckBudget) {
+function Confirm-LabStartSlot([switch]$BeforeClaim,[scriptblock]$CheckBudget,[scriptblock]$Pending) {
     $deadline=[math]::Min(420000L,(Get-LabMs)+60000L)
     $delay=2
     $reason='sandboxServiceUnavailable'
@@ -145,7 +145,10 @@ function Confirm-LabStartSlot([switch]$BeforeClaim,[scriptblock]$CheckBudget) {
         if((Get-LabMs) -ge $deadline){throw $reason}
         $available=$false
         try{
-            $busy=@(Get-LabInstances).Count -gt 0
+            $busy=@(Get-LabInstances -CanRetry {
+                (!$Pending -or (& $Pending)) -and ($BeforeClaim -or ![IO.File]::Exists("$root\cancel")) -and
+                    (Get-LabMs) -lt $deadline
+            }).Count -gt 0
             $available=$true
         }
         catch{
@@ -156,7 +159,10 @@ function Confirm-LabStartSlot([switch]$BeforeClaim,[scriptblock]$CheckBudget) {
             }
         }
         if(!$BeforeClaim -and [IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
-        if((Get-LabMs) -ge $deadline){throw 'sandboxServiceUnavailable'}
+        if((Get-LabMs) -ge $deadline){
+            if($available){throw 'sandboxPreparationTimeout'}
+            throw 'sandboxServiceUnavailable'
+        }
         if($available -and $busy){
             $failure=[InvalidOperationException]::new('sandboxOccupied')
             if($BeforeClaim){$failure.Data['sandboxWait']='sandboxOccupied'}

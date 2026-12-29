@@ -11,9 +11,9 @@ $kit = .\Install-Skill.ps1 -SkillsDirectory (Join-Path $env:TEMP ([guid]::NewGui
 Set-Location -LiteralPath $kit
 ~~~
 
-For an existing deployment, [upgrade](#upgrade) from this directory, then update the Skill from the same kit. For a new PC, follow the provisioning steps below. Reconnect MCP and check for `rdp_plan`. The server identifies itself as `0.4.0-preview.7` and retains host assemblies at `0.3.22.0`. RDP works without Windows Sandbox. Offline runs require the tested Microsoft Windows Sandbox package 0.8.114.0 and a [separate snapshot grant](mcp.en.md#two-lane-preview).
+For an existing deployment, [upgrade](#upgrade) from this directory, then update the Skill from the same kit. For a new PC, follow the provisioning steps below. Reconnect MCP and check for `rdp_plan`. The server identifies itself as `0.4.0-preview.8` and retains host assemblies at `0.3.22.0`. RDP works without Windows Sandbox. Offline runs require the tested Microsoft Windows Sandbox package 0.8.114.0 and a [separate snapshot grant](mcp.en.md#two-lane-preview).
 
-In `preview.6`, sandbox runs could fail after the recovery watcher attached and before instance creation. Upgrade to `preview.7` first. Check the original ID for a terminal result and `beforeCreation` before submitting a new request. The original result is preserved.
+Queue a direct upgrade from `v0.3.22` or an earlier preview. The updater waits for the active sandbox to release and leaves manual RDP sessions connected. This build includes the fix for watcher binding in `preview.6`. Upgrading preserves old results without replaying jobs. Check the original ID before submitting a new request.
 
 ## Requirements
 
@@ -123,7 +123,7 @@ Keep the updater open. It waits up to 7200 seconds. Use `-QueueTimeoutSeconds` f
 
 The terminal prints the update ID. See `state\updates\<ID>\result.json` for the result, `backup` for previous files and `backup.json` for hashes. A fresh process checks the installed CLI and core offline. When both sources and assembly versions match, only the checks run. The default upgrade preserves your scheduled task, registrations, approvals and results.
 
-After `updated` or `unchanged` with `selfCheck=true`, back up your old Skill outside the skills directory, replace it with the extracted folder and open a new chat. `rolledBack` means the original files were restored. On `rollbackFailed`, preserve the backup and pause, then inspect `failedFiles`. After a forced interruption or power loss, check the receipt and backup before proceeding.
+After `updated` or `unchanged` with `selfCheck=true`, back up your old Skill outside the skills directory, replace it with the extracted folder and reconnect MCP. On `rolledBack`, the updater restored the original files and removed newly added files. Keep the old Skill, check that `& "$runner\rdp-test.ps1" selfcheck` returns `verified`, and resolve the cause before queuing another upgrade. On `rollbackFailed`, preserve the backup and pause, then inspect `failedFiles`. After a forced interruption or power loss, check the receipt and backup before proceeding.
 
 ## Provision a worker once per machine
 

@@ -73,7 +73,8 @@ $route = @('-Channel','Auto','-Portable','-Load','light','-VcRuntime',$crt)
 | 沙盒 preparing | 已预留资源，尚未允许创建实例。调度中断后重新唤醒队列，以失败归档未领取的请求。 |
 | 沙盒 running | 已绑定监视器并领取。监视器在结果写入后继续等待，直到原票归档且下一项接手或队列为空。 |
 | 沙盒 sandboxLost | 已收到启动回执，尚未收到结果时实例消失。两次确认空闲并核实原查看器已退出后，以环境失败交接。已完成的项保留，中断项和未启动的项不重发。 |
-| 沙盒 sandboxServiceUnavailable | 领取前，应用包查询报错或实例列表不可读时保留排位，沿用队列时限，间隔从 2 秒逐步增加到 20 秒。已确认未安装或版本不匹配仍会拒绝。 |
+| 沙盒 sandboxServiceUnavailable | 领取前，应用包查询报错或实例列表不可读时保留排位，沿用队列时限，间隔从 2 秒逐步增加到 20 秒。 |
+| 沙盒 sandboxPackageMissing / sandboxPackageUnsupported | 已核实包缺失或不兼容，按启动前环境失败结束。修复环境后另行提交。 |
 | 沙盒已领取、尚未创建 | 实例列表和预算复查共用 60 秒窗口，也受原任务总时限约束。等待中每秒检查取消。时限到达后不再发起新一轮检查，已有查询返回后按环境失败收尾，保留阻塞原因，不重新领取。 |
 | 沙盒 archived | 旧登录结束。未启动的 `staleBeforeStart` 和有 `beforeCreation` 证据的归档返回 `environmentFailed`。已派发后中断的任务保留 `testFailed`。归档锁被占用时，未领取的原票和取消标记保留，下一次唤醒先核对既有回执。 |
 | RDP notSubmitted | 已预登记，尚未进入提交阶段。仅原控制台登录、预登记未满两小时且 `canResume=true` 的受管单项可用原 ID 调用 Resume，复核快照、授权和预算。外部连接须用新 ID 重新取得独立决定。 |

@@ -39,9 +39,22 @@ try{
         [pscustomobject]$data
     }
     $csv=Join-Path $root.FullName 'meter.csv'
-    $samples|Export-Csv -LiteralPath $csv
+    . "$PSScriptRoot\..\Export-LabMeter.ps1"
     $opts=@{Directory=$root.FullName;MeterDirectory=$root.FullName;LabId=$runs.lab;Snapshot='c'*64;Repeat=1}
-    $read=@(& $reader @opts)
+    $culture=[cultureinfo]::CurrentCulture
+    try{
+        foreach($name in 'de-DE','fr-FR','zh-CN'){
+            [cultureinfo]::CurrentCulture=[cultureinfo]::GetCultureInfo($name)
+            [IO.File]::Delete($csv)
+            Export-LabMeter $samples $csv
+            $read=@(& $reader @opts)
+            if($read[0].viewerPrivateMiB -ne 1.5 -or $read[1].vmmemMiB -ne 2.5){throw "Invalid units in $name"}
+        }
+    }finally{[cultureinfo]::CurrentCulture=$culture}
+    [IO.File]::WriteAllText($csv,[IO.File]::ReadAllText($csv).Replace('"1.5"','"1,5"'))
+    Check-Rejected 'Invalid viewerPrivateMiB'
+    [IO.File]::Delete($csv)
+    Export-LabMeter $samples $csv
     if($read.Count -ne 2 -or $read[0].viewerHandles -ne 5 -or $read[1].watcherHandles -ne 26 -or
        $read[0].samples -ne 2 -or $read[1].samples -ne 1 -or $read[1].vmmemPrivateMiB -ne 1.5){throw 'Wrong window.'}
     if($read[0].drainSamples -ne 0 -or $null -ne $read[0].drainVmmemCount -or $read[1].drainSamples -ne 2 -or
@@ -56,7 +69,8 @@ try{
     Check-Rejected 'inputRemoved'
     $runs[1].inputRemoved=$true
     Write-Run $runs[1]
-    $samples[0..2]|Export-Csv -LiteralPath $csv
+    [IO.File]::Delete($csv)
+    Export-LabMeter $samples[0..2] $csv
     Check-Rejected 'Missing live viewer'
     $runs[1].results=$runs[0].results
     $runs[1].jobs=$runs[0].jobs

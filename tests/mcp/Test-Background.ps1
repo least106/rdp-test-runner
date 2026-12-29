@@ -184,7 +184,11 @@ function Get-LabInstances {}
     'PASS dual-lane schemas, local approval, plan, shared queue, replay, wait, revocation, cancellation and archive'
     # A different login can archive an unclaimed request or an initial
     # checkpoint. Neither is a failed guest test. Query both clients by ID.
-    foreach($why in 'previousLogin','previousBoot','staleBeforeStart','sandboxServiceUnavailable'){
+    foreach($case in 'previousLogin','previousBoot','staleBeforeStart','sandboxServiceUnavailable',
+                      'sandboxPackageMissing','sandboxPackageUnsupported','reserved'){
+        $reserved=$case -ceq 'reserved'
+        $why=if($reserved){'previousLogin'}else{$case}
+        $packageFailed=$why -clike 'sandboxPackage*'
         $head.Sequence++
         $early=[SandboxLab.Ticket]@{Id=[guid]::NewGuid().ToString('N');Project=$head.Project;Suite=$head.Suite
             Snapshot=$reg.snapshot;Origin=$head.Origin;OriginLogon=$head.OriginLogon;Repeat=1;Channel='sandbox'
@@ -195,7 +199,7 @@ function Get-LabInstances {}
         $store.SetHead($early,$true)
         $stale=$why -ceq 'staleBeforeStart'
         $preserved=$why -ceq 'sandboxServiceUnavailable'
-        if(!$stale){
+        if(!$stale -and !$packageFailed){
             $record=$outcome.Clone()
             $record.lab=$early.Id
             $record.Remove('sandboxApproval')
@@ -204,15 +208,24 @@ function Get-LabInstances {}
             $record.releaseEvidence='beforeCreation'
             if($preserved){$record.Remove('archivedAt');$record.Remove('releaseEvidence')}
             $folder=[IO.Directory]::CreateDirectory("$labBase\$($early.Id)").FullName
+            if($reserved){
+                $proof=$record.Clone()
+                $proof.phase='preparing'
+                Write-RdpJson "$folder\checkpoint.json" $proof
+                $record.beforeCreation=$true
+                $record.releaseEvidence='verifiedVacant'
+                $record.stopVerified=$true
+            }
             Write-RdpJson "$folder\result.json" $record
         }
         foreach($receipt in @((Call $one rdp_status @{jobId=$early.Id} -Reject),
                               (Call $two rdp_wait @{jobId=$early.Id;waitSeconds=1} -Reject))){
             Check ($receipt.id -ceq $early.Id -and $receipt.state -ceq 'environmentFailed' -and
                 $receipt.reason -ceq $why -and $receipt.beforeCreation -and !$receipt.waitExpired -and
-                [bool]$receipt.archived -eq (!$preserved) -and [bool]$receipt.cancellationRequested -eq $preserved -and
-                !$receipt.items.Count -and !$receipt.stopVerified -and
-                ($stale -or $preserved -or $receipt.releaseEvidence -ceq 'beforeCreation')) "Unexpected pre-creation result for $why"
+                [bool]$receipt.archived -eq (!$preserved -and !$packageFailed) -and [bool]$receipt.cancellationRequested -eq $preserved -and
+                !$receipt.items.Count -and [bool]$receipt.stopVerified -eq $reserved -and
+                ($stale -or $preserved -or $packageFailed -or
+                 $receipt.releaseEvidence -ceq $(if($reserved){'verifiedVacant'}else{'beforeCreation'}))) "Unexpected pre-creation result for $case"
         }
     }
     'PASS pre-creation archives and original preflight failures via status and wait'

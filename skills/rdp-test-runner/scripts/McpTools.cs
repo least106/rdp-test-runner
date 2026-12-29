@@ -873,6 +873,12 @@ internal sealed class McpTools(string shell, string entry, string root)
             or "previousLogin" or "previousBoot" or "staleBeforeStart" or "loginUnverified" or "originalLoginPresent"
             or "controllerActive" or "ownerMissing" or "ownerMismatch" or "instancePresent" or "otherInstance"
             or "clientActive" or "serverBusy" or "changedDuringCheck" or "evidenceUnverified") result["reason"]=Text(obj["reason"]);
+        if (Text(obj["reason"]) is "sandboxPackageMissing" or "sandboxPackageUnsupported") {
+            if (Text(obj["state"])!="environmentFailed" || result["beforeCreation"]==null ||
+                obj["claimedAt"]!=null || obj["items"]!=null || obj["stopVerified"]!=null ||
+                obj["archived"]!=null || obj["releaseEvidence"]!=null) throw new InvalidDataException();
+            result["reason"]=Text(obj["reason"]);
+        }
         if(obj["archived"]?.GetValueKind()==JsonValueKind.True) {
             var before=result["beforeCreation"]!=null;
             var stopped=obj["stopVerified"]?.GetValueKind();
@@ -882,7 +888,8 @@ internal sealed class McpTools(string shell, string entry, string root)
                     obj["releaseEvidence"]==null && stopped==null,
                 ("previousLogin" or "previousBoot", "beforeCreation") => before &&
                     stopped==JsonValueKind.False && obj["items"] is JsonArray { Count: 0 },
-                ("previousLogin" or "previousBoot", "verifiedVacant") => !before && stopped==JsonValueKind.True,
+                ("previousLogin" or "previousBoot", "verifiedVacant") => stopped==JsonValueKind.True &&
+                    (!before || obj["items"] is JsonArray { Count: 0 }),
                 _ => false
             };
             if (!valid || Text(obj["state"])!=(before ? "environmentFailed" : "testFailed")) throw new InvalidDataException();

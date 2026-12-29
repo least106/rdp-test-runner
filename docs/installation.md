@@ -11,9 +11,9 @@ $kit = .\Install-Skill.ps1 -SkillsDirectory (Join-Path $env:TEMP ([guid]::NewGui
 Set-Location -LiteralPath $kit
 ~~~
 
-已有执行器时从此目录执行[升级](#升级)，成功后用同一包更新 Skill。新机按下文初始化。重新连接 MCP 后应可发现 `rdp_plan`。预览服务标识为 `0.4.0-preview.7`，复用 `0.3.22.0` 的宿主程序集。原 RDP 用法无需开启沙盒。要运行断网沙盒，请先核对[所需组件和快照授权](../skills/rdp-test-runner/references/setup.md#断网沙盒)。
+已有执行器时从此目录执行[升级](#升级)，成功后用同一包更新 Skill。新机按下文初始化。重新连接 MCP 后应可发现 `rdp_plan`。预览服务标识为 `0.4.0-preview.8`，复用 `0.3.22.0` 的宿主程序集。原 RDP 用法无需开启沙盒。要运行断网沙盒，请先核对[所需组件和快照授权](../skills/rdp-test-runner/references/setup.md#断网沙盒)。
 
-使用 `preview.6` 时，沙盒可能在绑定恢复监视器后、创建实例前失败。请先升级到 `preview.7`。旧请求保留原结果，核对原 ID 的终态和 `beforeCreation` 后，如需重新测试，请提交新的请求。
+可从 `v0.3.22` 或旧预览版直接排队升级，无需逐版安装。升级会等待已占用的沙盒释放，保留手动 RDP 连接。`preview.6` 的监视器绑定问题已修复。升级不重放旧任务，先查原 ID 再决定是否重新提交。
 
 ## 运行环境
 
@@ -156,7 +156,7 @@ foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManage
 
 更新 ID 和本地路径会写到终端。`state\updates\<ID>\result.json` 记录结果，`backup` 目录保存替换前的程序文件，`backup.json` 记录原始哈希。更新不改写项目、授权、测试结果或登录配置。新进程会加载执行器完成离线自检，无需连接 RDP。源码和程序集版本均匹配时只自检。
 
-确认 `updated` 或 `unchanged` 且 `selfCheck=true` 后，将旧 Skill 备份到技能目录之外，再把新版放到原位置，启动新对话。`rolledBack` 表示已恢复原文件。若显示 `rollbackFailed`，保留备份与暂停状态，核对 `failedFiles` 后再处理。进程被强制终止或断电时请先检查回执和备份。
+确认 `updated` 或 `unchanged` 且 `selfCheck=true` 后，将旧 Skill 备份到技能目录之外，再把新版放到原位置，重新连接 MCP。`rolledBack` 表示已恢复原文件并撤回新增文件。此时保留旧 Skill，执行 `& "$runner\rdp-test.ps1" selfcheck`，确认 `verified` 并解决占用等原因后再正常排队。若显示 `rollbackFailed`，保留备份与暂停状态，核对 `failedFiles` 后再处理。进程被强制终止或断电时请先检查回执和备份。
 
 ### 无控制台执行器
 
