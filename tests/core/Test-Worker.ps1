@@ -155,6 +155,7 @@ exit 0
         Require ($r.reason -eq 'interactiveRequired' -and !$r.processExitCode) 'Interactive suite admitted.'
     }
     Check 'external jobs require an exact limited same-account logon before a child starts' {
+        $interactiveFixture=$true
         $external=@{interactive=$true; managed=$false; requireAutoApproval=$false; externalLogon='134407170000000001'; externalRegistration=('e'*32)}
         function Get-RdpLogonTime([int]$Session) {
             Require ($Session -eq $workerSession) 'Wrong synthetic session.'
@@ -197,6 +198,7 @@ exit 0
             $r.interactive -and !$r.autoApproved -and !$r.managed) 'External logon binding lost.'
     }
     Check 'external logon replacement during a run stops the test child' {
+        $interactiveFixture=$true
         $fixtureState='hang'
         function Get-RdpVisibleApps {}
         function Get-RdpLogonTime {
@@ -207,6 +209,41 @@ exit 0
         $r=Run-Submitted 'environmentFailed'
         Require ($r.reason -ceq 'externalSessionChanged' -and $r.activity.rootTerminationRequested -and
             $r.processExitCode -eq 1) 'The worker continued after a logon change.'
+    }
+    Check 'external script review is required, rechecked before spawn and never becomes automatic' {
+        $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $config=[pscustomobject]@{stateRoot=$root;submitterSids=@($sid);targetSid=$sid;snapshotRoot="$root\snapshots"}
+        $reg='e'*32
+        $dir="$root\snapshots\$reg"
+        [void][IO.Directory]::CreateDirectory($dir)
+        [void][IO.Directory]::CreateDirectory("$root\inbox\$sid")
+        [IO.File]::WriteAllText("$dir\sample.ps1",'if ($env:PSExecutionPolicyPreference -or [Environment]::GetCommandLineArgs() -contains "-ExecutionPolicy") {exit 23}')
+        [IO.File]::WriteAllText("$root\dep",'original')
+        function Get-RdpVisibleApps {}
+        function Get-RdpLogonTime {
+            if ($drift -and [IO.File]::Exists("$root\jobs\$script:job\started.json")) { [IO.File]::WriteAllText("$root\dep",'changed') }
+            123L
+        }
+        function Resolve-RdpSuite {
+            [pscustomobject]@{Executable=(Get-RdpPowerShell);WorkingDirectory=$dir;TimeoutSeconds=15;Environment=@{}
+                Arguments=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',"$dir\sample.ps1")
+                IsScript=$true;RequiresAdministrator=$false;RequiresInteraction=$false;AllowCurrent=$false;DesktopProbe=$false
+                RegistrationId=$reg;SnapshotRoot=$dir;ManifestName='desktop-tests.json';Snapshot='a'*64;Artifacts=@()}
+        }
+        $external=@{interactive=$true;managed=$false;requireAutoApproval=$false;externalLogon='123';externalRegistration=$reg;snapshot='a'*64}
+        New-Submission $external
+        $r=Run-Submitted 'environmentFailed'
+        Require ($r.reason -ceq 'scriptReviewChanged' -and ![IO.File]::Exists("$root\jobs\$script:job\started.json")) 'Missing review accepted.'
+        $review=Get-RdpScriptReview $config sample smoke $sid (Resolve-RdpSuite) @("$root\dep")
+        $external.externalScriptReview=@{reviewHash=$review.reviewHash;dependencies=@("$root\dep")}
+        New-Submission $external
+        $r=Run-Submitted 'passed'
+        Require ($r.scriptReviewed -and !$r.autoApproved -and !$r.approvalId -and !$r.managed) 'External review became automatic.'
+        $drift=$true
+        New-Submission $external
+        $r=Run-Submitted 'environmentFailed'
+        Require ($r.reason -ceq 'scriptReviewChanged' -and [IO.File]::Exists("$root\jobs\$script:job\started.json") -and
+            ![IO.File]::Exists("$root\jobs\$script:job\stdout.txt")) 'Changed dependency reached the script.'
     }
     Check 'native launch codes and application exit codes use different classifications' {
         $expected = @{740='elevationRequired';1223='userCancelled';5='accessDenied';193='invalidExecutable';2='launchFailed'}

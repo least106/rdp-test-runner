@@ -525,6 +525,84 @@ function Get-SandboxPeer {'idle'}
         $bound.startCapacity.requiredMiB -eq 4096 -and $bound.startCapacity.freeMiB -eq 6144 -and
         @([IO.File]::ReadAllLines("$lab\dispatch.log")|Where-Object {$_ -eq $routed}).Count -eq 1) 'Routed native lease lost the receipt or dispatched twice.'
     'PASS routed external handoff, native capacity and single-use dispatch across clients'
+
+    $source="$lab\script source"
+    [void][IO.Directory]::CreateDirectory($source)
+    [IO.File]::WriteAllText("$source\Check.ps1",'throw "Do not execute during review"')
+    [IO.File]::WriteAllText("$source\Admin.ps1","#requires -RunAsAdministrator")
+    $definition=@{executable='Check.ps1';workingDirectory='.';arguments=@('fixed');timeoutSeconds=10}
+    Write-RdpJson "$source\desktop-tests.json" @{version=1;project='scripts';suites=@{
+        ordinary=$definition;admin=@{executable='Admin.ps1';timeoutSeconds=10;workingDirectory='.'}
+        interactive=($definition+@{requiresInteraction=$true})
+    }}
+    $scripts=& "$lab\Register-Project.ps1" -Manifest "$source\desktop-tests.json" -Submitter $sid | ConvertFrom-Json
+    foreach ($case in @(
+        @{suite='ordinary';session=3;review=$true},@{suite='interactive';session=3;review=$false},
+        @{suite='ordinary';session=1;reason='externalSessionUnavailable'},@{suite='admin';session=3;reason='unsupportedSuite'}
+    )) {
+        $target=@{project='scripts';suite=$case.suite;sessionId=$case.session}
+        $pf=Invoke-McpTestTool $one rdp_preflight $target
+        $plan=Invoke-McpTestTool $two rdp_plan ($target+@{channel='rdp';snapshot=$scripts.snapshot})
+        $p=$plan.structuredContent
+        if ($case.reason) {
+            Assert-McpQueue ($plan.isError -and $pf.isError -and $p.state -ceq 'blocked' -and !$p.budget -and
+                $p.reason -ceq $case.reason -and $pf.structuredContent.reason -ceq $case.reason) "Plan mismatch: $($case.reason)"
+        } else {
+            Assert-McpQueue (!$plan.isError -and !$pf.isError -and $p.state -ceq 'planned' -and $p.requiresExternalDecision -and
+                !$p.admitted -and $p.context.RdpAvailable -and $p.context.externalSession -eq 3 -and $p.budget.allowed -and
+                $pf.structuredContent.authorizationRequired -and $pf.structuredContent.scriptReviewRequired -eq $case.review -and
+                $p.scriptReviewRequired -eq $case.review) "Plan and preflight disagree: $($p|ConvertTo-Json -Compress)"
+        }
+    }
+    $dep="$lab\local dependency"
+    [IO.File]::WriteAllText($dep,'reviewed')
+    $scope=@{Project='scripts';Suite='ordinary';Snapshot=$scripts.snapshot}
+    $details=& "$lab\Set-AutoApproval.ps1" -Action ReviewScript @scope -ScriptDependency $dep | ConvertFrom-Json
+    $key=[guid]::NewGuid().ToString('N')
+    $local=@('-NoProfile','-NonInteractive','-File',$entry,'-InstallRoot',$lab,'-Action','authorizeExternal',
+        '-Project','scripts','-Suite','ordinary','-Snapshot',$scripts.snapshot,'-SessionId','3','-RequestId',$key)
+    $review=@('-ScriptReview',$details.reviewHash,'-ScriptDependency',$dep)
+    foreach ($attempt in @($local,($local+@('-ScriptReview',$details.reviewHash)),($local+$review+@('-CleanupDescription','Stop app')))) {
+        $null=& "$PSHOME\pwsh.exe" @attempt 2>&1
+        Assert-McpQueue ($LASTEXITCODE -ne 0 -and !(Test-Path "$lab\registry\external.$key.*")) 'Accepted an incomplete or extended script decision.'
+    }
+    $issued=& "$PSHOME\pwsh.exe" @local @review | ConvertFrom-Json
+    Assert-McpQueue ($LASTEXITCODE -eq 0 -and $issued.scriptReviewed -and $issued.canSubmit) 'Exact script review rejected.'
+    $request=@{project='scripts';suite='ordinary';snapshot=$scripts.snapshot;sessionId=3;channel='rdp';requestId=$key}
+    [IO.File]::WriteAllText($dep,'changed')
+    $preview=(Invoke-McpTestTool $one rdp_preview @{jobId=$key}).structuredContent
+    $refused=Invoke-McpTestTool $two rdp_submit_external $request
+    Assert-McpQueue ($preview.phase -ceq 'changed' -and !$preview.canSubmit -and $refused.isError -and
+        ![IO.File]::Exists("$inbox\$key.json")) 'Stale dependency dispatched.'
+    [IO.File]::WriteAllText($dep,'reviewed')
+    $preview=(Invoke-McpTestTool $two rdp_preview @{jobId=$key}).structuredContent
+    Assert-McpQueue ($preview.scriptReviewed -and $preview.canSubmit -and !$preview.cleanupApps -and
+        ($preview|ConvertTo-Json -Compress) -notmatch 'reviewHash|dependencies|local dependency') 'Unsafe script preview.'
+    $sent=Invoke-McpTestTool $two rdp_submit_external $request
+    $again=Invoke-McpTestTool $one rdp_submit_external $request
+    $bound=Read-RdpJson "$inbox\$key.json"
+    $inspect=(Invoke-McpTestTool $two rdp_inspect @{project='scripts';suite='ordinary'}).structuredContent
+    Assert-McpQueue (!$sent.isError -and !$again.isError -and $bound.externalScriptReview.reviewHash -ceq $details.reviewHash -and
+        !$bound.requireAutoApproval -and !$bound.approvalId -and !$bound.managed -and !$inspect.autoApproval.approved -and
+        $inspect.autoApproval.reason -ceq 'unverifiedPermissions' -and
+        @([IO.File]::ReadAllLines("$lab\dispatch.log")|Where-Object {$_ -eq $key}).Count -eq 1) 'Replay, missing binding or implicit grant.'
+    'PASS matching external plans, local script review, dependency drift and exactly one limited external dispatch'
+    # Consumption is final even if the dependency changes before the FIFO reaches this request.
+    $lock=[IO.File]::Open("$lab\external.lock",'Open','ReadWrite','None')
+    $key=[guid]::NewGuid().ToString('N')
+    $request.requestId=$key
+    $local[-1]=$key
+    $issued=& "$PSHOME\pwsh.exe" @local @review | ConvertFrom-Json
+    $waiting=Invoke-McpTestTool $one rdp_submit_external $request
+    Assert-McpQueue ($issued.canSubmit -and $waiting.structuredContent.state -ceq 'queued') 'Expected a queued reviewed external script.'
+    [IO.File]::WriteAllText($dep,'changed while queued')
+    $lock.Dispose()
+    $lock=$null
+    $drift=(Invoke-McpTestTool $two rdp_wait @{jobId=$key;waitSeconds=15}).structuredContent
+    $used=(Invoke-McpTestTool $one rdp_preview @{jobId=$key}).structuredContent
+    Assert-McpQueue ($drift.state -ceq 'environmentFailed' -and $drift.reason -ceq 'scriptReviewChanged' -and
+        !$used.canSubmit -and $used.phase -ceq 'submitted' -and [IO.File]::ReadAllLines("$lab\dispatch.log") -notcontains $key) 'Drift dispatched or revived a consumed permission.'
+    'PASS queued script dependency change consumes the decision without starting a worker'
 } finally {
     if ($lock) { $lock.Dispose() }
     try { Stop-McpTestClient $one } finally { Stop-McpTestClient $two }

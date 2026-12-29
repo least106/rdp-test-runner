@@ -514,7 +514,15 @@ $r
 
 `ReviewScript` 只输出候选记录，`approved=false`。核对 64 位小写 `reviewHash` 及其对应的登记副本、实际调用和依赖。桌面隔离不会限制脚本对用户文件的读写，摘要不能判定行为安全，也无法覆盖全部系统运行时和环境。无法完成审核时停止。
 
-**仅在用户单独明确批准本次审核结果后**，部署者才可用原参数和依赖清单执行下面的命令。不得由 MCP 或测试流程自动授权、替换或续期。
+**外部专用 RDP 单次执行（v0.4 预览）**。`rdp_preflight` 要求 `scriptReviewRequired=true` 时，先核对上面的审核结果。用户明确同意此次调用、会话和快照后，用同一份 `$scope` 通过本机入口登记。`$id` 是预先保存的全新任务 ID。仅授权在 5 分钟内提交一次，许可不包含清理、提权或其他桌面。
+
+~~~powershell
+& $entry -Action authorizeExternal @scope -SessionId $sessionId -RequestId $id -ScriptReview $r.reviewHash
+~~~
+
+用 `rdp_preview` 核对 `scriptReviewed=true`、`phase=authorized` 和 `canSubmit=true`，再用同一 ID 调用 `rdp_submit_external`。到此结束，跳过下面的自动审批设置。若脚本、登记副本、解释器或列出的依赖变化，需重新审核。
+
+**受管 RDP 自动审批**。仅在用户单独明确批准自动执行后，部署者才可用原参数和依赖清单执行下面的命令。不得由 MCP 或测试流程自动授权、替换或续期。
 
 ~~~powershell
 & $policy -Action Grant @scope -ScriptReview $r.reviewHash

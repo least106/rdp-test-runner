@@ -31,6 +31,8 @@ param(
     [switch]$PromptForCleanup,
     [string]$ConfirmCleanup,
     [ValidateNotNullOrEmpty()][string]$CleanupPaths,
+    [ValidatePattern('\A[a-f0-9]{64}\z')][string]$ScriptReview,
+    [ValidateNotNullOrEmpty()][string[]]$ScriptDependency,
     [ValidateNotNullOrEmpty()][string]$LaunchPaths,
     [switch]$ForegroundLast,
     [ValidatePattern('\A[A-F0-9]{64}\z')][string]$LaunchId,
@@ -131,11 +133,18 @@ function Convert-SandboxReceipt($Row) {
     $success=$Row.state -eq 'completed'
     if($success -and (!$Row.stopVerified -or !$Row.inputRemoved -or
         !$Row.repeat -or $Row.repeat -ne $Row.items.Count)){throw 'Incomplete sandbox release receipt.'}
-    $Row.state=if($success){'passed'}elseif($Row.state -eq 'failed'){'testFailed'}else{'cancelled'}
+    $Row.state=if($success){'passed'}elseif($Row.state -eq 'cancelled'){'cancelled'}
+        elseif($Row.beforeCreation -or ($Row.reason -in 'queueTimeout','interruptedBeforeClaim','sandboxServiceUnavailable','sandboxPreparationTimeout')){
+            'environmentFailed'
+        }else{'testFailed'}
     $Row|Add-Member NoteProperty exitCode $(if($success){0}elseif($Row.state -eq 'cancelled'){2}else{1})
 }
 
 try {
+    if (($PSBoundParameters.ContainsKey('ScriptReview') -or $PSBoundParameters.ContainsKey('ScriptDependency')) -and
+        ($Action -ne 'authorizeExternal' -or !$ScriptReview -or $ScriptDependency.Count -gt 16 -or ($ScriptDependency -match '\|'))) {
+        throw 'Use -ScriptReview and up to 16 optional -ScriptDependency paths with authorizeExternal only.'
+    }
     if($Action -eq 'wait' -and !$PSBoundParameters.ContainsKey('WaitSeconds')){$WaitSeconds=86400}
     # Route only explicit submissions and previously bound IDs. Old callers
     # keep the native CLI, including its permissions, estimates and recovery.
@@ -239,7 +248,9 @@ try {
                 $options+=@('--snapshot',$Snapshot)
             }
             if ($Action -eq 'authorizeExternal') {
-                $keys+=@('CleanupPaths','CleanupDescription')
+                $keys+=@('CleanupPaths','CleanupDescription','ScriptReview','ScriptDependency')
+                if ($ScriptReview) { $options+=@('--script-review',$ScriptReview) }
+                if ($ScriptDependency) { $options+=@('--script-dependencies',($ScriptDependency -join '|')) }
                 if ($CleanupPaths) { $options+=@('--cleanup-paths',$CleanupPaths) }
                 if ($CleanupDescription) { $options+=@('--cleanup-description',$CleanupDescription) }
             }

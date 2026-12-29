@@ -9,6 +9,7 @@ $copy=Join-Path $scratch.FullName 'Lease.ps1'
 [IO.File]::WriteAllText($copy,[IO.File]::ReadAllText("$sandboxDir\Recovery.ps1").Replace('Global\RdpTestRunner.Sandbox.v1',$mutex))
 . $copy
 $script:checks=0
+$caller=$identity
 function Check($Ok,$Message){
     if(!$Ok){throw $Message}
     $script:checks++
@@ -75,6 +76,18 @@ function Add-Successor {
     $next.Intent=Get-TicketIntent $next
     $store.Admit($next)
     $next
+}
+function New-EarlyResult {
+    New-History -Queued
+    $t.State='preparing'
+    $store.SetHead($t,$false)
+    $null=[IO.Directory]::CreateDirectory($root)
+    $script:r=[ordered]@{schema=1;lab=$id;ownerSid=$identity.UserSid;console=$t.Origin;logon=$t.OriginLogon;backend='sandbox'
+        project=$t.Project;suite=$t.Suite;snapshot=$t.Snapshot;memoryMiB=2048;queueMember=$true
+        started=[datetime]::UtcNow.AddMinutes(-75).ToString('o');controllerCreated=$t.QueuedAt.ToFileTime()
+        controllerPid=2147483647;epochMs=123;phase='finished';state='failed';reason='sandboxServiceUnavailable'
+        jobs=@('b'*32);results=@();stopVerified=$false;finished=[datetime]::UtcNow.AddMinutes(-74).ToString('o')}
+    Write-LabRecord result $r
 }
 try{
     $script:unexpected=0
@@ -156,6 +169,68 @@ try{
     New-History -Standalone
     $answer=Invoke-SandboxArchive $id -Commit
     Check ($answer.archived -and !$store.Pending().Length -and (Test-Path "$root\archived-owner.json")) 'Lost standalone owner.'
+    foreach($legacy in $true,$false){
+        New-History -Standalone
+        $request=Read-LabRecord requested -Historical
+        $request.waitForStart=$true
+        Write-LabRecord requested $request
+        $r.waitForStart=!$legacy
+        if(!$legacy){$r.startReleased=$true}
+        $r.readyMs=72
+        $r.inFlight.sentMs=100
+        Write-LabRecord checkpoint $r
+        $answer=Invoke-SandboxArchive $id -Commit
+        Check ($answer.archived -and $fixture.reads -eq 2 -and !(Test-Path "$base\owner.json")) 'Released gate blocked a standalone archive.'
+    }
+    foreach($initial in $false,$true){
+        New-History -Standalone
+        $request=Read-LabRecord requested -Historical
+        $request.waitForStart=$initial
+        Write-LabRecord requested $request
+        $r.waitForStart=!$initial
+        $r.readyMs=72
+        if(!$initial){$r.inFlight.sentMs=100}else{$r.inFlight=$null}
+        Write-LabRecord checkpoint $r
+        $answer=Invoke-SandboxArchive $id -Commit
+        Check (!$answer.archived -and $fixture.reads -eq 0 -and (Test-Path "$base\owner.json")) 'Unproven gate transition accepted.'
+    }
+    foreach($terminal in 'failed','cancelled'){
+        New-EarlyResult
+        $r.state=$terminal
+        Write-LabRecord result $r
+        $digest=(Get-FileHash "$root\result.json").Hash
+        $next=Add-Successor
+        Invoke-SandboxPump ($store.TryPump())
+        Check (!$store.Pending().Length -and !$fixture.reads -and $store.Find($id).State -ceq $terminal -and
+            (Get-FileHash "$root\result.json").Hash -ceq $digest -and $store.Find($next.Id).State -ceq 'cancelled') 'Early terminal receipt lost.'
+        New-History -Queued
+        $t.State=$terminal
+        $t.Reason=if($terminal -eq 'failed'){'queueTimeout'}else{'cancelledByCaller'}
+        $store.SetHead($t,$false)
+        $next=Add-Successor
+        $hold=[IO.File]::Open("$base\instance.lock",'OpenOrCreate','ReadWrite','None')
+        try{Invoke-SandboxPump ($store.TryPump())}finally{$hold.Dispose()}
+        Check ($store.Pending().Length -eq 2 -and $store.Find($id).State -ceq $terminal -and
+            $store.Find($id).Reason -ceq $t.Reason) 'Lock conflict rewrote a terminal ticket.'
+        Invoke-SandboxPump ($store.TryPump())
+        Check (!$store.Pending().Length -and $store.Find($id).Reason -ceq $t.Reason -and
+            $store.Find($next.Id).State -ceq 'cancelled') 'Lock release did not unblock FIFO.'
+    }
+    foreach($fault in 'stagedMs','inFlight','snapshot','claimed','owner','requested','completed'){
+        New-EarlyResult
+        switch($fault){
+            stagedMs {$r.stagedMs=1}
+            inFlight {$r.inFlight=@{id=$r.jobs[0]}}
+            snapshot {$r.snapshot='0'*64}
+            claimed {$t.ClaimedAt=$t.QueuedAt.AddSeconds(1);$store.SetHead($t,$false)}
+            owner {Save-LabOwner $r}
+            requested {Write-LabRecord requested $r}
+            completed {$r.state='completed'}
+        }
+        Write-LabRecord result $r
+        $answer=Invoke-SandboxArchive $id -Commit
+        Check (!$answer.archived -and !$fixture.reads -and $store.Pending().Length -eq 1) "Unsafe result-only archive: $fault"
+    }
     foreach($released in $false,$true){
         New-History
         $r.state='completed';$r.phase='finished';$r.stopVerified=$true;$r.inputRemoved=$true;$r.inFlight=$null

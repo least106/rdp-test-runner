@@ -317,14 +317,17 @@ function Invoke-RdpJobProcess {
     if ($Context.Request.requireAutoApproval) {
         # Recheck grant revocation immediately before each child, including the desktop probe.
         Assert-RdpAutoApproval $Context
-        if ($isTest -and $Context.Bound.IsScript) {
-            if ($Context.Result.approvalScope -cne 'scriptSnapshot' -or $Program -cne $Context.Bound.Executable -or
-                $WorkingDirectory -cne $Context.Bound.WorkingDirectory) { throw 'Unbound script invocation.' }
-            [string[]]$childArguments=@(foreach ($v in (Get-RdpReviewedArguments $Context.Bound)) { $v.Replace('{output}', $Output) })
-            # The scheduler may use a process-local policy for its own bootstrap.
-            # Do not propagate it to a reviewed test.
-            $childEnvironment['PSExecutionPolicyPreference']=''
+    } elseif ($Context.Request.PSObject.Properties['externalScriptReview']) {
+        Assert-RdpWorkerScript $Context $Context.Bound
+    }
+    if ($isTest -and ($Context.Request.requireAutoApproval -or $Context.Request.externalScriptReview) -and $Context.Bound.IsScript) {
+        if (($Context.Request.requireAutoApproval -and $Context.Result.approvalScope -cne 'scriptSnapshot') -or
+            $Program -cne $Context.Bound.Executable -or $WorkingDirectory -cne $Context.Bound.WorkingDirectory) {
+            throw 'Unbound script invocation.'
         }
+        [string[]]$childArguments=@(foreach ($v in (Get-RdpReviewedArguments $Context.Bound)) { $v.Replace('{output}', $Output) })
+        # Do not inherit a process-local bootstrap execution policy.
+        $childEnvironment['PSExecutionPolicyPreference']=''
     }
     $Context.Result.stage = 'launch'
     try {
@@ -443,6 +446,15 @@ function Assert-RdpAutoApproval($Context) {
     if ($request.PSObject.Properties['deploymentId']) { $Context.Result.deploymentVerified=$true }
 }
 
+function Assert-RdpWorkerScript($Context,$Suite) {
+    try { Assert-RdpExternalScript $Context.Config $Context.Request $Context.SubmitterSid $Suite }
+    catch { $Context.Result.scriptReviewed=$false; $Context.Result.reason='scriptReviewChanged'; throw }
+    if ($Context.Request.externalScriptReview) {
+        $Context.Bound=$Suite
+        $Context.Result.scriptReviewed=$true
+    }
+}
+
 function Resolve-RdpBoundSuite {
     param($Context, $Config)
     $request = $Context.Request
@@ -458,6 +470,7 @@ function Resolve-RdpBoundSuite {
         throw 'The external test registration changed before execution.'
     }
     if ($suite.Snapshot -cne $request.snapshot) { throw 'The installed snapshot differs from the submitted snapshot. Submit a new job.' }
+    Assert-RdpWorkerScript $Context $suite
     $requirements = Get-RdpRequirements $suite
     if ($requirements.requiresAdministrator) {
         $Context.Result.reason = 'elevationRequired'

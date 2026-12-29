@@ -915,6 +915,7 @@ function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
         $needs=Get-RdpRequirements $suite
         $Timing.requirementsMs=$timer.ElapsedMilliseconds
         if ($needs.requiresAdministrator -or ($needs.requiresInteraction -and !$request.interactive)) { throw 'Test requirements changed.' }
+        Assert-RdpExternalScript $Config $request $Identity.UserSid $suite
         if ($request.requireAutoApproval) {
             $timer.Restart()
             $check=Get-RdpAutoApproval $Config $request.project $request.suite $Identity.UserSid $suite $needs $request.overrides
@@ -962,7 +963,7 @@ function Invoke-RdpDispatch($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
     catch {
         if ([IO.File]::Exists("$Inbox\$($Turn.id).json")) { throw }
         $reason=$_.Exception.Data['rdpReason']
-        if ($reason -cnotin 'externalSessionChanged','externalRegistrationChanged') { $reason='dispatchRejected' }
+        if ($reason -cnotin 'externalSessionChanged','externalRegistrationChanged','scriptReviewChanged') { $reason='dispatchRejected' }
         Stop-RdpTurn $Inbox $Turn $reason $_.Exception.Message $_.Exception.Data['desktopBlocker']
     }
 }

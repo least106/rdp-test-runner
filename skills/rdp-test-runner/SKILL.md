@@ -22,7 +22,7 @@ if ($version.FileMajorPart -ne 7 -or $version.FileMinorPart -lt 6) { throw 'Inst
 - 默认调用保持原有 RDP 行为。使用预览前核对本地 `rdp_plan` 可用。用户要求的位置优先，位置冲突、授权不足或资源紧张都不改派到其他桌面。外部 RDP 仍需下节的单次本地决定。
 - 仅对已审核的普通 EXE 快照使用断网沙盒。先核对 [独立沙盒授权](references/setup.md#断网沙盒)，不沿用 RDP 自动审批。用 `rdp_plan` 检查 `project`、`suite`、`snapshot` 和 `channel`。可移植且允许自动分流时设 `channel=auto, portable=true`，必须断网用 `network=offline`，依赖宿主用 `requiresHost=true`。不要猜测可移植性、资源等级或权限。
 - 用同样的参数及预先保存的 `requestId` 调用 `rdp_submit`。已授权的外部会话用 `rdp_submit_external` 加 `channel=rdp`。PowerShell 对应 `-Action plan` 和 `-Action submit`，只接受已登记的快照。没有路径、提权或动态命令参数。
-- 旧登录留下的沙盒先用 `checkSandbox` 核查，按[本机恢复说明](references/setup.md#断网沙盒)处理。`archived=true` 表示中断已归档，保留原 ID，不重发、不自动清理。`sandboxServiceUnavailable` 保持排队。`queryTimedOut=true` 时须按原 ID 再查。
+- 旧登录留下的沙盒先用 `checkSandbox` 核查，按[本机恢复说明](references/setup.md#断网沙盒)处理。`archived=true` 表示中断已归档，保留原 ID，不重发、不自动清理。`sandboxServiceUnavailable` 时先看状态。`queued` 保留排位，`environmentFailed` 表示本次未能启动测试。`queryTimedOut=true` 时按原 ID 再查。
 - `rdp_queue` 顶层是 RDP，`sandbox` 单独排位。`deferred` 且 `admitted=false` 表示尚未入队。查询和等待用原 ID。双通道重复提交仅返回原状态。确需恢复时先查原 ID，再按本机 `-Action resumeBackground -JobId` 核对，遇到 `dispatchUnknown` 或 `needsReview` 停止派发。沙盒成功须核对各项退出码、`stopVerified`、`inputRemoved` 和项目断言。
 
 ## 明确指定主桌面（v0.3.18+）
@@ -33,7 +33,8 @@ if ($version.FileMajorPart -ne 7 -or $version.FileMinorPart -lt 6) { throw 'Inst
 
 ## 手动连接的专用 RDP（MCP v0.3.17+）
 
-1. 只读调用 `rdp_sessions` 和 `rdp_preflight(project, suite, sessionId)`。核实用户指定的专用会话、登记的入口、快照及权限。不能因自动桌面忙就借用外部连接。
+1. 只读调用 `rdp_sessions` 和 `rdp_preflight(project, suite, sessionId)`。核实用户指定的专用会话、登记的入口、快照及权限。不能因自动桌面忙就借用外部连接。`rdp_plan` 的预算通过不代表已获授权。
+   - 若 `scriptReviewRequired=true`，先在本机按[脚本精确快照审核](references/setup.md#脚本精确快照授权)检查脚本、固定参数、运行时与依赖，并向用户说明摘要、用途和当前账号文件访问风险。仅在用户明确同意本次调用后，在第 2 步追加 `-ScriptReview $r.reviewHash` 和原 `-ScriptDependency` 清单（如有），第 3 步核对 `scriptReviewed=true`。不执行 `Grant`、不绑定退出目标，不把摘要或路径传给 MCP。审核失败或 `scriptReviewChanged` 时停止。
 2. 仅在用户明确同意本次用例使用该会话、已准备好时，保存新的请求 ID，通过本机入口运行 `& $entry -Action authorizeExternal -SessionId $sessionId -Project $project -Suite $suite -Snapshot $snapshot -RequestId $id`。交互用例需要退出提醒时按下文在此步绑定用途和目标。此授权只用于本次普通权限入队，不包含启动或退出 UAC。
 3. 调用 `rdp_preview(jobId)`，逐项比对快照、会话、用例和退出清单。仅在 `canSubmit=true` 时，5 分钟内按原值调用 `rdp_submit_external(project, suite, sessionId, snapshot, requestId)`。已提交可正常排队。过期或绑定改变时停止，不自动续期。中断先查原 ID。
 4. 用 `rdp_wait(jobId, until="started")` 核对实际会话、项目、用例和快照，等待终态后按原流程核对产物。外部任务不使用查看器或截图，启动和结束管理员程序仍须分别征求本人同意。

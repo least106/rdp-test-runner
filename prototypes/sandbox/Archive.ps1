@@ -65,6 +65,10 @@ function Assert-ArchiveRecord($Record,$Ticket) {
        $Record.phase -cnotin 'preparing','creating','viewing','active','closing','finished'){throw 'recordMismatch'}
     $when=[datetimeoffset]::ParseExact($Record.started,'o',[Globalization.CultureInfo]::InvariantCulture).ToFileTime()
     if($when -lt $Record.controllerCreated -or $when -ge $current){throw 'recordMismatch'}
+    if($Record.Contains('startReleased') -and (![object]::Equals($Record.waitForStart,$true) -or
+       ![object]::Equals($Record.startReleased,$true) -or $Record.phase -cnotin 'active','closing','finished')){
+        throw 'recordMismatch'
+    }
     Assert-RdpName $Record.project
     Assert-RdpName $Record.suite
     $state=$Record
@@ -80,12 +84,24 @@ function Assert-ArchiveRecord($Record,$Ticket) {
        [bool]$Record.traceQtShortcuts -ne $Ticket.TraceQtShortcuts)){throw 'recordMismatch'}
 }
 
-function Assert-ArchiveBinding($First,$Second) {
+function Assert-ArchiveBinding($First,$Second,[switch]$Request) {
     foreach($key in 'schema','backend','lab','ownerSid','console','logon','started','epochMs','controllerPid',
         'controllerCreated','project','suite','snapshot','version','memoryMiB','queueMember','sandboxApproval',
-        'traceQtShortcuts','vcRuntime','step','waitForStart'){
+        'traceQtShortcuts','vcRuntime','step'){
         if(![object]::Equals($First[$key],$Second[$key])){throw 'recordMismatch'}
     }
+    # The creation request predates the checkpoint, the result follows it.
+    $early,$late=if($Request){$Second,$First}else{$First,$Second}
+    if(![object]::Equals($early.waitForStart,$late.waitForStart)){
+        # Older standalone controllers cleared the option at the first gate.
+        # Accept only that forward transition with evidence of dispatch.
+        $sent=if($late.results.Count){$late.results[0].sentMs}else{$late.inFlight.sentMs}
+        if($early.queueMember -or ![object]::Equals($early.waitForStart,$true) -or
+           ![object]::Equals($late.waitForStart,$false) -or $early.Contains('startReleased') -or $late.Contains('startReleased') -or
+           $late.phase -cnotin 'active','closing','finished' -or $late.readyMs -isnot [long] -or $late.readyMs -le 0 -or
+           $sent -isnot [long] -or $sent -lt $late.readyMs){throw 'recordMismatch'}
+    }
+    if($early.startReleased -and !$late.startReleased){throw 'recordMismatch'}
     if($First.stagedMs){
         foreach($key in 'stagedMs','stamp','watchPid'){
             if(!$First[$key] -or ![object]::Equals($First[$key],$Second[$key])){throw 'recordMismatch'}
@@ -98,6 +114,30 @@ function Get-ArchiveEvidence {
     # Called twice under the same machine/installation lease. The host's
     # original files, never guest output, bind every decision.
     Assert-LabDirectory $root
+    if(!(Test-Path -LiteralPath "$root\checkpoint.json")){
+        # A legacy preflight could finish before writing a checkpoint. Only
+        # accept a lone, bound failure/cancellation, never infer a release.
+        $files=@(Get-ChildItem -LiteralPath $root -Force)
+        if(!$ticket -or $ticket.ClaimedAt -or $ticket.State -cnotin 'preparing','failed','cancelled' -or
+           (Test-Path -LiteralPath "$base\owner.json") -or $files.Count -ne 1 -or $files[0].Name -cne 'result.json'){
+            throw 'recordMismatch'
+        }
+        $result=Read-LabRecord result -Historical
+        Assert-ArchiveRecord $result $ticket
+        $started=[datetimeoffset]::ParseExact($result.started,'o',[Globalization.CultureInfo]::InvariantCulture)
+        $finished=[datetimeoffset]::ParseExact($result.finished,'o',[Globalization.CultureInfo]::InvariantCulture)
+        if($result.phase -cne 'finished' -or $result.state -cnotin 'failed','cancelled' -or
+           $started -lt $ticket.QueuedAt -or $finished -lt $started -or $finished.ToFileTime() -ge $current -or
+           $result.reason -isnot [string] -or !$result.reason -or $result.results.Count -or $result.inFlight -or
+           ![object]::Equals($result.stopVerified,$false) -or $result.Contains('stopIssued') -or
+           $result.Contains('stagedMs') -or $result.Contains('watchPid') -or $result.Contains('createdMs') -or
+           $result.Contains('guest') -or $result.Contains('stamp') -or $result.Contains('archivedAt') -or
+           ($ticket.State -cne 'preparing' -and ($result.state -cne $ticket.State -or $result.reason -cne $ticket.Reason))){
+            throw 'recordMismatch'
+        }
+        if(Test-OriginalController $result){throw 'controllerActive'}
+        return [pscustomobject]@{record=$result;owner=$false;result=$result;requested=$null}
+    }
     $record=Read-LabRecord checkpoint -Historical
     Assert-ArchiveRecord $record $ticket
     if(Test-OriginalController $record){throw 'controllerActive'}
@@ -108,7 +148,7 @@ function Get-ArchiveEvidence {
     if(Test-Path -LiteralPath "$root\requested.json"){
         $requested=Read-LabRecord requested -Historical
         Assert-ArchiveRecord $requested $ticket
-        Assert-ArchiveBinding $record $requested
+        Assert-ArchiveBinding $record $requested -Request
         if($requested.phase -cne 'creating' -or $requested.stagedMs -isnot [long] -or $requested.stagedMs -le 0 -or
            $requested.inFlight -or $requested.results.Count){throw 'recordMismatch'}
     }

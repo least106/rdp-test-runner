@@ -66,6 +66,8 @@ try{
     foreach($name in 'Invoke-SandboxLab.ps1','Recovery.ps1'){
         [IO.File]::Copy("$PSScriptRoot\$name","$lab\$name")
     }
+    [IO.File]::WriteAllText("$lab\Recovery.ps1",[IO.File]::ReadAllText("$lab\Recovery.ps1").Replace(
+        'Global\RdpTestRunner.Sandbox.v1',('Local\recovery-'+[guid]::NewGuid().ToString('N'))))
     $entry="$lab\Invoke-SandboxLab.ps1"
     [IO.File]::WriteAllText("$lab\Session.ps1",'')
     [IO.File]::WriteAllText("$lab\PrivateDisplay.cs",@'
@@ -94,7 +96,10 @@ function Get-LabBase { $base }
 function Assert-LabApproval {}
 function Assert-LabRegistration {}
 function Resolve-RdpSuite {@{Snapshot='a'*64}}
-function Get-CimInstance {@{FreePhysicalMemory=8MB}}
+function Get-CimInstance {
+    if($calls.noMemory){throw 'No memory sample.'}
+    @{FreePhysicalMemory=8MB}
+}
 function Start-LabWatch {$state.watchPid=7;$calls.bound=$true}
 function Test-LabProcess($Name){$calls.busy -eq $Name}
 function Get-LabInputStamp {'stamp'}
@@ -106,6 +111,10 @@ function Test-LabOwner($Instances,$Id){$Instances.Count -eq 1 -and $Instances[0]
 function Confirm-LabReady {}
 function Get-LabInstances {
     $calls.reads++
+    if($calls.faultAt -and $calls.reads -ge $calls.faultAt){
+        if($calls.timeout){$state.epochMs-=61000}
+        throw [OperationCanceledException]::new('List failed.')
+    }
     if($calls.cancelAt -eq $calls.reads){[IO.File]::WriteAllText("$root\cancel",'')}
     if($calls.appearAt -eq $calls.reads){return @{Id='foreign'}}
     $calls.instances
@@ -240,6 +249,36 @@ function Remove-LabInput {$calls.removals++}
     $done=& $entry @argsRun |ConvertFrom-Json
     Check ($done.state -ceq 'cancelled' -and $done.phase -ceq 'finished' -and $done.inputRemoved -and
         $calls.starts -eq $before -and !(Test-Path "$root\requested.json") -and !(Test-Path "$base\owner.json")) 'Late cancellation still issued a start.'
+    function Start-Sleep($Seconds){
+        $calls.seconds+=$Seconds
+        if($calls.cancelDuringWait){[IO.File]::WriteAllText("$root\cancel",'')}
+    }
+    foreach($fault in 'before','memory','outage','cancel','deadline'){
+        $argsRun.LabId=[guid]::NewGuid()
+        $root=Join-Path $base $argsRun.LabId.ToString('N')
+        $calls.claimed=$false
+        $calls.seconds=0
+        $calls.timeout=$fault -eq 'deadline'
+        $calls.noMemory=$fault -eq 'memory'
+        $calls.cancelDuringWait=$fault -eq 'cancel'
+        $calls.faultAt=$calls.reads+2
+        if($fault -eq 'before'){
+            $calls.faultAt--
+            Refuse {& $entry @argsRun} 'inventory unavailable'
+            Check (!(Test-Path $root) -and !$calls.claimed) 'Pre-claim retry left an occupied ID.'
+            continue
+        }
+        $done=& $entry @argsRun |ConvertFrom-Json
+        Check ($calls.starts -eq $before -and !(Test-Path "$root\requested.json") -and !(Test-Path "$base\owner.json") -and
+            (Test-Path "$root\checkpoint.json")) "Lost checkpoint or created after $fault."
+        switch($fault){
+            memory {Check (!$calls.claimed -and $done.reason -eq 'No memory sample.') 'Memory check did not precede claim.'}
+            outage {Check ($done.state -eq 'failed' -and $done.reason -eq 'sandboxServiceUnavailable' -and
+                $calls.claimed -and $calls.seconds -eq 14) 'Unbounded retry or false cancellation.'}
+            cancel {Check ($done.state -eq 'cancelled' -and $calls.seconds -eq 1) 'Ignored cancellation in backoff.'}
+            deadline {Check ($done.reason -eq 'sandboxServiceUnavailable' -and !$calls.seconds) 'Ignored list deadline.'}
+        }
+    }
 }finally{
     if($temp -and (Split-Path $temp -Leaf) -like 'sandbox-recovery-*' -and
         (Split-Path $temp -Parent) -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath())){

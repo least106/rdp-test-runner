@@ -153,6 +153,26 @@ function Resolve-ChannelPlan($Ticket,[switch]$PreviewOnly) {
         $context.PreferRdp=(!$sb.allowed -and $rd.allowed)
     }
     $route=Select-TestLane $Ticket $context
+    $reviewRequired=$false
+    if($route.channel -eq 'rdp' -and $Ticket.SessionId){
+        # A resource estimate is useful only for a destination the external
+        # preflight would accept. Do not read or consume a permit during plan.
+        try {
+            $null=Get-RdpExternalSession $config $identity $Ticket.SessionId
+            $context.managedState='external'
+            $context.externalSession=$Ticket.SessionId
+            $spec=Get-RdpExternalSuite $config $identity $Ticket.Project $Ticket.Suite $bound $requirements
+            $reviewRequired=[bool]$spec.review
+            $context.RdpAvailable=$true
+        } catch {
+            $route.channel='none'
+            $route.reason=switch ($_.Exception.Message) {
+                'External session unavailable.' { 'externalSessionUnavailable' }
+                'External suite unsupported.' { 'unsupportedSuite' }
+                default { throw }
+            }
+        }
+    }
     if($route.channel -eq 'rdp' -and !$Ticket.SessionId -and !$context.RdpAvailable){
         $route.channel='none'
         $route.reason='managedRdpUnavailable'
@@ -172,7 +192,8 @@ function Resolve-ChannelPlan($Ticket,[switch]$PreviewOnly) {
         elseif($PreviewOnly -and $context.RdpBusy){'active'}else{Get-RdpPeer $native}
     $budget=Get-LaneBudget $Ticket $sample $peer
     [pscustomobject]@{id=$Ticket.Id;state='planned';admitted=$false;channel=$Ticket.Channel;reason=$route.reason
-        routing=(Get-RouteView $Ticket);context=$context;budget=$budget;requiresExternalDecision=($Ticket.SessionId -gt 0)}
+        routing=(Get-RouteView $Ticket);context=$context;budget=$budget;requiresExternalDecision=($Ticket.SessionId -gt 0)
+        scriptReviewRequired=$reviewRequired}
 }
 
 function Test-SameRequest($Ticket,$Known) {

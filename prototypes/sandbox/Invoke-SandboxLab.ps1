@@ -32,11 +32,13 @@ if (!$IsWindows -or ![Environment]::Is64BitProcess -or $caller.Elevated -or $cal
 }
 
 function Invoke-LabJobs {
-    if ($state.waitForStart) {
+    if ($state.waitForStart -and !$state.startReleased) {
         $left=[math]::Ceiling(($state.readyMs+75000-(Get-LabMs))/1000)
         if ($left -le 0) {throw 'Start deadline expired.'}
         Wait-LabFile start $left -Local
-        $state.waitForStart=$false
+        # Keep the original option immutable across dispatch and archive.
+        $state.startReleased=$true
+        Save-LabCheckpoint
     }
     while ($state.results.Count -lt $state.jobs.Count) {
         if([IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
@@ -239,13 +241,16 @@ try{
         }
     }elseif(!$Recover){
         if(Test-Path -LiteralPath "$base\owner.json"){throw 'Unresolved sandbox owner. Check the original ID.'}
+        # Leave no directory on a retryable queue wait. Once the directory
+        # exists, persist its binding before any further system query.
+        if($QueueMember){Confirm-LabStartSlot -BeforeClaim}
         $root=if($QueueMember){Initialize-LabRoot $base $LabId}else{Assert-StandaloneSlot}
+        Save-LabCheckpoint
         $canFinalize=$true
-        if(@(Get-LabInstances).Count){throw 'Sandbox occupied. No action taken.'}
+        if(!$QueueMember){Confirm-LabStartSlot}
         if ((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory -lt ($MemoryMiB+1536)*1024) {
             throw 'Insufficient free memory for the requested sandbox and host reserve.'
         }
-        Save-LabCheckpoint
         Assert-LabApproval $state $bound $caller.UserSid
         Start-LabWatch
         if($QueueMember){& $OnPrepared}
@@ -257,12 +262,12 @@ try{
         $state.stamp=Get-LabInputStamp
         $xml=New-LabConfig $inputRoot $outputRoot $MemoryMiB
         Wait-LabServerHandoff
-        if([IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
-        if(@(Get-LabInstances).Count){throw 'Another sandbox is now in use.'}
+        Confirm-LabStartSlot
         Assert-LabApproval $state $bound $caller.UserSid
         # The final list RPC and the approval read can both block. Honor a
         # cancellation received there before committing any creation intent.
         if([IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
+        if((Get-LabMs) -ge 420000){throw 'sandboxPreparationTimeout'}
         $state.state='starting'
         $state.phase='creating'
         $state.stagedMs=[math]::Max(1L,(Get-LabMs))

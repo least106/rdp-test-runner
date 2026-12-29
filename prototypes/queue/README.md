@@ -52,7 +52,7 @@ $route = @('-Channel','Auto','-Portable','-Load','light','-VcRuntime',$crt)
 - 如果没有等待或等待到期，`deferred` 和 `admitted=false` 表示尚未入队。此时不要调用 Wait 等待不存在的任务。确认条件允许后用同一 ID 和参数重提，若已有记录则只读原状态。入队后的 `-Action Wait -WaitSeconds` 仅限制查询时长。发生过等待时，`routing.firstBlock` 与 `routing.budgetWaitMs` 分别记录首个原因及到领取沙盒任务或登记 RDP 请求的时间，不包含测试耗时。
 - 这些检查只限制新任务启动，不会终止或降速正在运行的程序。既有 RDP 入口仍可独立接单，不能保证开跑后的 CPU、显存、网络流量或后续其他入口的负载。
 
-预检保守看待尚未归档的原生票，不清退过期任务。已有 ID 只返回 `bound` 和原通道路由，当前结果用 Status 查询。普通权限的人工交互 EXE 可以显式声明轻量，仍需本人对专用会话做单次决定。预算不足时沙盒先等待，放行后才读取并复核整个部署。
+预检保守看待尚未归档的原生票，不清退过期任务。已有 ID 只返回 `bound` 和原通道路由，当前结果用 Status 查询。明确指定外部会话时，先核对会话和用例要求，通过后才返回预算。普通权限的人工交互 EXE 可以显式声明轻量。普通脚本返回 `scriptReviewRequired=true`，须先[核对精确快照并取得一次许可](../../docs/mcp.md#指定外部-rdp)。预算不足时沙盒先等待，放行后才读取并复核整个部署。
 
 搭配本轮新执行器时，双通道入口还把 RDP 的内存预算随原票保存，轮到队首才复查可用物理内存、提交余量和 CPU。失败时保留原顺序，约 3 秒后重新采样，沿用队列总超时。放行时原生收件箱的请求记录会保留 `startCapacity` 采样值和时间。使用旧版执行器时仅做提交前检查。其他入口不会被自动加上这个限制。
 
@@ -61,7 +61,7 @@ $route = @('-Channel','Auto','-Portable','-Load','light','-VcRuntime',$crt)
 ## 中断和交接
 
 - 等待到期返回 `waitExpired`，不会取消任务。若还带有 `queryTimedOut`，说明状态查询也超时，返回本次等待中最后一次查到的状态，未查到时返回 `waiting`。原 ID、原参数重提只查询，跨通道或变更参数会拒绝。RDP 返回 `dispatchUnknown` 时只查原 ID，不能推断任务未启动。
-- 默认状态根为 `%LOCALAPPDATA%\RdpTestRunner\state\background`。同一安装的各个入口共享 `queue\<SID>` 和请求 ID。`<请求 ID>\output` 保留各轮产物，`result.json` 记录整个请求。原型 CLI 的终态为 `completed`、`failed` 或 `cancelled`。Skill 和 MCP 将已核实回收的成功映射为 `passed`，失败为 `testFailed`。旧检出目录的历史文件留在原处，不自动迁移或重放。
+- 默认状态根为 `%LOCALAPPDATA%\RdpTestRunner\state\background`。同一安装的各个入口共享 `queue\<SID>` 和请求 ID。`<请求 ID>\output` 保留各轮产物，`result.json` 记录整个请求。原型 CLI 的终态为 `completed`、`failed` 或 `cancelled`。Skill 和 MCP 将已核实回收的成功映射为 `passed`，用例失败为 `testFailed`。队列超时、领取前中断和已核实的创建前故障返回 `environmentFailed`。旧检出目录的历史文件留在原处，不自动迁移或重放。
 - 沙盒实例锁与 `owner.json` 共同保护启动和回收。监视器只处理本次请求及其原登录，归属未决时升级也会等待。切换旧版前先让旧原型任务收尾。只读记录不能代替重新验证实例身份。
 - 调度进程意外退出后，原监视器有一次恢复机会。恢复完成并释放实例锁后，会唤醒队列核对原回执。若恰在启动或归档时中断，可以用 `& $pwsh @cli -Action Resume -RequestId $id` 唤醒队列。它不重发已领取任务。`needsReview` 表示无法确认，先按[原 ID 恢复说明](../sandbox/README.md#中断后按原-id-恢复)核对，再唤醒。创建结果或归属不明时，可能仍需人工核查，不能按进程名清理或跳过队首。
 - 测试执行限定在原登录期。[重启或重新登录后](../sandbox/README.md#已重启或重新登录)可以核查和归档原任务。`CheckSandbox` 只读核查，`ArchiveSandbox` 必须指定原 ID。失败归档不会重发测试。
@@ -71,7 +71,7 @@ $route = @('-Channel','Auto','-Portable','-Load','light','-VcRuntime',$crt)
 | --- | --- |
 | 沙盒 preparing | 已预留资源，尚未允许创建实例。调度中断后重新唤醒队列，以失败归档未领取的请求。 |
 | 沙盒 running | 已绑定监视器并领取。监视器在结果写入后继续等待，直到原票归档且下一项接手或队列为空。 |
-| 沙盒 sandboxServiceUnavailable | 列表查询失败，队首保持排位，间隔从 2 秒逐步增加到 20 秒，原排队时限不变。只有持久化取消请求才能触发用户取消。 |
+| 沙盒 sandboxServiceUnavailable | 调度器或控制器领取前查列表失败，保留原排位与时限，间隔从 2 秒逐步增加到 20 秒。领取后由原控制器在创建前按 2、4、8 秒退避，期间检查取消和时限。耗尽后返回环境失败，不重新领取。 |
 | 沙盒 archived | 原登录已结束。查看原 ID 的失败原因、子项和释放证据。已核实的原终态仍返回原结果。 |
 | RDP notSubmitted | 已预登记，尚未进入提交阶段。仅原控制台登录、预登记未满两小时且 `canResume=true` 的受管单项可用原 ID 调用 Resume，复核快照、授权和预算。外部连接须用新 ID 重新取得独立决定。 |
 | RDP recoveryPending | 仅受管单项可在 Resume 时核验原生队位、原登录和权限，接管一次。 |

@@ -9,6 +9,7 @@ $shell="$env:ProgramFiles\PowerShell\7\pwsh.exe"
 . "$InstallRoot\Session.ps1"
 . "$InstallRoot\AutoDesktop.ps1"
 . "$InstallRoot\Queue.ps1"
+if ($installed) { . "$InstallRoot\External.ps1" } else { . "$PSScriptRoot\..\..\src\queue\External.ps1" }
 . "$PSScriptRoot\RdpLane.ps1"
 . "$PSScriptRoot\Routing.ps1"
 . "$PSScriptRoot\Admission.ps1"
@@ -158,6 +159,8 @@ function Get-SandboxTicketView($Ticket,$Position) {
             $view.readyMs=$record.readyMs
             $view.memoryMiB=$record.memoryMiB
             $view.items=@(Get-SandboxItems $record ($Ticket.State -ceq 'completed'))
+            if($Ticket.State -ceq 'failed' -and !$record.stagedMs -and !$record.inFlight -and
+               !$record.results.Count -and !$record.archivedAt){$view.beforeCreation=$true}
             if($Ticket.State -ceq 'completed' -and (!$view.stopVerified -or !$view.inputRemoved -or
                 $view.items.Count -ne $Ticket.Repeat)){throw 'Sandbox release or results incomplete.'}
         }

@@ -26,7 +26,9 @@ $r
 
 `ReviewScript` 仅生成候选记录，返回 `approved=false` 和 64 位小写 `reviewHash`。逐一审核登记副本中的脚本、调用链、输入和实际依赖。普通权限脚本仍可读写用户文件。哈希无法判断行为是否安全，也不涵盖全部系统运行时和环境。无法审清时不要授权。
 
-**仅在本人单独批准这份记录后**，使用原参数和原依赖清单执行以下命令。MCP 不签发或续期授权。
+**仅本次使用外部 RDP**。在用户确认这次调用、快照和专用会话后，使用 `& $entry -Action authorizeExternal @scope -SessionId $sessionId -RequestId $id -ScriptReview $r.reviewHash`，然后按[外部 RDP 流程](mcp.md#指定外部-rdp)预览并提交。到此结束。该许可只对本次请求有效，`autoApproval.approved` 保持原值。
+
+**受管 RDP 自动执行**。仅在本人单独批准自动执行后，使用原参数和原依赖清单执行以下命令。MCP 不签发或续期授权。
 
 ~~~powershell
 & $policy -Action Grant @scope -ScriptReview $r.reviewHash

@@ -40,7 +40,7 @@ Install the matching preview Skill and runner, then reconnect the MCP client. Ca
 - Auto routing only considers the sandbox for explicitly portable suites. Offline runs and 2–10 repeats require one sandbox. Host dependencies, required networking or a peak above 1280 MiB require RDP. Explicit choices never fall back. For [external RDP](#use-an-external-rdp-session), obtain a single-use decision and pass `channel=rdp`, optionally `load` and `peakMiB`, to `rdp_submit_external`.
 - `blocked` or `deferred` with `admitted=false` means no new job was queued. When capacity returns, use the original ID. Queued sandbox work waits for resources. Routed RDP work checks capacity again at dispatch and keeps its place if the check fails. Running jobs are left alone.
 - Query the original ID with `rdp_status` or `rdp_wait`. A running ticket can still be starting its desktop. For sandbox runs, check each item, `stopVerified`, `inputRemoved` and application assertions. Stop on `dispatchUnknown` or `needsReview` and follow [recovery guidance](../prototypes/queue/README.md#中断和交接). MCP cannot supply host paths, runtimes or recovery authority.
-- A final query timeout sets `queryTimedOut=true`. Check the original ID again. A sandbox list failure keeps the head queued with `sandboxServiceUnavailable`. Outside the console login, authorized RDP queue reads can still succeed with `sandbox.available=false`.
+- A final query timeout sets `queryTimedOut=true`. Check the original ID again. For `sandboxServiceUnavailable`, `queued` retains the slot and `environmentFailed` means the controller exhausted its retries before creation. Outside the console login, authorized RDP queue reads can still succeed with `sandbox.available=false`.
 - After a reboot or sign-in change, `archived=true` marks an interrupted job closed as a failure. `releaseEvidence=verifiedVacant` records two empty instance checks. Staged input may remain. Verified terminal results stay intact. MCP can read the outcome. Use [local recovery](../prototypes/sandbox/README.md#已重启或重新登录) to check a previous login.
 
 ## Run a test
@@ -100,7 +100,7 @@ Recovery preserves queue position and the original deadline. It checks the login
 
 ## Cross-project comparisons
 
-PowerShell tests need a [review of the exact snapshot](security.en.md#review-a-powershell-script). Check that `rdp_inspect` returns `autoApproval.approved=true` and `scope=scriptSnapshot`. The execution level stays `unknown` for scripts. If a check fails, review the grant and dependencies before proceeding.
+Automatic managed RDP runs of PowerShell tests need a [review of the exact snapshot](security.en.md#review-a-powershell-script). Check that `rdp_inspect` returns `autoApproval.approved=true` and `scope=scriptSnapshot`. The execution level stays `unknown` for scripts. External RDP uses separate one-time consent.
 
 When the user requests a comparison, prefer `rdp_compare` with `runs`. Check each suite's approval with `rdp_inspect` and replace the sample digests with the registered 64-character lowercase hexadecimal `snapshot` values. To compare two builds, register each under a distinct project name.
 
@@ -145,7 +145,10 @@ If `runnerUnavailable` occurs, inspect `failureStage` for `cliStart`, `cliPipe`,
 
 ## Use an external RDP session
 
-1. Call `rdp_sessions` and ask the user to identify the dedicated test connection. Use `rdp_preflight` to verify an active, separate external RDP session under the same account. Review `requirements`, `snapshot` and any `cleanupApp`. Use only standard-user `asInvoker` applications or manually reviewed scripts that require interaction. Administrator and `uiAccess` suites are rejected.
+Ordinary scripts in the preview need a connection running `0.4.0-preview.3` or newer. If an older connection reports `invalidReceipt` after an upgrade, check locally with `& $entry -Action preflight -Project $project -Suite $suite -SessionId $sessionId`. If the local check returns `scriptReviewRequired=true` and the connection lacks this field, reconnect MCP and check again. Do not resubmit, issue another permit or switch execution paths.
+
+1. Call `rdp_sessions` and ask the user to identify the dedicated test connection. Use `rdp_preflight` to verify an active, separate external RDP session under the same account. Review `requirements`, `snapshot` and any `cleanupApp`. With `channel=rdp` and `sessionId`, `rdp_plan` performs the same checks before estimating resources. Stop on `externalSessionUnavailable` or `unsupportedSuite`. Standard-user `asInvoker` applications and reviewed scripts are eligible. Administrator and `uiAccess` suites are rejected.
+   - Ordinary noninteractive scripts return `scriptReviewRequired=true`. Run [ReviewScript](security.en.md#review-a-powershell-script) locally and verify the script, interpreter, arguments and dependencies. For a single run, append `-ScriptReview $r.reviewHash` and the same optional `-ScriptDependency` list to step 2. Check `scriptReviewed=true` in step 3. Omit `Grant` and cleanup targets. The runner rechecks the binding at dispatch and launch. MCP accepts neither review hashes nor paths.
 2. Explain the project, suite, snapshot, session and purpose. **Only after explicit consent for this run**, run the following local command without elevation from the submitting session. Supply the verified values and your fresh `$requestId`. For a custom installation, pass the same `-InstallRoot` as MCP.
 
 ~~~powershell

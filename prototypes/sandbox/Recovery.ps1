@@ -134,6 +134,41 @@ function Get-LabInputStamp {
 
 function Save-LabCheckpoint { Write-LabRecord checkpoint $state }
 
+# Only the list operation is retryable. Before a queued claim the pump
+# still owns the wait. Afterwards this controller must retain the claim.
+function Confirm-LabStartSlot([switch]$BeforeClaim) {
+    $deadline=[math]::Min(420000L,(Get-LabMs)+60000L)
+    for($attempt=0;;$attempt++){
+        if(!$BeforeClaim -and [IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
+        if((Get-LabMs) -ge $deadline){throw 'sandboxServiceUnavailable'}
+        try{$busy=@(Get-LabInstances).Count -gt 0}
+        catch{
+            if($BeforeClaim){
+                $failure=[InvalidOperationException]::new('Sandbox inventory unavailable before claim.')
+                $failure.Data['sandboxWait']='sandboxServiceUnavailable'
+                throw $failure
+            }
+            if([IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
+            if($attempt -ge 3){throw 'sandboxServiceUnavailable'}
+            $state.listRetries=$attempt+1
+            for($left=2 -shl $attempt;$left -gt 0;$left--){
+                if((Get-LabMs) -ge $deadline){throw 'sandboxServiceUnavailable'}
+                Start-Sleep -Seconds 1
+                if([IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
+            }
+            continue
+        }
+        if(!$BeforeClaim -and [IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
+        if((Get-LabMs) -ge $deadline){throw 'sandboxServiceUnavailable'}
+        if($busy){
+            $failure=[InvalidOperationException]::new('sandboxOccupied')
+            if($BeforeClaim){$failure.Data['sandboxWait']='sandboxOccupied'}
+            throw $failure
+        }
+        return
+    }
+}
+
 function Resume-LabQueue($Record) {
     # The queue validates the original ticket and release record. A lost wakeup
     # can be repaired by reading the same terminal record again, even post-rename.

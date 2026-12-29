@@ -41,7 +41,9 @@ $r
 
 `ReviewScript` returns `approved=false` and a 64-character lowercase `reviewHash`. Inspect the registered copy, everything it invokes, its inputs and its actual dependencies. Scripts can read and modify user files. Hashes cannot determine whether code is safe or cover the entire system runtime and environment. If the review is incomplete, stop.
 
-**Only after separate, explicit approval of that review**, grant access locally with the original parameters and dependency list. MCP cannot issue or renew grants.
+**One run on external RDP**. After the user confirms the invocation, snapshot and dedicated session, run `& $entry -Action authorizeExternal @scope -SessionId $sessionId -RequestId $id -ScriptReview $r.reviewHash`. Preview and submit that ID using the [MCP instructions](mcp.en.md). Stop here. This one-use decision leaves `autoApproval.approved` unchanged.
+
+**Unattended managed RDP**. Only after separate, explicit consent for unattended runs, grant access locally with the original parameters and dependency list. MCP cannot issue or renew grants.
 
 ~~~powershell
 & $policy -Action Grant @scope -ScriptReview $r.reviewHash

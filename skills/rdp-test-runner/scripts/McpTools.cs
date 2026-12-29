@@ -25,7 +25,7 @@ internal sealed class McpTools(string shell, string entry, string root)
         ["rdp_projects"] = new("projects", "List registered projects, snapshots and suites for this account.", [], []),
         ["rdp_inspect"] = new("inspect", "Check the current snapshot, requirements and existing auto-approval before submitting.", ["project","suite"], []),
         ["rdp_sessions"] = new("sessions", "List candidate RDP session IDs only. Never select one automatically. Ask the user which dedicated desktop to use and check it with rdp_preflight.", [], []),
-        ["rdp_preflight"] = new("preflight", "Check a registered suite and a user-selected external RDP session without reserving a turn, granting access or requesting UAC.", ["project","suite","sessionId"], []),
+        ["rdp_preflight"] = new("preflight", "Check a registered suite and a user-selected external RDP session. No reservation or consent. When scriptReviewRequired, a local exact script review is required before one-use authorization.", ["project","suite","sessionId"], []),
         ["rdp_preview"] = new("preview", "Read one local external-test authorization by its request ID. This does not reserve the desktop, authorize a launch or exit, or request UAC.", ["jobId"], []),
         ["rdp_submit_external"] = new("submitExternal", "Submit only the exact locally authorized external RDP decision. Set channel=rdp to use dual-lane admission. No fallback or UAC.", ["project","suite","sessionId","snapshot","requestId"], ["channel","load","peakMiB"]),
         ["rdp_queue"] = new("queue", "Read the native RDP FIFO and optional sandbox FIFO. Do not sum positions across lanes.", [], []),
@@ -381,6 +381,7 @@ internal sealed class McpTools(string shell, string entry, string root)
             "exitCode stage reason dispatched session requestedAt started finished processExitCode probeExitCode workerPowerShell " +
             "managed interactive autoApproved approvalScope waitExpired queryTimedOut cancellationRequested");
         if (source["coordinatorRecovered"]?.GetValueKind() == JsonValueKind.True) result["coordinatorRecovered"] = true;
+        if (source["scriptReviewed"]?.GetValueKind() == JsonValueKind.True) result["scriptReviewed"] = true;
         if (Text(source["state"]) == "queued" && source["recoveryPending"] is JsonValue flag &&
             flag.TryGetValue<bool>(out var pending) && pending) result["recoveryPending"] = true;
         if (source["requirements"] is JsonObject requirements)
@@ -769,11 +770,14 @@ internal sealed class McpTools(string shell, string entry, string root)
                 Text(obj["phase"]) is not ("authorized" or "submitted" or "expired" or "unavailable" or "changed") ||
                 obj["canSubmit"]?.GetValue<bool>() != (Text(obj["phase"]) == "authorized") ||
                 obj["uacRequested"]?.GetValueKind() != JsonValueKind.False ||
+                (obj.ContainsKey("scriptReviewed") && !Boolean(obj["scriptReviewed"])) ||
                 obj["cleanupApps"] is not JsonArray apps || apps.Count > 16 ||
+                (obj["scriptReviewed"]?.GetValue<bool>() == true && apps.Count != 0) ||
                 apps.Any(x => !CleanupName(x)) || apps.Select(Text).Distinct(StringComparer.OrdinalIgnoreCase).Count() != apps.Count)
                 throw new InvalidDataException();
             foreach (string key in new[] { "id","expiresAt","phase","canSubmit","cleanupApps","uacRequested" })
                 result[key] = obj[key].DeepClone();
+            result["scriptReviewed"] = obj["scriptReviewed"]?.GetValue<bool>() ?? false;
         }
         else
         {
@@ -785,10 +789,13 @@ internal sealed class McpTools(string shell, string entry, string root)
                 needs["requiresAdministrator"]?.GetValueKind() != JsonValueKind.False ||
                 needs["uiAccess"]?.GetValueKind() != JsonValueKind.False ||
                 !Boolean(needs["requiresInteraction"]) || !Boolean(needs["script"]) ||
-                (needs["script"].GetValue<bool>()
-                    ? Text(needs["executionLevel"]) != "unknown" || !needs["requiresInteraction"].GetValue<bool>()
-                    : Text(needs["executionLevel"]) != "asInvoker"))
+                Text(needs["executionLevel"]) != (needs["script"].GetValue<bool>() ? "unknown" : "asInvoker"))
                 throw new InvalidDataException();
+            bool review = needs["script"].GetValue<bool>() && !needs["requiresInteraction"].GetValue<bool>();
+            if ((obj.ContainsKey("scriptReviewRequired") && !Boolean(obj["scriptReviewRequired"])) ||
+                (obj["scriptReviewRequired"]?.GetValue<bool>() ?? false) != review || (review && obj["cleanupApp"] != null))
+                throw new InvalidDataException();
+            result["scriptReviewRequired"] = review;
             result["requirements"] = Select(needs, "executionLevel uiAccess requiresAdministrator requiresInteraction script");
             result["recommendedMode"] = "interactive";
             result["authorizationRequired"] = true;
@@ -855,12 +862,13 @@ internal sealed class McpTools(string shell, string entry, string root)
     {
         if (Text(obj["channel"])!="sandbox" || !Valid("jobId",obj["id"]) || !Valid("project",obj["project"]) ||
             !Valid("suite",obj["suite"]) || !Valid("snapshot",obj["snapshot"]) || !Valid("repeat",obj["repeat"]) ||
-            Text(obj["state"]) is not ("queued" or "preparing" or "running" or "needsReview" or "passed" or "testFailed" or "cancelled"))
+            Text(obj["state"]) is not ("queued" or "preparing" or "running" or "needsReview" or "passed" or "testFailed" or "environmentFailed" or "cancelled"))
             throw new InvalidDataException();
         var result=Select(obj,"id channel state project suite snapshot sequence position repeat claimedAt queuedAt waitExpired queryTimedOut " +
                               "readyMs elapsedMs memoryMiB stopVerified inputRemoved exitCode cancellationRequested");
         if (Text(obj["approvalScope"])=="sandboxSnapshot") result["approvalScope"]="sandboxSnapshot";
-        if (Text(obj["reason"]) is "peerBusy" or "physicalMemory" or "commitMemory" or "cpuBusy" or "sampleUnavailable"
+        if (obj["beforeCreation"]?.GetValueKind()==JsonValueKind.True) result["beforeCreation"]=true;
+        if (Text(obj["reason"]) is "peerBusy" or "physicalMemory" or "commitMemory" or "cpuBusy" or "sampleUnavailable" or "sandboxPreparationTimeout"
             or "startBusy" or "sandboxOccupied" or "sandboxServiceUnavailable" or "queueTimeout" or "interruptedBeforeClaim"
             or "previousLogin" or "previousBoot" or "staleBeforeStart" or "loginUnverified" or "originalLoginPresent"
             or "controllerActive" or "ownerMissing" or "ownerMismatch" or "instancePresent" or "otherInstance"
@@ -907,6 +915,12 @@ internal sealed class McpTools(string shell, string entry, string root)
             (state=="preparing" && channel=="rdp")) {
             if (code!=0 && !(code==3 && obj["waitExpired"]?.GetValueKind()==JsonValueKind.True)) throw new InvalidDataException();
             var plan=Select(obj,"id state channel admitted requiresExternalDecision dispatched canResume canResubmit waitExpired queryTimedOut");
+            if (obj.ContainsKey("scriptReviewRequired")) {
+                if (!Boolean(obj["scriptReviewRequired"]) || (obj["scriptReviewRequired"].GetValue<bool>() &&
+                    (channel!="rdp" || !args.ContainsKey("sessionId") || obj["requiresExternalDecision"]?.GetValueKind()!=JsonValueKind.True)))
+                    throw new InvalidDataException();
+                plan["scriptReviewRequired"]=obj["scriptReviewRequired"].DeepClone();
+            }
             if (Valid("project",obj["reason"])) plan["reason"]=Text(obj["reason"]);
             if (obj["context"] is JsonObject ctx) plan["context"]=Select(ctx,"Eligible SandboxAvailable SandboxBusy RdpAvailable RdpBusy Warm managedState externalSession");
             AddRouting(obj,plan);
@@ -917,7 +931,7 @@ internal sealed class McpTools(string shell, string entry, string root)
         if (state=="passed" && code!=0) throw new InvalidDataException();
         if (channel=="sandbox") {
             if (action=="submit" && Text(obj["approvalScope"])!="sandboxSnapshot") throw new InvalidDataException();
-            return new(SandboxReceipt(obj),state=="needsReview");
+            return new(SandboxReceipt(obj),state is "needsReview" or "environmentFailed");
         }
         Reply response=action!="submit" ? new(Summary(obj),false) :
             args.ContainsKey("sessionId") ? ExternalSubmit(obj,args,state,code) : ManagedSubmit(obj,args,state,code);

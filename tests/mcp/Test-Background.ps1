@@ -33,7 +33,7 @@ function Check-SkillWait($Ticket) {
         $Ticket.State='failed'
         $Ticket.Reason='queueTimeout'
         $store.SetHead($Ticket,$false)
-        Check ($child.WaitForExit(10000) -and $child.ExitCode -eq 1 -and ($read.Result|ConvertFrom-Json).state -eq 'testFailed') 'Default wait missed terminal receipt.'
+        Check ($child.WaitForExit(10000) -and $child.ExitCode -eq 1 -and ($read.Result|ConvertFrom-Json).state -eq 'environmentFailed') 'Queue expiry reported a test run.'
     }finally{
         if(!$child.HasExited){$child.Kill()}
         $child.Dispose()
@@ -191,8 +191,26 @@ function Get-LabInstances {}
     $store.Admit($head)
     Check-SkillWait $head
     $interrupted=Call $one rdp_queue
-    Check (!$interrupted.count -and $interrupted.sandbox.items[0].state -eq 'testFailed') 'Partial archive broke the queue.'
+    Check (!$interrupted.count -and $interrupted.sandbox.items[0].state -eq 'environmentFailed') 'Partial archive broke the queue.'
     $store.SetHead($head,$true)
+    $head.Id=[guid]::NewGuid().ToString('N')
+    $head.Sequence++
+    $head.ClaimedAt=[datetimeoffset]::UtcNow
+    $head.Reason='sandboxServiceUnavailable'
+    $head.Intent=Get-TicketIntent $head
+    $store.Admit($head)
+    $store.SetHead($head,$true)
+    $early=Get-Content "$labBase\$key\result.json" -Raw|ConvertFrom-Json -DateKind String
+    $early.lab=$head.Id
+    $early.state='failed'
+    $early.results=@()
+    $early.stopVerified=$false
+    $early.PSObject.Properties.Remove('stagedMs')
+    $dir=[IO.Directory]::CreateDirectory("$labBase\$($head.Id)").FullName
+    [IO.File]::WriteAllText("$dir\result.json",($early|ConvertTo-Json -Depth 8))
+    $unavailable=Call $one rdp_status @{jobId=$head.Id} -Reject
+    Check ($unavailable.state -ceq 'environmentFailed' -and $unavailable.beforeCreation -and
+        $unavailable.reason -ceq 'sandboxServiceUnavailable' -and !$unavailable.items) 'Service outage reported a failed guest test.'
     $head.Id=[guid]::NewGuid().ToString('N')
     $head.Sequence++
     $head.ClaimedAt=[datetimeoffset]::UtcNow

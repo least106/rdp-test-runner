@@ -287,6 +287,12 @@ function Write-External($Action,$Key,$Session) {
             18 { $reply.requirements.script=$false }
             19 { $reply.requirements.executionLevel='highestAvailable'; $reply.requirements.script=$false }
             20 { $reply.requirements.uiAccess=$true }
+            21 { $reply.scriptReviewRequired='true' }
+            22 { $reply.scriptReviewRequired=$true }
+            23 { $reply.requirements.requiresInteraction=$false; $reply.scriptReviewRequired=$true }
+            24 { $reply.requirements.requiresInteraction=$false; $reply.cleanupApp=$null; $reply.scriptReviewRequired=$false }
+            25 { $reply.requirements.requiresInteraction=$false; $reply.cleanupApp=$null; $reply.scriptReviewRequired=$true
+                $reply.reviewHash='private-digest'; $reply.dependencies=@('private-path') }
         }
     } elseif ($Action -eq 'preview') {
         $reply.id=$Key
@@ -544,7 +550,7 @@ switch ($action) {
     $reply = Read-McpTestReply $server
     Assert-Mcp ($reply.result.protocolVersion -ceq '2025-11-25') 'Failed version negotiation.'
     Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and
-        $reply.result.serverInfo.version -ceq '0.4.0-preview.2') 'Stale MCP package version.'
+        $reply.result.serverInfo.version -ceq '0.4.0-preview.3') 'Stale MCP package version.'
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/list","id":1}' -32600
     Send-McpTestMessage $server @{jsonrpc='2.0';method='notifications/initialized'}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/list';id=2}
@@ -759,7 +765,11 @@ switch ($action) {
     $v=$r.structuredContent
     Assert-Mcp (!$r.isError -and !$v.requirements.script -and !$v.requirements.requiresInteraction -and $v.interactive -and
         $null -eq $v.cleanupApp -and $v.requirements.executionLevel -ceq 'asInvoker') 'Ordinary EXE preflight failed.'
-    foreach ($num in 11..20) {
+    $scriptCheck=$pf.Clone();$scriptCheck.sessionId=25
+    $r=Invoke-McpTestTool $server rdp_preflight $scriptCheck
+    Assert-Mcp (!$r.isError -and $r.structuredContent.scriptReviewRequired -and
+        ($r|ConvertTo-Json -Depth 12) -notmatch 'private-') 'External script review metadata escaped the client.'
+    foreach ($num in 11..24) {
         $bad=$pf.Clone(); $bad.sessionId=$num
         $r=Invoke-McpTestTool $server rdp_preflight $bad
         $reason=switch ($num) { 11 {'externalSessionUnavailable'} 12 {'unsupportedSuite'} default {'invalidReceipt'} }

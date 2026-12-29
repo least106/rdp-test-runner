@@ -480,6 +480,14 @@ function Get-RdpReviewedArguments($Bound) {
     $argv[5..($argv.Count-1)]
 }
 
+function Assert-RdpStandardScript([string]$File) {
+    $errors=$null
+    $ast=[Management.Automation.Language.Parser]::ParseFile($File,[ref]$null,[ref]$errors)
+    if ($errors.Count -or $ast.ScriptRequirements.IsElevationRequired) {
+        throw 'Script syntax errors or an explicit administrator requirement prevent review.'
+    }
+}
+
 function Get-RdpScriptReview($Config,$Project,$Suite,$Sid,$Bound,[string[]]$Dependencies) {
     $shell=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PowerShell\7\pwsh.exe'
     if ($Sid -cne $Config.targetSid -or $Sid -cne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -or
@@ -499,11 +507,7 @@ function Get-RdpScriptReview($Config,$Project,$Suite,$Sid,$Bound,[string[]]$Depe
         ($cwd -ine $root -and !$cwd.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase))) {
         throw 'Script entry and working directory must be in this snapshot.'
     }
-    $errors=$null
-    $ast=[Management.Automation.Language.Parser]::ParseFile($file,[ref]$null,[ref]$errors)
-    if ($errors.Count -or $ast.ScriptRequirements.IsElevationRequired) {
-        throw 'Script syntax errors or an explicit administrator requirement prevent review.'
-    }
+    Assert-RdpStandardScript $file
     $envMap=[ordered]@{}
     [string[]]$keys=@($Bound.Environment.Keys)
     [array]::Sort($keys,[StringComparer]::Ordinal)
@@ -540,6 +544,21 @@ function Get-RdpScriptMismatch($Config,$Project,$Suite,$Sid,$Bound,$Grant) {
         $current=Get-RdpScriptReview $Config $Project $Suite $Sid $Bound $Grant.dependencies
         if ($current.reviewHash -cne $Grant.reviewHash) { return 'scriptReviewChanged' }
     } catch { return 'scriptReviewUnavailable' }
+}
+
+# External permits and managed grants share the invocation digest, never the authority.
+function Assert-RdpExternalScript($Config,$Request,$Sid,$Bound) {
+    $required=$Request.PSObject.Properties['externalLogon'] -and $Bound.IsScript -and !$Bound.RequiresInteraction
+    if (!$required -and !$Request.PSObject.Properties['externalScriptReview']) { return }
+    if ($required -and !$Request.confirmCleanup -and !$Request.promptForCleanup -and
+        !@($Request.overrides.PSObject.Properties).Count -and
+        !(Get-RdpScriptMismatch $Config $Request.project $Request.suite $Sid $Bound $Request.externalScriptReview)) {
+        Assert-RdpExternalBinding $Request $Sid
+        return
+    }
+    $failure=[InvalidOperationException]::new('External script review missing or changed. Review the exact invocation again.')
+    $failure.Data['rdpReason']='scriptReviewChanged'
+    throw $failure
 }
 
 function Get-RdpAutoApproval($Config,$Project,$Suite,$Sid,$Bound,$Requirements,$Overrides) {
@@ -1219,6 +1238,7 @@ function Set-RdpRunningStatus($Status, $Started, $Request, [string]$SubmitterSid
         if ($Started.PSObject.Properties[$key]) { $Status[$key] = $Started.$key }
     }
     if ($Started.autoApproved -is [bool]) { $Status.autoApproved = $Started.autoApproved }
+    if ($external -and $Request.externalScriptReview -and [object]::Equals($Started.scriptReviewed,$true)) { $Status.scriptReviewed=$true }
 }
 
 function Get-RdpStatus($Config, $Request, [string]$Inbox, [string]$SubmitterSid) {

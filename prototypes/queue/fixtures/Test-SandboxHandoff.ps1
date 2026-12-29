@@ -109,6 +109,49 @@ try{
         throw "Service retry, cancellation or order mismatch ($rpc, $backoff, $order, $log)."
     }
     'PASS repeated list cancellation preserves FIFO and honours only the explicit cancellation'
+    # Leave the pump query healthy and cancel only the controller's reads.
+    # Include the immediate list retry and two more failed inventory rounds.
+    foreach($phase in 'preparing','running'){
+        $requests=@(10..12|ForEach-Object {New-Head $_ queued})
+        $claims=[Collections.Generic.List[string]]::new()
+        $order.Clear()
+        $fixture=@{faults=0;backoff=@()}
+
+        function Invoke-Wsb($Tokens){
+            if($Tokens[0] -cne 'list'){throw 'Unexpected mutation.'}
+            if($head.State -ceq $phase -and $fixture.faults -lt 6){
+                $fixture.faults++
+                throw [OperationCanceledException]::new('Service interrupted.')
+            }
+            @{WindowsSandboxEnvironments=@()}
+        }
+        function Start-Sleep($Seconds){
+            $fixture.backoff+=$Seconds
+            $pending=$store.Pending()
+            $waiting=if($phase -ceq 'preparing'){'queued'}else{'running'}
+            if($fixture.backoff.Count -gt 14 -or $pending.Length -ne 3 -or $pending[0].Id -cne $requests[0].Id -or
+               $pending[0].State -cne $waiting -or $pending[1].ClaimedAt -or $pending[2].ClaimedAt){
+                throw "Inventory outage lost the original slot in $phase."
+            }
+            if($fixture.backoff.Count -eq 1){$store.Cancel($requests[1])}
+        }
+        function Complete-FakeGuest {
+            $root=Join-Path $labBase $head.Id
+            $state=@{epochMs=[Environment]::TickCount64}
+            Confirm-LabStartSlot -BeforeClaim
+            Confirm-SandboxClaim $head
+            $claims.Add($head.Id)
+            Confirm-LabStartSlot
+            $order.Add($head.Id)
+            Add-VerifiedReceipt $head
+        }
+        Invoke-SandboxPump ($store.TryPump())
+        $expected=$requests[0].Id+','+$requests[2].Id
+        if($store.Pending().Length -or $fixture.faults -ne 6 -or $claims -join ',' -cne $expected -or
+           $order -join ',' -cne $expected -or ($fixture.backoff|Measure-Object -Sum).Sum -ne 14 -or
+           $store.Find($requests[1].Id).State -cne 'cancelled'){throw "Controller retry failed in $phase."}
+        "PASS $phase inventory failure preserves FIFO and one claim per admitted ticket"
+    }
 }finally{
     if($sandbox.Parent.FullName -eq [IO.Path]::GetTempPath().TrimEnd('\') -and $sandbox.Name.StartsWith('sandbox-handoff-')){
         $sandbox.Delete($true)

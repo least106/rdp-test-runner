@@ -103,6 +103,7 @@ Assert-Lane none @{Channel='auto';RequiresHost=$true;Network='offline'}
 # Exercise the planner as well as the policy. Calling Get-StartBudget with a literal
 # 'light' would miss an interactive request being reclassified before admission.
 . "$PSScriptRoot\Admission.ps1"
+. "$PSScriptRoot\..\..\src\queue\External.ps1"
 $ApprovedOnly=$false
 . "$PSScriptRoot\..\sandbox\Sandbox.ps1"
 $config=@{}
@@ -114,16 +115,29 @@ function Get-SandboxPeer { 'light' }
 function Get-RdpLaneQueue { @{count=0;paused=$false;handoffBlocked=$false} }
 function Get-HostSample { $sample }
 function Get-TicketIntent { 'offline' }
+function Assert-RdpName {}
+function Get-RdpExternalSession { if($gone){throw 'External session unavailable.'} }
+function Get-RdpScriptReview { if($invalid){throw 'Invalid script.'}; @{reviewHash='0'*64} }
+function Assert-RdpStandardScript { if($invalid){throw 'Invalid script.'} }
 function Assert-ExternalPlan([string]$Expected,[string]$Load='light',[int]$Peak=0,
-    [string]$Level='asInvoker',[switch]$ScriptEntry,[switch]$Admin,[switch]$UiAccess,[switch]$HighLoad) {
-    $boundFixture=@{Snapshot='a'*64;IsScript=$ScriptEntry.IsPresent;HighLoadApps=@(if($HighLoad){'render.exe'})}
-    $requirementsFixture=@{executionLevel=$Level;requiresInteraction=$true;requiresAdministrator=$Admin.IsPresent
+    [string]$Level='asInvoker',[switch]$ScriptEntry,[switch]$Admin,[switch]$UiAccess,[switch]$HighLoad,
+    [switch]$Plain,[switch]$Invalid,[switch]$Gone) {
+    $boundFixture=@{Snapshot='a'*64;IsScript=$ScriptEntry.IsPresent;HighLoadApps=@(if($HighLoad){'render.exe'})
+        Arguments=@(1,2,3,4,5,'sample.ps1')}
+    $requirementsFixture=@{executionLevel=$Level;requiresInteraction=!$Plain;requiresAdministrator=$Admin.IsPresent
         uiAccess=$UiAccess.IsPresent;script=$ScriptEntry.IsPresent}
     $ticket=[pscustomobject]@{Id='b'*32;Requested='rdp';Channel='rdp';SessionId=7;Project='sandbox-manual'
         Suite='confirm';Snapshot=$boundFixture.Snapshot;Load=$Load;PeakMiB=$Peak;Network='any';Repeat=1
         RequiresHost=$false;EffectiveLoad=$null;Intent=$null;RouteReason=$null;BlockedAt=$null}
     $plan=Resolve-ChannelPlan $ticket
+    if($Expected -in 'unsupportedSuite','externalSessionUnavailable'){
+        if($plan.state -cne 'blocked' -or $plan.channel -cne 'none' -or $plan.reason -cne $Expected -or
+            $plan.context.RdpAvailable -or $plan.PSObject.Properties['budget']){throw "Expected $Expected without admission"}
+        $script:checks++
+        return
+    }
     if($plan.channel -cne 'rdp' -or !$plan.requiresExternalDecision -or $plan.context.Eligible -or
+        !$plan.context.RdpAvailable -or $plan.context.externalSession -ne 7 -or $plan.scriptReviewRequired -ne $Plain.IsPresent -or
         $plan.routing.load -cne $Expected -or $plan.budget.allowed -ne ($Expected -eq 'light')){
         throw "Expected external RDP load $Expected, got $($plan|ConvertTo-Json -Compress -Depth 5)"
     }
@@ -135,8 +149,12 @@ Assert-ExternalPlan normal -Load normal
 Assert-ExternalPlan heavy -Load heavy
 Assert-ExternalPlan heavy -HighLoad
 Assert-ExternalPlan heavy -Peak 1281
-Assert-ExternalPlan normal -ScriptEntry
-Assert-ExternalPlan normal -Admin
-Assert-ExternalPlan normal -UiAccess
-Assert-ExternalPlan normal -Level unknown
+Assert-ExternalPlan normal -ScriptEntry -Level unknown
+Assert-ExternalPlan normal -ScriptEntry -Level unknown -Plain
+Assert-ExternalPlan unsupportedSuite -ScriptEntry -Level unknown -Plain -Invalid
+Assert-ExternalPlan unsupportedSuite -ScriptEntry -Level unknown -Invalid
+Assert-ExternalPlan unsupportedSuite -Admin
+Assert-ExternalPlan unsupportedSuite -UiAccess
+Assert-ExternalPlan unsupportedSuite -Level unknown
+Assert-ExternalPlan externalSessionUnavailable -Gone
 "PASS: $script:checks offline routing checks"

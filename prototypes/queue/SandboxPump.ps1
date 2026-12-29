@@ -63,11 +63,17 @@ function Wait-ArchiveRetry($Review,$Attempts) {
     Start-Sleep -Seconds 5
     $true
 }
+function Wait-SandboxInventory($Ticket,$Reason,[ref]$Delay) {
+    if($Ticket.State -cne 'queued' -or $Ticket.Reason -cne $Reason){Save-Head $Ticket 'queued' $Reason $false}
+    Start-Sleep -Seconds $Delay.Value
+    $Delay.Value=[math]::Min(20,$Delay.Value*2)
+}
 function Invoke-SandboxPump($pump) {
     if(!$pump){return}
     $retired=[Collections.Generic.List[string]]::new()
     $attempts=0
     $delay=2
+    $waitingId=$null
     try{
         while($true){
             $gate=$store.Admission()
@@ -81,6 +87,7 @@ function Invoke-SandboxPump($pump) {
                 }
             }finally{$gate.Dispose()}
             $labPath="$labBase\$($head.Id)"
+            if($head.Id -cne $waitingId){$waitingId=$head.Id;$delay=2;$attempts=0}
             try{
                 Assert-Ticket $head -Historical
                 # A fresh pump may be the first caller after sign-in. Never take
@@ -90,6 +97,9 @@ function Invoke-SandboxPump($pump) {
                     $review=Invoke-SandboxArchive $head.Id -Commit
                     if($review.archived){$attempts=0;continue}
                     if(Wait-ArchiveRetry $review ([ref]$attempts)){continue}
+                    # The terminal write and the move to history are separate.
+                    # A blocked move never replaces a durable test outcome.
+                    if($head.State -cin 'completed','failed','cancelled'){return}
                     $blocked=if(!$head.ClaimedAt -and $head.State -cin 'queued','preparing'){$head.State}else{'needsReview'}
                     Save-Head $head $blocked $review.reason $false
                     return
@@ -150,13 +160,10 @@ function Invoke-SandboxPump($pump) {
                     catch{
                         # A cancelled list RPC is not a user cancellation. Retry
                         # only this read, without consuming a claim or the FIFO.
-                        if($head.Reason -ne 'sandboxServiceUnavailable'){Save-Head $head 'queued' 'sandboxServiceUnavailable' $false}
-                        Start-Sleep -Seconds $delay
-                        $delay=[math]::Min(20,$delay*2)
+                        Wait-SandboxInventory $head 'sandboxServiceUnavailable' ([ref]$delay)
                         continue
                     }
                 }
-                $delay=2
                 if($busy){
                     if($head.Reason -ne 'sandboxOccupied'){Save-Head $head 'queued' 'sandboxOccupied' $false}
                     Start-Sleep -Seconds 3
@@ -178,6 +185,13 @@ function Invoke-SandboxPump($pump) {
                 $null=& "$sandboxDir\Invoke-SandboxLab.ps1" @plan -InstallRoot $InstallRoot
                 if(!(Confirm-Final $head)){throw 'No final receipt.'}
             }catch{
+                if($head.State -cin 'completed','failed','cancelled'){throw}
+                $wait=$_.Exception.Data['sandboxWait']
+                if($wait -cin 'sandboxServiceUnavailable','sandboxOccupied' -and !$head.ClaimedAt -and
+                   $head.State -ceq 'preparing' -and !(Test-Path -LiteralPath $labPath)){
+                    Wait-SandboxInventory $head $wait ([ref]$delay)
+                    continue
+                }
                 $message=$_.Exception.GetBaseException().Message
                 if(!$head.ClaimedAt -and $_.Exception.GetBaseException() -is [OperationCanceledException] -and
                    $store.Find($head.Id).CancelRequested){

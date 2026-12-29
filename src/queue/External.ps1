@@ -19,18 +19,27 @@ function Get-RdpExternalSession($Config,$Identity,[int]$Session) {
     } catch { throw 'External session unavailable.' }
 }
 
-function Get-RdpExternalSuite($Config,$Identity,$Project,$Suite) {
+function Get-RdpExternalSuite($Config,$Identity,$Project,$Suite,$Binding=$null,$Needs=$null,[string[]]$Dependencies=@()) {
     Assert-RdpName $Project
     Assert-RdpName $Suite
-    $binding=Resolve-RdpSuite $Config $Project $Suite $Identity.UserSid ([pscustomobject]@{})
-    $needs=Get-RdpRequirements $binding
-    # A reviewed interaction script can observe manually launched apps.
-    # This does not authorize unverified scripts for automatic execution.
-    if ($needs.requiresAdministrator -or $needs.uiAccess -or
-        ($needs.executionLevel -cne 'asInvoker' -and !($needs.script -and $needs.requiresInteraction))) {
+    if (!$Binding) { $Binding=Resolve-RdpSuite $Config $Project $Suite $Identity.UserSid ([pscustomobject]@{}) }
+    if (!$Needs) { $Needs=Get-RdpRequirements $Binding }
+    if ($Needs.requiresAdministrator -or $Needs.uiAccess -or $Needs.script -ne $Binding.IsScript -or
+        ($Needs.script -and $Needs.executionLevel -cne 'unknown') -or
+        (!$Needs.script -and $Needs.executionLevel -cne 'asInvoker')) {
         throw 'External suite unsupported.'
     }
-    [pscustomobject]@{bound=$binding;requirements=$needs}
+    $review=$null
+    if ($Needs.script) {
+        try {
+            if ($Needs.requiresInteraction) {
+                Assert-RdpStandardScript $Binding.Arguments[5]
+            } else {
+                $review=Get-RdpScriptReview $Config $Project $Suite $Identity.UserSid $Binding $Dependencies
+            }
+        } catch { throw 'External suite unsupported.' }
+    }
+    [pscustomobject]@{bound=$Binding;requirements=$Needs;review=$review}
 }
 
 function Get-RdpExternalPath($Config,[string]$Id) {
@@ -50,7 +59,8 @@ function Get-RdpExternalPreview($Permit,[string]$Phase) {
     elseif ($Permit.cleanup.image) { $images=@($Permit.cleanup.image) }
     [pscustomobject]@{id=$Permit.id;project=$Permit.project;suite=$Permit.suite;snapshot=$Permit.snapshot
         session=$Permit.session;managed=$false;interactive=$true;phase=$Phase;expiresAt=$Permit.expiresAt
-        canSubmit=($Phase -ceq 'authorized');cleanupApps=$images;uacRequested=$false}
+        canSubmit=($Phase -ceq 'authorized');cleanupApps=$images;uacRequested=$false
+        scriptReviewed=[bool]$Permit.scriptReview}
 }
 
 function Assert-RdpExternalIdFree($Config,$Inbox,$Id) {
@@ -65,9 +75,18 @@ function New-RdpExternalPermit($Config,$Identity,$Inbox,$Options) {
     $path=Get-RdpExternalPath $Config $id
     $session=[int]$Options['--session']
     $wts=Get-RdpExternalSession $Config $Identity $session
-    $spec=Get-RdpExternalSuite $Config $Identity $Options['--project'] $Options['--suite']
+    [string[]]$dependencies=@()
+    if ($Options.ContainsKey('--script-dependencies')) { $dependencies=$Options['--script-dependencies'].Split('|') }
+    $spec=Get-RdpExternalSuite $Config $Identity $Options['--project'] $Options['--suite'] -Dependencies $dependencies
     $bound=$spec.bound
     if ($bound.Snapshot -cne $Options['--snapshot']) { throw 'External binding changed.' }
+    if ($spec.review) {
+        if ($spec.review.reviewHash -cne $Options['--script-review']) {
+            throw 'Review the exact script invocation with ReviewScript and provide its matching -ScriptReview hash.'
+        }
+    } elseif ($Options.ContainsKey('--script-review') -or $dependencies.Count) {
+        throw 'Only standard non-interactive scripts accept a review hash.'
+    }
     $cleanup=$null
     if ($Options.ContainsKey('--cleanup-description') -or $Options.ContainsKey('--cleanup-paths')) {
         $description=$Options['--cleanup-description']
@@ -92,6 +111,10 @@ function New-RdpExternalPermit($Config,$Identity,$Inbox,$Options) {
             snapshot=$bound.Snapshot;registration=$bound.RegistrationId;sid=$Identity.UserSid
             origin=$Identity.Session;originLogon=$wts.origin;session=$session;logon=$wts.logon
             issuedAt=$now.ToString('o');expiresAt=$now.AddMinutes(5).ToString('o');cleanup=$cleanup}
+        if ($spec.review) {
+            $permit | Add-Member NoteProperty scriptReview ([pscustomobject]@{
+                reviewHash=$spec.review.reviewHash;dependencies=@(foreach ($d in $spec.review.dependencies) { $d.path })})
+        }
         Write-RdpJson $path $permit
     } finally { Exit-RdpLifecycle $gate }
     Get-RdpExternalPreview $permit 'authorized'
@@ -119,8 +142,11 @@ function Test-RdpExternalScope($Config,$Identity,$Permit) {
     catch { return 'unavailable' }
     if ($wts.logon -cne $p.logon -or $wts.origin -cne $p.originLogon) { return 'changed' }
     try {
-        $spec=Get-RdpExternalSuite $Config $Identity $p.project $p.suite
+        if ($p.scriptReview -and ($p.scriptReview.dependencies -isnot [array] -or $p.scriptReview.reviewHash -isnot [string])) { return 'changed' }
+        $spec=Get-RdpExternalSuite $Config $Identity $p.project $p.suite -Dependencies $p.scriptReview.dependencies
         if ($spec.bound.Snapshot -cne $p.snapshot -or $spec.bound.RegistrationId -cne $p.registration) { return 'changed' }
+        if ([bool]$spec.review -ne [bool]$p.scriptReview -or
+            ($spec.review -and $spec.review.reviewHash -cne $p.scriptReview.reviewHash)) { return 'changed' }
         if ($p.cleanup) {
             $c=$p.cleanup
             if (!$spec.requirements.requiresInteraction -or $c.registration -cne $p.registration -or
@@ -183,6 +209,7 @@ function Invoke-RdpExternalSubmission($Config,$Identity,$Inbox,$Options,[switch]
             requireAutoApproval=$false;approvalId=$null;interactive=$true;managed=$false;ownerToken=$null
             externalLogon=$p.logon;externalRegistration=$p.registration
             overrides=[pscustomobject]@{};intent=$intent;requestedAt=$null}
+        if ($p.scriptReview) { $request | Add-Member NoteProperty externalScriptReview $p.scriptReview }
         if ($p.cleanup) {
             $request | Add-Member NoteProperty confirmCleanup $p.cleanup
             $request | Add-Member NoteProperty cleanupGraceSeconds 60
@@ -206,7 +233,7 @@ function Invoke-RdpExternalCommand($Config,$Identity,$Inbox,[string[]]$Tokens) {
     }
     $allowed=@('--project','--suite','--session')
     if ($action -ne 'preflight') { $allowed+=@('--snapshot','--request-id') }
-    if ($action -eq 'authorizeexternal') { $allowed+=@('--cleanup-paths','--cleanup-description') }
+    if ($action -eq 'authorizeexternal') { $allowed+=@('--cleanup-paths','--cleanup-description','--script-review','--script-dependencies') }
     if ($action -eq 'submitexternal') { $allowed+='--start-reserve-mib' }
     $options=@{}
     for ($n=1;$n -lt $Tokens.Count;$n+=2) {
@@ -225,7 +252,7 @@ function Invoke-RdpExternalCommand($Config,$Identity,$Inbox,[string[]]$Tokens) {
         $spec=Get-RdpExternalSuite $Config $Identity $project $suite
         return [pscustomobject]@{project=$project;suite=$suite;snapshot=$spec.bound.Snapshot;session=$session
             managed=$false;interactive=$true;recommendedMode='interactive';requirements=$spec.requirements
-            authorizationRequired=$true;cleanupApp=$spec.bound.CleanupTarget.image}
+            authorizationRequired=$true;scriptReviewRequired=[bool]$spec.review;cleanupApp=$spec.bound.CleanupTarget.image}
     }
     if ($options['--snapshot'] -cnotmatch '\A[a-f0-9]{64}\z' -or
         ![RdpTest.QueueStore]::ValidId($options['--request-id'])) { throw 'Provide the exact snapshot and request ID.' }

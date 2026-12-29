@@ -11,7 +11,7 @@ $kit = .\Install-Skill.ps1 -SkillsDirectory (Join-Path $env:TEMP ([guid]::NewGui
 Set-Location -LiteralPath $kit
 ~~~
 
-已有执行器时从此目录执行[升级](#升级)，成功后用同一包更新 Skill。新机按下文初始化。重新连接 MCP 后应可发现 `rdp_plan`。预览服务标识为 `0.4.0-preview.2`，复用 `0.3.22.0` 的宿主程序集。原 RDP 用法无需开启沙盒。要运行断网沙盒，请先核对[所需组件和快照授权](../skills/rdp-test-runner/references/setup.md#断网沙盒)。
+已有执行器时从此目录执行[升级](#升级)，成功后用同一包更新 Skill。新机按下文初始化。重新连接 MCP 后应可发现 `rdp_plan`。预览服务标识为 `0.4.0-preview.3`，复用 `0.3.22.0` 的宿主程序集。原 RDP 用法无需开启沙盒。要运行断网沙盒，请先核对[所需组件和快照授权](../skills/rdp-test-runner/references/setup.md#断网沙盒)。
 
 ## 运行环境
 

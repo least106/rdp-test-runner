@@ -41,7 +41,7 @@ approval_mode = "prompt"
 - `blocked` 或 `deferred` 且 `admitted=false` 时没有新任务入队。资源恢复后同一 ID 再提交会先查已有决定。已入队的沙盒会等资源恢复。双通道 RDP 在派发前再采样，不足时保留排位。两边均不抢占在跑的任务。详见[预算规则](../prototypes/queue/README.md)。
 - 用 `rdp_status`、`rdp_wait` 查询原 ID。`running` 表示已领取，应用窗口可能尚未就绪。沙盒的 `passed` 还需核对每项 `exitCode`、回收标记和项目断言。遇到 `dispatchUnknown` 或 `needsReview` 保留原 ID，按[恢复说明](../prototypes/queue/README.md#中断和交接)处理。MCP 不接受本机路径、运行库或恢复授权。
 
-- `queryTimedOut=true` 说明最后一次查询超时，返回的可能是上次状态。`sandboxServiceUnavailable` 会保留队首并退避。非控制台调用仍可查询有权读取的 RDP 队列，`sandbox.available=false` 表示无法读取沙盒队列。
+- `queryTimedOut=true` 说明最后一次查询超时，返回的可能是上次状态。遇到 `sandboxServiceUnavailable`，`queued` 表示仍保留排位，`environmentFailed` 表示创建前重试耗尽，测试没有运行。非控制台调用仍可查询有权读取的 RDP 队列，`sandbox.available=false` 表示无法读取沙盒队列。
 - [旧登录归档](../prototypes/sandbox/README.md#已重启或重新登录)后，`archived=true` 表示未完成的旧测试已按失败收尾。`releaseEvidence=verifiedVacant` 表示已核实实例不在，原输入可能仍保留。已核实的原终态保持不变。MCP 只能读取这些回执。
 
 ## 跑一次测试
@@ -103,7 +103,7 @@ approval_mode = "prompt"
 
 ## 跨项目对照
 
-普通 PowerShell 测试必须先完成[脚本快照审核](security.md#审核-powershell-脚本)。确认 `rdp_inspect` 返回 `autoApproval.approved=true` 和 `scope=scriptSnapshot`。脚本的执行级别仍显示 `unknown`。无权运行时，先检查授权和依赖，不能改成无审批提交。
+受管 RDP 自动执行普通 PowerShell 测试前，必须先完成[脚本快照审核](security.md#审核-powershell-脚本)。确认 `rdp_inspect` 返回 `autoApproval.approved=true` 和 `scope=scriptSnapshot`。脚本的执行级别仍显示 `unknown`。[指定外部 RDP](#指定外部-rdp) 有单独的一次性许可。
 
 用户明确要求对照时，优先向 `rdp_compare` 传入 `runs`。用 `rdp_inspect` 逐项核对自动审批，把示例摘要替换为当前登记的 64 位小写十六进制 `snapshot`。比较两个版本时，请先用不同项目名分别登记。
 
@@ -148,7 +148,10 @@ approval_mode = "prompt"
 
 ## 指定外部 RDP
 
-1. 用 `rdp_sessions` 列出候选，请用户确认哪一条连接专供本次测试。用 `rdp_preflight` 核对同账号、已连接且独立于工作桌面的外部会话，检查 `requirements`、`snapshot` 和可用的 `cleanupApp`。仅支持普通权限 `asInvoker` 程序或需交互并经人工核对的脚本。拒绝管理员及 `uiAccess` 用例。
+v0.4 预览的普通脚本需要 `0.4.0-preview.3` 或更新的连接。若更新后旧连接报 `invalidReceipt`，先在本机用 `& $entry -Action preflight -Project $project -Suite $suite -SessionId $sessionId` 只读核对。如果本机返回 `scriptReviewRequired=true` 而当前连接看不到该字段，重新连接 MCP 再核对。不要换入口提交、补签许可或重发旧任务。
+
+1. 用 `rdp_sessions` 列出候选，请用户确认哪一条连接专供本次测试。用 `rdp_preflight` 核对同账号、已连接且独立于工作桌面的外部会话，检查 `requirements`、`snapshot` 和可用的 `cleanupApp`。`rdp_plan` 指定 `channel=rdp` 和 `sessionId` 时会做相同检查，再估算预算。`externalSessionUnavailable` 或 `unsupportedSuite` 时停止。允许普通 `asInvoker` 程序和人工核对的脚本，拒绝管理员和 `uiAccess` 用例。
+   - 普通非交互脚本返回 `scriptReviewRequired=true`。先按[脚本快照审核](security.md#审核-powershell-脚本)执行本地 `ReviewScript`，核对内容、解释器、参数和依赖。只做本次授权时，在第 2 步追加 `-ScriptReview $r.reviewHash` 和审核时的 `-ScriptDependency`（如有），第 3 步还要核对 `scriptReviewed=true`。不执行 `Grant`，不接受退出目标。排队或启动时发现审核内容变化会停止执行。MCP 不接收摘要或路径。
 2. 告知用户项目、用例、快照、会话和用途。**仅在明确同意本次运行后**，从提交会话用普通权限在本机执行下例。将变量替换为核对过的值，`$requestId` 使用本次新 ID。自定义安装时指定与 MCP 相同的 `-InstallRoot`。
 
 ~~~powershell
