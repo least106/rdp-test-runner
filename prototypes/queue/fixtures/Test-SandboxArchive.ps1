@@ -1,0 +1,178 @@
+#requires -Version 7.6
+# Exercise the real store, admission path and pump in disposable directories.
+# No live sandbox commands, controller locks, login changes or guest calls.
+$ErrorActionPreference='Stop'
+. "$PSScriptRoot\..\SandboxPump.ps1"
+$scratch=[IO.Directory]::CreateTempSubdirectory('sandbox-archive-')
+$mutex='Local\archive-'+[guid]::NewGuid().ToString('N')
+$copy=Join-Path $scratch.FullName 'Lease.ps1'
+[IO.File]::WriteAllText($copy,[IO.File]::ReadAllText("$sandboxDir\Recovery.ps1").Replace('Global\RdpTestRunner.Sandbox.v1',$mutex))
+. $copy
+$script:checks=0
+function Check($Ok,$Message){
+    if(!$Ok){throw $Message}
+    $script:checks++
+}
+function Get-IsolatedConsoleSessionId {$identity.Session}
+function Get-RdpLogonTime($Number) {
+    if($Number -eq $identity.Session){return $script:fixture.login}
+    $script:fixture.other
+}
+function Get-IsolatedTestSessions {
+    @{Id=$identity.Session;UserSid=$identity.UserSid;State=0;Protocol=0}
+    if($script:fixture.other){@{Id=99;State=4;Protocol=2;UserSid=$identity.UserSid}}
+}
+function Get-CimInstance {$script:fixture.os}
+function Start-Sleep {}
+function Get-LabPackage {@{InstallLocation=$scratch.FullName}}
+function Get-LabInstances {
+    $script:fixture.reads++
+    if($script:fixture.onRead){& $script:fixture.onRead}
+    if($script:fixture.live){@{Id=$script:fixture.live}}
+}
+function Test-LabProcess($Name){$Name -eq $script:fixture.active}
+function Get-ArchiveServers {if($script:fixture.server){$script:fixture.server}}
+function Invoke-Wsb {$script:unexpected++;throw 'Unexpected sandbox command.'}
+function Stop-LabInstance {$script:unexpected++;throw 'Unexpected stop.'}
+function Reserve-SandboxStart {$script:unexpected++;throw 'Unexpected dispatch.'}
+function Invoke-RdpLaneCli {$script:unexpected++;throw 'Unexpected RDP call.'}
+function New-History([int]$Origin=$identity.Session,[switch]$Standalone,[switch]$Queued){
+    $script:fixture=@{login=[datetime]::UtcNow.AddMinutes(-10).ToFileTimeUtc();other=0L;reads=0
+        os=@{LastBootUpTime=[datetime]::UtcNow.AddMinutes(-15)}}
+    $script:labId=[guid]::NewGuid()
+    $script:id=$labId.ToString('N')
+    $script:labBase=$script:base=[IO.Directory]::CreateDirectory("$($scratch.FullName)\case-$id").FullName
+    $script:root=Join-Path $base $id
+    $script:store=[SandboxLab.LaneStore]::new($labBase,$identity.UserSid)
+    $oldStamp=[datetime]::UtcNow.AddHours(-3).ToFileTimeUtc()
+    $script:t=[SandboxLab.Ticket]@{Id=$id;Sequence=1;Project='demo';Suite='smoke';Channel='sandbox'
+        Snapshot='a'*64;Repeat=1;Origin=$Origin;OriginLogon=$oldStamp;QueuedAt=[datetimeoffset]::UtcNow.AddHours(-2);State='queued'}
+    $t.Intent=Get-TicketIntent $t
+    if(!$Queued){$t.ClaimedAt=$t.QueuedAt.AddSeconds(1);$t.State='running'}
+    if(!$Standalone){$store.Admit($t)}
+    if($Queued){return}
+    $null=[IO.Directory]::CreateDirectory("$root\input")
+    $script:r=[ordered]@{schema=1;lab=$id;ownerSid=$identity.UserSid;console=$Origin;logon=$oldStamp;backend='sandbox'
+        project=$t.Project;suite=$t.Suite;snapshot=$t.Snapshot;memoryMiB=2048;queueMember=!$Standalone
+        started=[datetime]::UtcNow.AddMinutes(-75).ToString('o');controllerCreated=$t.ClaimedAt.ToFileTime()
+        controllerPid=2147483647;watchPid=123;epochMs=[Environment]::TickCount64+100000;stagedMs=42;stamp='c'*64
+        version='demo';phase='creating';state='starting';jobs=@('b'*32);results=@();stopVerified=$false}
+    Write-LabRecord requested $r
+    Save-LabOwner $r
+    $r.phase='active'
+    $r.inFlight=@{id=$r.jobs[0]}
+    Write-LabRecord checkpoint $r
+}
+function Expect-Blocked([string]$Why) {
+    $answer=Invoke-SandboxArchive $id -Commit
+    Check ($answer.state -eq 'blocked' -and $answer.reason -eq $Why -and !$answer.archived) "Expected $Why, got $($answer|ConvertTo-Json -Compress)"
+    Check (![IO.File]::Exists("$root\result.json") -and $store.Pending().Length -eq 1) 'Refusal modified queue or receipt.'
+}
+function Add-Successor {
+    $next=[SandboxLab.Ticket]@{Id=[guid]::NewGuid().ToString('N');Sequence=2;Project='another';Suite='suite'
+        Channel='sandbox';Snapshot='e'*64;Repeat=1;Origin=$identity.Session;OriginLogon=$fixture.login
+        QueuedAt=[datetimeoffset]::UtcNow;State='queued';CancelRequested=$true}
+    $next.Intent=Get-TicketIntent $next
+    $store.Admit($next)
+    $next
+}
+try{
+    $script:unexpected=0
+    New-History
+    $hash=(Get-FileHash "$root\checkpoint.json").Hash
+    $plan=Invoke-SandboxArchive
+    Check ($plan.id -eq $id -and $plan.state -eq 'eligible' -and $plan.reason -eq 'previousBoot' -and
+        !$plan.archived -and $fixture.reads -eq 2) "Wrong plan $($plan|ConvertTo-Json -Compress) $($Error[0]) $($Error[0].ScriptStackTrace)"
+    Check ((Test-Path "$base\owner.json") -and !(Test-Path "$root\result.json")) 'Review took ownership.'
+    $next=Add-Successor
+    Check ((Invoke-SandboxArchive $next.Id -Commit).reason -eq 'notQueueHead') 'Non-head was accepted.'
+    Invoke-SandboxPump ($store.TryPump())
+    $outcome=Read-ChannelStatus $id
+    Check ($outcome.archived -and $outcome.state -eq 'failed' -and $outcome.stopVerified -and !$outcome.inputRemoved -and
+        $outcome.releaseEvidence -eq 'verifiedVacant' -and (Test-Path "$root\archived-owner.json") -and
+        !(Test-Path "$base\owner.json") -and (Get-FileHash "$root\checkpoint.json").Hash -eq $hash) 'Unsafe reboot archive.'
+    Check (!$store.Pending().Length -and (Read-ChannelStatus $next.Id).state -eq 'cancelled') 'FIFO did not progress.'
+    Check ((Invoke-SandboxArchive $id -Commit).state -eq 'finished') 'Duplicate archive.'
+    New-History 99
+    $fixture.os.LastBootUpTime=[datetime]::UtcNow.AddDays(-1)
+    $fixture.other=$t.OriginLogon
+    Expect-Blocked originalLoginPresent
+    $fixture.other=$fixture.login+10
+    $result=Invoke-SandboxArchive $id -Commit
+    Check ($result.archived -and $result.reason -eq 'previousLogin') 'Recycled session number did not reconcile.'
+    Check ((Read-ChannelStatus $id).archived) 'Historical result unavailable.'
+    New-History
+    $fixture.login=$t.OriginLogon
+    Expect-Blocked currentLogin
+    $fixture.login=0L
+    Expect-Blocked loginUnverified
+    New-History
+    $fixture.live=$labId.ToString('D')
+    Expect-Blocked instancePresent
+    $fixture.live=[guid]::NewGuid().ToString('D')
+    Expect-Blocked otherInstance
+    $fixture.live=$null
+    $fixture.active='wsb'
+    Expect-Blocked clientActive
+    $fixture.active=$null
+    $fixture.server=@{id=4;session=$identity.Session;image="$($scratch.FullName)\WindowsSandboxServer.exe";created=$fixture.login-5}
+    Expect-Blocked serverBusy
+    $fixture.server.created=$fixture.login+5
+    Check ((Invoke-SandboxArchive $id).state -eq 'eligible') 'A new listing server was treated as a previous creator.'
+    $fixture.reads=0
+    $fixture.onRead={if($fixture.reads -eq 2){$fixture.server.created++}}
+    Expect-Blocked changedDuringCheck
+    $fixture.reads=0
+    $fixture.onRead={if($fixture.reads -eq 2){$fixture.live=[guid]::NewGuid().ToString('D')}}
+    Expect-Blocked changedDuringCheck
+    New-History
+    $lease=Enter-LabLease $base
+    try{Expect-Blocked controllerActive}finally{Exit-LabLease $lease}
+    $fixture.onRead={$r.jobs=@('e'*32);Write-LabRecord checkpoint $r}
+    Expect-Blocked evidenceUnverified
+    New-History
+    $r.ownerSid='S-1-0-0'
+    Write-LabRecord checkpoint $r
+    Expect-Blocked evidenceUnverified
+    New-History
+    $r.watchPid++
+    Write-LabRecord checkpoint $r
+    Expect-Blocked evidenceUnverified
+    New-History
+    [IO.File]::Delete("$base\owner.json")
+    Expect-Blocked ownerMissing
+    New-History -Queued
+    Invoke-SandboxPump ($store.TryPump())
+    Check ((Read-ChannelStatus $id).reason -eq 'staleBeforeStart' -and !(Test-Path $root)) 'Started an old unclaimed request.'
+    New-History -Queued
+    $t.State='cancelled'
+    $t.Reason='cancelledByCaller'
+    $store.SetHead($t,$false)
+    Resolve-PreviousSandbox
+    Check ((Read-ChannelStatus $id).state -ceq 'cancelled' -and !$store.Pending().Length) 'Reclassified an interrupted cancellation.'
+    New-History
+    Resolve-PreviousSandbox
+    Check ((Read-ChannelStatus $id).archived -and !$store.Pending().Length) 'Stale sandbox blocked an RDP submission.'
+    New-History -Standalone
+    $answer=Invoke-SandboxArchive $id -Commit
+    Check ($answer.archived -and !$store.Pending().Length -and (Test-Path "$root\archived-owner.json")) 'Lost standalone owner.'
+    foreach($released in $false,$true){
+        New-History
+        $r.state='completed';$r.phase='finished';$r.stopVerified=$true;$r.inputRemoved=$true;$r.inFlight=$null
+        $r.results=@(@{id=$r.jobs[0];guest=@{id=$r.jobs[0];exitCode=0;active=$true;offline=$true;timedOut=$false}})
+        Write-LabRecord result $r
+        $hash=(Get-FileHash "$root\result.json").Hash
+        if($released){[IO.File]::Move("$base\owner.json","$root\archived-owner.json")}
+        Invoke-SandboxPump ($store.TryPump())
+        Check ((Read-ChannelStatus $id).state -eq 'completed' -and
+            (Get-FileHash "$root\result.json").Hash -eq $hash -and !$store.Pending().Length) 'Overwrote a committed outcome.'
+    }
+    Check (!$script:unexpected) 'Attempted a live operation.'
+    "PASS $script:checks sandbox archive checks"
+}finally{
+    $folder=Get-Item -LiteralPath $scratch.FullName -Force
+    if($folder.Parent.FullName -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -and
+       $folder.Name -like 'sandbox-archive-*' -and !($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+        Remove-Item -LiteralPath $folder.FullName -Recurse -Force
+    }
+}

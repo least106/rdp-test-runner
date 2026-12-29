@@ -54,9 +54,20 @@ function Confirm-Final($Ticket){
     $true
 }
 
+function Wait-ArchiveRetry($Review,$Attempts) {
+    # Allow a short server drain without a resident monitor. An unresolved
+    # record can be checked again on a later submission or explicit resume.
+    if($Review.reason -notin 'controllerActive','otherInstance','clientActive','changedDuringCheck','serverBusy' -or
+       $Attempts.Value -ge 3){return $false}
+    $Attempts.Value++
+    Start-Sleep -Seconds 5
+    $true
+}
 function Invoke-SandboxPump($pump) {
     if(!$pump){return}
     $retired=[Collections.Generic.List[string]]::new()
+    $attempts=0
+    $delay=2
     try{
         while($true){
             $gate=$store.Admission()
@@ -71,7 +82,18 @@ function Invoke-SandboxPump($pump) {
             }finally{$gate.Dispose()}
             $labPath="$labBase\$($head.Id)"
             try{
-                Assert-Ticket $head
+                Assert-Ticket $head -Historical
+                # A fresh pump may be the first caller after sign-in. Never take
+                # a live action on behalf of an earlier login, even on ID reuse.
+                if($head.Origin -ne $identity.Session -or
+                   ($head.OriginLogon -gt 0 -and $head.OriginLogon -ne (Get-RdpLogonTime $identity.Session))){
+                    $review=Invoke-SandboxArchive $head.Id -Commit
+                    if($review.archived){$attempts=0;continue}
+                    if(Wait-ArchiveRetry $review ([ref]$attempts)){continue}
+                    $blocked=if(!$head.ClaimedAt -and $head.State -cin 'queued','preparing'){$head.State}else{'needsReview'}
+                    Save-Head $head $blocked $review.reason $false
+                    return
+                }
                 if($head.State -ceq 'preparing' -and !$head.ClaimedAt){
                     # The pump is exclusive. A previous owner could not issue a
                     # start before durably switching this ticket to running.
@@ -100,7 +122,42 @@ function Invoke-SandboxPump($pump) {
                 if($head.Channel -cne 'sandbox' -or $head.SessionId -or $head.Repeat -notin 1..10){throw 'Invalid sandbox ticket.'}
                 if($head.VcRuntime){$null=Get-RdpLocalPath $head.VcRuntime -Directory}
                 $cli=Join-Path (Get-LabPackage).InstallLocation 'wsb.exe'
-                if((Test-Path -LiteralPath "$labBase\owner.json") -or @(Get-LabInstances).Count){
+                if(Test-Path -LiteralPath "$labBase\owner.json"){
+                    # A standalone lab can predate the first queued job.
+                    $base=$labBase
+                    try{$owner=Read-LabOwner}
+                    catch{
+                        if(!(Test-Path -LiteralPath "$labBase\owner.json")){continue}
+                        Save-Head $head 'queued' 'evidenceUnverified' $false
+                        return
+                    }
+                    if($owner.ownerSid -ceq $identity.UserSid -and [object]::Equals($owner.queueMember,$false) -and
+                       ($owner.console -ne $identity.Session -or $owner.logon -ne $head.OriginLogon)){
+                        $review=Invoke-SandboxArchive $owner.lab -Commit
+                        if($review.archived){$attempts=0;continue}
+                        if(Wait-ArchiveRetry $review ([ref]$attempts)){continue}
+                        Save-Head $head 'queued' $review.reason $false
+                        return
+                    }
+                    if($owner.ownerSid -cne $identity.UserSid -or ![object]::Equals($owner.queueMember,$false)){
+                        Save-Head $head 'queued' 'ownerMismatch' $false
+                        return
+                    }
+                }
+                $busy=Test-Path -LiteralPath "$labBase\owner.json"
+                if(!$busy){
+                    try{$busy=@(Get-LabInstances).Count -gt 0}
+                    catch{
+                        # A cancelled list RPC is not a user cancellation. Retry
+                        # only this read, without consuming a claim or the FIFO.
+                        if($head.Reason -ne 'sandboxServiceUnavailable'){Save-Head $head 'queued' 'sandboxServiceUnavailable' $false}
+                        Start-Sleep -Seconds $delay
+                        $delay=[math]::Min(20,$delay*2)
+                        continue
+                    }
+                }
+                $delay=2
+                if($busy){
                     if($head.Reason -ne 'sandboxOccupied'){Save-Head $head 'queued' 'sandboxOccupied' $false}
                     Start-Sleep -Seconds 3
                     continue
@@ -122,7 +179,8 @@ function Invoke-SandboxPump($pump) {
                 if(!(Confirm-Final $head)){throw 'No final receipt.'}
             }catch{
                 $message=$_.Exception.GetBaseException().Message
-                if(!$head.ClaimedAt -and $_.Exception.GetBaseException() -is [OperationCanceledException]){
+                if(!$head.ClaimedAt -and $_.Exception.GetBaseException() -is [OperationCanceledException] -and
+                   $store.Find($head.Id).CancelRequested){
                     Save-Head $head 'cancelled' 'cancelledByCaller' $true
                     continue
                 }

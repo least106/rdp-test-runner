@@ -130,12 +130,22 @@ try {
     Add-RdpReviewDelivery $config $inbox $s $original
     $summary=$s.exitReceipt
     Require ($summary.windowsRequest -ceq 'attempted' -and $summary.stage -ceq 'completed' -and
-        $summary.desktop -ceq 'rdp' -and $summary.remaining -eq 1 -and !$summary.allExited -and
+        $summary.desktop -ceq 'rdp' -and $summary.remaining -eq 1 -and !$summary.allExited -and $summary.allOfferedExited -and
         $summary.apps.Count -eq 2 -and $summary.apps[0].inOffer -and $summary.apps[0].nextAction -ceq 'none' -and
         !$summary.apps[1].inOffer -and $summary.apps[1].nextAction -ceq 'manualReview' -and
         $summary.nextAction -ceq 'manualReview') 'An exited target hid a second application or granted it rights.'
     Require ($summary.apps[0].observedAt -ceq $when -and !$summary.apps[1].observedAt) 'Exit time was lost or applied to a live application.'
     $second.state='replaced'
+    $batch=[pscustomobject]@{offerId=$original.offerId;instances=@($first,$second)}
+    $extra=[pscustomobject]@{pid=35;image='svchost.exe';created='134426074999756778';state='unknown'}
+    $s.cleanup.apps=@($first,$second,$extra)
+    Add-RdpReviewDelivery $config $inbox $s $batch
+    Require ($s.exitReceipt.allOfferedExited -and !$s.exitReceipt.allExited -and
+        !$s.exitReceipt.apps[2].inOffer -and $s.exitReceipt.unknown -eq 1) 'An unrelated observation changed the batch verdict.'
+    $s.cleanup.apps=@($first,$extra)
+    Add-RdpReviewDelivery $config $inbox $s $batch
+    Require (!$s.exitReceipt.allOfferedExited) 'Missing target counted as gone.'
+    $s.cleanup.apps=@($first,$second)
     Add-RdpReviewDelivery $config $inbox $s $original
     Require ($s.exitReceipt.allExited -and $s.exitReceipt.nextAction -ceq 'none' -and
         $s.exitReceipt.apps[1].state -ceq 'replaced' -and $s.exitReceipt.apps[1].observedAt -ceq $when) 'Reused PID counted as a live original process.'
@@ -153,11 +163,11 @@ try {
     Require ($summary.windowsRequest -ceq 'notAttempted' -and $summary.reason -ceq 'dispatchTimeout' -and
         $summary.nextAction -ceq 'awaitReminder' -and $summary.apps[0].inOffer -and
         $summary.apps[0].nextAction -ceq 'awaitReminder' -and $summary.apps[1].nextAction -ceq 'checkStatus' -and
-        $summary.unknown -eq 1 -and !$summary.allExited) 'Timeout lost the original offer or widened the reminder.'
+        $summary.unknown -eq 1 -and !$summary.allExited -and !$summary.allOfferedExited) 'Timeout lost the original offer or widened the reminder.'
     $s.reminderPending=$false
     $s.exitReview=[pscustomobject]@{state='unavailable';reason='workerLost';offerId=$offer;reviewJobId=$offer;uacRequested=$false}
     Add-RdpReviewDelivery $config $inbox $s $original
-    Require ($s.exitReceipt.windowsRequest -ceq 'unknown') 'An original offer was treated as a worker receipt.'
+    Require ($s.exitReceipt.windowsRequest -ceq 'unknown' -and !$s.exitReceipt.allOfferedExited) 'An original offer was treated as a worker receipt.'
     $first.created=$second.created
     $s.exitReview=[pscustomobject]@{state='requested';reviewJobId=$offer;uacRequested=$true}
     Add-RdpReviewDelivery $config $inbox $s $original

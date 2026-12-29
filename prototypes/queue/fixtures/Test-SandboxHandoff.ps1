@@ -12,7 +12,7 @@ function Get-HostSample { [pscustomobject]@{FreeMiB=$script:free;CommitFreeMiB=9
 function Resolve-RdpSuite {throw 'Polling attempted to rehash a deployment.'}
 function New-Head([long]$Sequence,[string]$State){
     $row=[SandboxLab.Ticket]@{Id=[guid]::NewGuid().ToString('N');Channel='sandbox';Project='demo';Suite='smoke'
-        Origin=$identity.Session;Repeat=1;Snapshot='a'*64;Sequence=$Sequence;State=$State;QueuedAt=[datetimeoffset]::UtcNow}
+        Origin=$identity.Session;OriginLogon=123;Repeat=1;Snapshot='a'*64;Sequence=$Sequence;State=$State;QueuedAt=[datetimeoffset]::UtcNow}
     $row.Intent=Get-TicketIntent $row
     $store.Admit($row)
     $row
@@ -26,6 +26,7 @@ function Add-VerifiedReceipt($Ticket){
         memoryMiB=2048;state='completed';stagedMs=5;stopVerified=$true;results=@(@{ok=$true})}
     Write-RdpJson "$labBase\$key\result.json" $record
 }
+function Get-RdpLogonTime {123}
 try{
     $first=New-Head 1 queued
     $trace=[SandboxLab.Ticket]@{Channel='sandbox';Requested='sandbox';TraceQtShortcuts=$true}
@@ -73,6 +74,41 @@ try{
     Invoke-SandboxPump ($store.TryPump())
     if($store.Pending().Length -or $store.Find($last.Id).State -cne 'completed'){throw 'Verified release did not advance.'}
     'PASS sandbox budget, pre-claim interruption, final receipt, archive interruption, unresolved and verified release'
+    $requests=@(6..8|ForEach-Object {New-Head $_ queued})
+    $script:rpc=0
+    $script:backoff=@()
+    $order=[Collections.Generic.List[string]]::new()
+    function Get-LabPackage {@{InstallLocation=$labBase}}
+    function Invoke-Wsb($Tokens){
+        if($Tokens[0] -cne 'list' -or ++$script:rpc -gt 8){throw 'Unexpected sandbox call.'}
+        if($script:rpc -le 6){throw [OperationCanceledException]::new('Simulated server cancellation.')}
+        @{WindowsSandboxEnvironments=@()}
+    }
+    function Start-Sleep($Seconds){
+        $script:backoff+=$Seconds
+        $pending=$store.Pending()
+        if($backoff.Count -gt 3 -or $pending.Length -ne 3 -or $pending[0].Reason -cne 'sandboxServiceUnavailable' -or
+           @($pending|Where-Object {$_.ClaimedAt -or $_.CancelRequested -or $_.State -ne 'queued'}).Count){
+            throw 'Service failure consumed the queue.'
+        }
+        if($backoff.Count -eq 3){$store.Cancel($requests[1])}
+    }
+    $sandboxDir=$labBase
+    function Complete-FakeGuest {
+        $order.Add($head.Id)
+        Confirm-SandboxClaim $head
+        Add-VerifiedReceipt $head
+    }
+    [IO.File]::WriteAllText("$sandboxDir\Invoke-SandboxLab.ps1",'Complete-FakeGuest')
+    Invoke-SandboxPump ($store.TryPump())
+    if($store.Pending().Length -or $backoff -join ',' -ne '2,4,8' -or $rpc -ne 8 -or
+       $order -join ',' -ne ($requests[0].Id+','+$requests[2].Id) -or
+       !$store.Find($requests[1].Id).CancelRequested -or $store.Find($requests[1].Id).State -ne 'cancelled' -or
+       $store.Find($requests[0].Id).State -ne 'completed' -or $store.Find($requests[2].Id).State -ne 'completed'){
+        $log=@($requests|ForEach-Object {$store.Find($_.Id).Reason})
+        throw "Service retry, cancellation or order mismatch ($rpc, $backoff, $order, $log)."
+    }
+    'PASS repeated list cancellation preserves FIFO and honours only the explicit cancellation'
 }finally{
     if($sandbox.Parent.FullName -eq [IO.Path]::GetTempPath().TrimEnd('\') -and $sandbox.Name.StartsWith('sandbox-handoff-')){
         $sandbox.Delete($true)

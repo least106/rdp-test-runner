@@ -1,4 +1,5 @@
 #requires -Version 7.6
+param([switch]$QueueReadOnly)
 # Only the explicit v0.4 entry shares this ID index. The installed RDP inbox remains authoritative.
 $installed=[IO.File]::Exists("$PSScriptRoot\runner.json")
 $InstallRoot=if($installed){$PSScriptRoot}else{Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'RdpTestRunner'}
@@ -12,9 +13,14 @@ $shell="$env:ProgramFiles\PowerShell\7\pwsh.exe"
 . "$PSScriptRoot\Routing.ps1"
 . "$PSScriptRoot\Admission.ps1"
 . "$sandboxDir\Sandbox.ps1"
+. "$sandboxDir\Archive.ps1"
 $identity=Get-RdpExecutionIdentity
-if(!$IsWindows -or ![Environment]::Is64BitProcess -or $identity.Elevated -or $identity.Session -le 0 -or
-   $identity.Session -ne (Get-IsolatedConsoleSessionId)){throw 'Expected an ordinary local console user.'}
+$sandboxConsole=$IsWindows -and [Environment]::Is64BitProcess -and !$identity.Elevated -and
+    $identity.Session -gt 0 -and $identity.Session -eq (Get-IsolatedConsoleSessionId)
+if(!$sandboxConsole){
+    if($QueueReadOnly){return}
+    throw 'Expected an ordinary local console user.'
+}
 $labBase=Get-LabBase $InstallRoot
 if(!('SandboxLab.LaneStore' -as [type])){Add-Type -Path "$PSScriptRoot\LaneStore.cs"}
 $store=[SandboxLab.LaneStore]::new($labBase,$identity.UserSid)
@@ -39,8 +45,9 @@ function Get-TicketIntent($Ticket) {
     Get-RdpIntent @('channels-v1',$Ticket.Channel,$Ticket.Project,$Ticket.Suite,$Ticket.Snapshot,
         $Ticket.SessionId,$Ticket.Repeat,$Ticket.VcRuntime,$Ticket.Origin)
 }
-function Assert-Ticket($Ticket) {
-    if(!$Ticket -or $Ticket.Origin -ne $identity.Session -or $Ticket.Intent -cne (Get-TicketIntent $Ticket) -or
+function Assert-Ticket($Ticket,[switch]$Historical) {
+    if(!$Ticket -or ($Ticket.Origin -ne $identity.Session -and !($Historical -and $Ticket.Channel -ceq 'sandbox')) -or
+       $Ticket.Intent -cne (Get-TicketIntent $Ticket) -or
        $Ticket.Snapshot -cnotmatch '\A[0-9a-f]{64}\z' -or ![RdpTest.QueueStore]::ValidId($Ticket.Id)){
         throw 'Unknown, changed or unrelated queue request.'
     }
@@ -80,6 +87,39 @@ function Start-QueuePump {
     $test.Dispose()
     $store.Wake($PSScriptRoot)
 }
+function Invoke-SandboxArchiveTurn([string]$Id){
+    $gate=$store.Admission()
+    try{
+        $last=($store.Pending()|Select-Object -Last 1).Id
+        $pump=$store.TryPump()
+    }finally{$gate.Dispose()}
+    if(!$pump){return [pscustomobject]@{id=$Id;state='blocked';reason='pumpActive';archived=$false}}
+    $review=$null
+    try{$review=Invoke-SandboxArchive $Id -Commit}
+    finally{
+        # Close the race with a submission that saw our pump handle.
+        $gate=$null
+        try{
+            $gate=$store.Admission()
+            $pump.Dispose()
+            $next=($store.Pending()|Select-Object -Last 1).Id
+            if($next -and ($review.archived -or $next -cne $last)){Start-QueuePump}
+        }finally{if($gate){$gate.Dispose()};$pump.Dispose()}
+    }
+    $review
+}
+function Get-SandboxItems($Record,[bool]$Completed) {
+    for($i=0;$i -lt $Record.results.Count;$i++){
+        $part=$Record.results[$i]
+        $guest=$part.guest
+        if($Record.jobs[$i] -cne $part.id -or $guest.id -cne $part.id -or
+           ![RdpTest.QueueStore]::ValidId($part.id) -or !(Test-IsolatedInteger $guest.exitCode) -or
+           ($Completed -and ($guest.exitCode -ne 0 -or
+           ![object]::Equals($guest.active,$true) -or ![object]::Equals($guest.offline,$true) -or
+           ![object]::Equals($guest.timedOut,$false)))){throw 'Invalid guest outcome.'}
+        [pscustomobject]@{id=$part.id;exitCode=$guest.exitCode;elapsedMs=$guest.elapsedMs}
+    }
+}
 function Get-SandboxTicketView($Ticket,$Position) {
     $view=[ordered]@{channel='sandbox';id=$Ticket.Id;state=$Ticket.State;position=$Position
         project=$Ticket.Project;suite=$Ticket.Suite;snapshot=$Ticket.Snapshot;repeat=$Ticket.Repeat
@@ -88,6 +128,7 @@ function Get-SandboxTicketView($Ticket,$Position) {
     if($Ticket.TraceQtShortcuts){$view.traceQtShortcuts=$true}
     if($Ticket.CancelRequested){$view.cancellationRequested=$true}
     if($Ticket.SandboxApproval){$view.approvalScope='sandboxSnapshot'}
+    if($Ticket.State -ceq 'failed' -and $Ticket.Reason -ceq 'staleBeforeStart'){$view.archived=$true}
     if($Ticket.Requested){$view.routing=Get-RouteView $Ticket}
     if($Ticket.State -in 'completed','failed','cancelled'){
         $view.result="$labBase\$($Ticket.Id)\result.json"
@@ -104,20 +145,19 @@ function Get-SandboxTicketView($Ticket,$Position) {
                [string]$record.sandboxApproval -cne [string]$Ticket.SandboxApproval -or
                $record.jobs.Count -ne $Ticket.Repeat -or !$record.queueMember){throw 'Sandbox result binding changed.'}
             $view.stopVerified=[object]::Equals($record.stopVerified,$true)
+            if($record.archivedAt){
+                if($record.state -cne 'failed' -or $record.reason -cnotin 'previousLogin','previousBoot' -or
+                    $record.releaseEvidence -cnotin 'verifiedVacant','beforeCreation' -or
+                    ($record.releaseEvidence -eq 'verifiedVacant' -and !$view.stopVerified)){throw 'Invalid archive outcome.'}
+                $view.archived=$true
+                $view.archivedAt=$record.archivedAt
+                $view.releaseEvidence=$record.releaseEvidence
+            }
             $view.inputRemoved=[object]::Equals($record.inputRemoved,$true)
             $view.elapsedMs=$record.elapsedMs
             $view.readyMs=$record.readyMs
             $view.memoryMiB=$record.memoryMiB
-            $view.items=@(for($i=0;$i -lt $record.results.Count;$i++){
-                $part=$record.results[$i]
-                $guest=$part.guest
-                if($record.jobs[$i] -cne $part.id -or $guest.id -cne $part.id -or
-                   ![RdpTest.QueueStore]::ValidId($part.id) -or !(Test-IsolatedInteger $guest.exitCode) -or
-                   ($Ticket.State -ceq 'completed' -and ($guest.exitCode -ne 0 -or
-                   ![object]::Equals($guest.active,$true) -or ![object]::Equals($guest.offline,$true) -or
-                   ![object]::Equals($guest.timedOut,$false)))){throw 'Invalid guest outcome.'}
-                [pscustomobject]@{id=$part.id;exitCode=$guest.exitCode;elapsedMs=$guest.elapsedMs}
-            })
+            $view.items=@(Get-SandboxItems $record ($Ticket.State -ceq 'completed'))
             if($Ticket.State -ceq 'completed' -and (!$view.stopVerified -or !$view.inputRemoved -or
                 $view.items.Count -ne $Ticket.Repeat)){throw 'Sandbox release or results incomplete.'}
         }
@@ -144,7 +184,7 @@ function Request-ChannelCancellation($Id) {
     }
     Read-ChannelStatus $Id
 }
-function Read-ChannelStatus([string]$Id,[int]$TimeoutMs=0) {
+function Read-ChannelStatus([string]$Id,[int]$TimeoutMs=0,[string[]]$Hints=@()) {
     if($TimeoutMs){
         $clock=[Diagnostics.Stopwatch]::StartNew()
         try{$gate=$store.Admission([Math]::Min(5000,$TimeoutMs))}
@@ -154,14 +194,14 @@ function Read-ChannelStatus([string]$Id,[int]$TimeoutMs=0) {
     }else{$gate=$store.Admission()}
     try{
         $ticket=$store.Find($Id)
-        Assert-Ticket $ticket
+        Assert-Ticket $ticket -Historical
         if($ticket.Channel -eq 'sandbox'){
             $position=[Array]::IndexOf([string[]]@($store.Pending()|ForEach-Object Id),$Id)+1
             return Get-SandboxTicketView $ticket $position
         }
     }finally{$gate.Dispose()}
     if($TimeoutMs){$TimeoutMs=[int][Math]::Max(1L,$TimeoutMs-$clock.ElapsedMilliseconds)}
-    $reply=Read-RdpDispatch $ticket -TimeoutMs $TimeoutMs
+    $reply=Read-RdpDispatch $ticket -TimeoutMs $TimeoutMs -Hints $Hints
     if($ticket.Requested){$reply|Add-Member NoteProperty routing (Get-RouteView $ticket) -Force}
     $reply
 }
@@ -171,7 +211,7 @@ function Find-BoundReply($Ticket,[switch]$PlanOnly) {
     if(!$known){return}
     if(!(Test-SameRequest $Ticket $known)){throw 'ID already bound to another channel or test plan.'}
     if($PlanOnly){
-        Assert-Ticket $known
+        Assert-Ticket $known -Historical
         return [pscustomobject]@{id=$known.Id;state='bound';channel=$known.Channel;routing=Get-RouteView $known
             nextAction='Use Status with the original ID to read the current receipt.'}
     }
@@ -199,6 +239,9 @@ function Submit-ChannelRequest($Ticket,[switch]$PlanOnly,[ValidateRange(0,600)][
                 if($existing){return $existing}
                 throw
             }
+            # The first real submission after logon may be RDP-only. Reconcile
+            # before taking the start lock, never from plan/status or a retry.
+            Resolve-PreviousSandbox
             $clock=[Diagnostics.Stopwatch]::StartNew()
             $limit=$BudgetWaitSeconds*1000
             while($true){

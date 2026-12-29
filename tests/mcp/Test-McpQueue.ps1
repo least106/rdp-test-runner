@@ -504,7 +504,7 @@ function Get-RdpTask {
     # Complete the flat installation for the opt-in path. An existing client
     # and a fresh one use the same Skill and fake native scheduler.
     foreach($name in 'Admission.ps1','Channels.ps1','Invoke-BackgroundTest.ps1','Invoke-NativeHandoff.ps1',
-        'LaneStore.cs','RdpLane.ps1','Routing.ps1','SandboxPump.ps1','Sandbox.ps1'){
+        'LaneStore.cs','RdpLane.ps1','Routing.ps1','SandboxPump.ps1','Sandbox.ps1','Archive.ps1','Recovery.ps1'){
         [IO.File]::Copy("$root\$name","$lab\$name")
     }
     [IO.File]::AppendAllText("$lab\Admission.ps1",[Environment]::NewLine + @'

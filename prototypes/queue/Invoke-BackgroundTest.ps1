@@ -1,7 +1,7 @@
 #requires -Version 7.6
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Plan','Submit','Status','Queue','Wait','Resume','Cancel')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Plan','Submit','Status','Queue','Wait','Resume','Cancel','CheckSandbox','ArchiveSandbox')][string]$Action,
     [string]$RequestId,
     [ValidateSet('Sandbox','Rdp','Auto')][string]$Channel,
     [switch]$Portable,[switch]$RequiresHost,
@@ -15,17 +15,28 @@ param(
     [switch]$TraceQtShortcuts,
     [switch]$ApprovedOnly,
     [ValidateRange(0,600)][int]$BudgetWaitSeconds=0,
+    [ValidateSet('urgent','normal')][string]$UserUrgency,
+    [ValidateSet('blocking','background')][string]$Impact,
+    [ValidateNotNullOrEmpty()][string]$NeededBy,
     [ValidateSet('started','finished')][string]$Until='finished',
     [ValidateRange(1,86400)][int]$WaitSeconds=30
 )
 $ErrorActionPreference='Stop'
-. "$PSScriptRoot\Channels.ps1"
+. "$PSScriptRoot\Channels.ps1" -QueueReadOnly:($Action -eq 'Queue')
+$hints=@()
+if(($UserUrgency -and $Action -notin 'Status','Wait') -or (($Impact -or $NeededBy) -and $Action -ne 'Status')){
+    throw 'Timing hints are only valid for a status query.'
+}
+if($UserUrgency){$hints+=@('--user-urgency',$UserUrgency.ToLowerInvariant())}
+if($Impact){$hints+=@('--impact',$Impact.ToLowerInvariant())}
+if($NeededBy){$hints+=@('--needed-by',$NeededBy)}
 if($ApprovedOnly -and ($VcRuntime -or $TraceQtShortcuts)){throw 'Runtime and diagnostics are local-only options.'}
 if($Action -eq 'Plan' -and !$RequestId){$RequestId=[guid]::NewGuid().ToString('N')}
 if($TraceQtShortcuts -and ($Action -notin 'Plan','Submit' -or $Channel -ne 'Sandbox')){
     throw 'Use -TraceQtShortcuts only with an explicit sandbox plan or submission.'
 }
-if($Action -ne 'Queue' -and ![RdpTest.QueueStore]::ValidId($RequestId)){throw 'Supply a nonzero 32-digit lowercase request ID.'}
+if($Action -ne 'Queue' -and ($Action -ne 'CheckSandbox' -or $RequestId) -and
+   ![RdpTest.QueueStore]::ValidId($RequestId)){throw 'Supply a nonzero 32-digit lowercase request ID.'}
 if($Action -notin 'Plan','Submit' -and ($Portable -or $RequiresHost -or $PeakMiB -or $Network -ne 'any' -or $Load -ne 'normal' -or $Channel -or $Project -or $Suite -or $Snapshot -or $SessionId -or $VcRuntime -or $PSBoundParameters.ContainsKey('Repeat'))){
     throw 'Specify the channel and plan only when submitting.'
 }
@@ -51,6 +62,10 @@ $answer=switch ($Action) {
         Submit-ChannelRequest $ticket -BudgetWaitSeconds $BudgetWaitSeconds -PlanOnly:($Action -eq 'Plan')
     }
     'Queue' {
+        if(!$sandboxConsole){
+            [ordered]@{sandbox=@{available=$false;reason='consoleRequired'};rdp=Get-RdpLaneQueue}
+            break
+        }
         $gate=$store.Admission()
         try{
             $n=0
@@ -58,17 +73,19 @@ $answer=switch ($Action) {
         }finally{$gate.Dispose()}
         [ordered]@{sandbox=@{count=$items.Count;items=$items};rdp=Get-RdpLaneQueue}
     }
+    'CheckSandbox' {Invoke-SandboxArchive $RequestId}
+    'ArchiveSandbox' {Invoke-SandboxArchiveTurn $RequestId}
     'Resume' {
         # Wake the FIFO after loss of the pump. It can never create a second lab for an existing claim.
         $gate=$store.Admission()
         try{
             $t=$store.Find($RequestId)
-            Assert-Ticket $t
+            Assert-Ticket $t -Historical
             if($t.Channel -eq 'sandbox'){Start-QueuePump}
         }finally{$gate.Dispose()}
         if($t.Channel -eq 'rdp'){Resume-RdpLane $t}else{Read-ChannelStatus $RequestId}
     }
-    'Status' {Read-ChannelStatus $RequestId}
+    'Status' {Read-ChannelStatus $RequestId -Hints $hints}
     'Cancel' {Request-ChannelCancellation $RequestId}
     'Wait' {
         $clock=[Diagnostics.Stopwatch]::StartNew()
@@ -77,7 +94,7 @@ $answer=switch ($Action) {
         do{
             $left=$WaitSeconds*1000-$clock.ElapsedMilliseconds
             if($left -le 0 -and $reply){break}
-            $latest=Read-ChannelStatus $RequestId -TimeoutMs ([int][Math]::Clamp($left,1L,15000L))
+            $latest=Read-ChannelStatus $RequestId -TimeoutMs ([int][Math]::Clamp($left,1L,15000L)) -Hints $hints
             if($latest.queryTimedOut -and $reply){
                 $reply|Add-Member NoteProperty queryTimedOut $true -Force
                 break
@@ -90,7 +107,9 @@ $answer=switch ($Action) {
                 ($reply.channel -eq 'rdp' -and $null -ne $reply.exitCode)
             $left=$WaitSeconds*1000-$clock.ElapsedMilliseconds
             if($done -or $left -le 0){break}
-            Start-Sleep -Milliseconds ([int][Math]::Min(450L,$left))
+            if($reply.channel -eq 'rdp'){
+                Wait-RdpLaneChange $RequestId $left
+            }else{Start-Sleep -Milliseconds ([int][Math]::Min(450L,$left))}
         }while($true)
         $reply|Add-Member NoteProperty waitExpired (!$done -or $reply.queryTimedOut) -Force
         $reply

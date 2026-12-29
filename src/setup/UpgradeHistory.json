@@ -1,20 +1,62 @@
 {
-  "Admission.ps1": [null],
-  "Channels.ps1": [null],
-  "Invoke-BackgroundTest.ps1": [null],
-  "Invoke-NativeHandoff.ps1": [null],
-  "LaneStore.cs": [null],
-  "RdpLane.ps1": [null],
-  "Routing.ps1": [null],
-  "SandboxPump.ps1": [null],
-  "GuestToken.cs": [null],
-  "Invoke-SandboxLab.ps1": [null],
-  "LabWatch.cs": [null],
-  "PrivateDisplay.cs": [null],
-  "Recovery.ps1": [null],
-  "Sandbox.ps1": [null],
-  "SandboxGuest.cs": [null],
-  "Set-SandboxApproval.ps1": [null],
+  "Admission.ps1": [
+    "F3D6BA7E9E72A656E8458841425E351418047A05EB1C3EB834419A48ABA97C51",
+    null
+  ],
+  "Archive.ps1": [
+    null
+  ],
+  "Channels.ps1": [
+    "1538BAB929DB58F8872EF7F3EB106FE4B46BD8CEED013A1B65774C209820912D",
+    null
+  ],
+  "Invoke-BackgroundTest.ps1": [
+    "483222DC3257671B02552D97BA434CFDF76BE964ED1D1B40C97F7FD0380DCFF6",
+    null
+  ],
+  "Invoke-NativeHandoff.ps1": [
+    null
+  ],
+  "LaneStore.cs": [
+    null
+  ],
+  "RdpLane.ps1": [
+    "E4DB3BB284A87A5BB9301A569693EF3C0530B72117EA38EBF6AFE5D52E2389B8",
+    null
+  ],
+  "Routing.ps1": [
+    null
+  ],
+  "SandboxPump.ps1": [
+    "452935FF3727F8A3DF7C2ACCA7212A387E7BB063D2037702F8F32C88380C39D5",
+    null
+  ],
+  "GuestToken.cs": [
+    null
+  ],
+  "Invoke-SandboxLab.ps1": [
+    "6B67C57DBE29A355870222815C55B631C7462637154919B1A058DF1BCAEF2893",
+    null
+  ],
+  "LabWatch.cs": [
+    null
+  ],
+  "PrivateDisplay.cs": [
+    null
+  ],
+  "Recovery.ps1": [
+    "41FAF5591AD23CD9A45A58BF0E2D988350DCFE8663DA7CB4309E9576E5FC02C6",
+    null
+  ],
+  "Sandbox.ps1": [
+    null
+  ],
+  "SandboxGuest.cs": [
+    null
+  ],
+  "Set-SandboxApproval.ps1": [
+    null
+  ],
   "HostBudget.cs": [
     null
   ],
@@ -149,6 +191,7 @@
     null
   ],
   "ExitChoices.ps1": [
+    "BF99A58D00BD4E5213000389D697DFC69E9478FC75B3A1016ED28FEAA8634EBC",
     "CCAAEBBED6FD78F47E53633227F2E4EA13E1165B0508AF2C3B993E8FC3C6A3B9",
     "8646D1FDA84EF650B91933A0B4D393509ECF7BFFC9976AD7A045A50B4D3A0B19",
     "E10FF960C24A2482FF79D656BA293602C8A204A0AECF2D7364E8F8A0C216E082",
@@ -274,6 +317,7 @@
     "9196C1E00C5054D97C38F71A96B992FC9E553AF7C4D26168B31A70F656A3958B"
   ],
   "Common.ps1": [
+    "93189D719DE70C5DF77A5120F4A866D386199A255738CEB63525D8944D10873E",
     "36A35FB38B6B61EF80BEACC18D47009C57C371F2C88BC5834EFE3265CE553F4C",
     "1CB2F0EDC73C345BA0B7035F526EDFB6C58DFAE81B891E0141D2A1BFF7966E32",
     "A7415557B063A50C69AE81D7444F0628E4244D0DD1E11A5E6E6FBF13470B4330",

@@ -109,6 +109,7 @@ function Open-LabDisplay {
 function Read-LabTerminal {
     if(!(Test-Path -LiteralPath "$root\result.json")){return}
     $record=Read-LabRecord result
+    if($record.logon -ne $logon){throw 'Console login changed. Use the queue archive check.'}
     if($record.phase -cne 'finished' -or $record.state -cnotin 'completed','failed','cancelled'){
         throw 'Invalid terminal record.'
     }
@@ -154,30 +155,20 @@ if(!$Recover){
 }
 $inputRoot="$root\input"
 $outputRoot="$root\output"
-$display=$lock=$null
+$display=$lease=$null
 $owned=$false
 $closing=$false
 $canFinalize=$false
 $ownsLedger=$false
-$machine=$null
-$acquired=$false
 try{
-    $machine=[Threading.Mutex]::new($false,'Global\RdpTestRunner.Sandbox.v1')
-    try{$acquired=$machine.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true}
-    if(!$acquired){throw 'Another sandbox controller is active. No action taken.'}
-    if((Test-Path -LiteralPath "$base\instance.lock") -and
-       ([IO.File]::GetAttributes("$base\instance.lock") -band [IO.FileAttributes]::ReparsePoint)){throw 'Linked sandbox lock.'}
-    try {$lock=[IO.File]::Open("$base\instance.lock",'OpenOrCreate','ReadWrite','None')}
-    catch [IO.IOException] {throw 'Another sandbox lab holds the lock. No action taken.'}
+    $lease=Enter-LabLease $base
     if($Recover){
         # Repeat after taking the lock. A second client might have finished while Add-Type was running.
         $done=Read-LabTerminal
         if($done){
             if(Test-Path -LiteralPath "$base\owner.json"){Clear-LabOwner $done}
-            $lock.Dispose()
-            $lock=$null
-            $machine.ReleaseMutex()
-            $acquired=$false
+            Exit-LabLease $lease
+            $lease=$null
             Resume-LabQueue $done
             $done|ConvertTo-Json -Depth 10
             if($done.state -ne 'completed'){exit 1}
@@ -365,9 +356,7 @@ try{
         try{
             if ($display){$display.Dispose()}
         }finally{
-            if ($lock){$lock.Dispose()}
-            if ($acquired){$machine.ReleaseMutex()}
-            if ($machine){$machine.Dispose()}
+            Exit-LabLease $lease
         }
     }
 }

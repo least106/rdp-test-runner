@@ -22,6 +22,7 @@ if ($version.FileMajorPart -ne 7 -or $version.FileMinorPart -lt 6) { throw 'Inst
 - 默认调用保持原有 RDP 行为。使用预览前核对本地 `rdp_plan` 可用。用户要求的位置优先，位置冲突、授权不足或资源紧张都不改派到其他桌面。外部 RDP 仍需下节的单次本地决定。
 - 仅对已审核的普通 EXE 快照使用断网沙盒。先核对 [独立沙盒授权](references/setup.md#断网沙盒)，不沿用 RDP 自动审批。用 `rdp_plan` 检查 `project`、`suite`、`snapshot` 和 `channel`。可移植且允许自动分流时设 `channel=auto, portable=true`，必须断网用 `network=offline`，依赖宿主用 `requiresHost=true`。不要猜测可移植性、资源等级或权限。
 - 用同样的参数及预先保存的 `requestId` 调用 `rdp_submit`。已授权的外部会话用 `rdp_submit_external` 加 `channel=rdp`。PowerShell 对应 `-Action plan` 和 `-Action submit`，只接受已登记的快照。没有路径、提权或动态命令参数。
+- 旧登录留下的沙盒先用 `checkSandbox` 核查，按[本机恢复说明](references/setup.md#断网沙盒)处理。`archived=true` 表示中断已归档，保留原 ID，不重发、不自动清理。`sandboxServiceUnavailable` 保持排队。`queryTimedOut=true` 时须按原 ID 再查。
 - `rdp_queue` 顶层是 RDP，`sandbox` 单独排位。`deferred` 且 `admitted=false` 表示尚未入队。查询和等待用原 ID。双通道重复提交仅返回原状态。确需恢复时先查原 ID，再按本机 `-Action resumeBackground -JobId` 核对，遇到 `dispatchUnknown` 或 `needsReview` 停止派发。沙盒成功须核对各项退出码、`stopVerified`、`inputRemoved` 和项目断言。
 
 ## 明确指定主桌面（v0.3.18+）
@@ -88,7 +89,7 @@ if ($version.FileMajorPart -ne 7 -or $version.FileMinorPart -lt 6) { throw 'Inst
 - 该等待只有在 `reminderClaimed=true` 时进入上方领取、提问和确认送达流程。旧选择不授权退出。没有异步提问能力时不要领取。
 - 显示请求返回 `exitReview.reviewJobId` 后，核对它与 `$offer` 相同。用 `& $entry -Action wait -JobId $offer` 等退出任务结束，再用 `& $entry -Action status -JobId $id` 核对原任务的 `exitReview.state`、`cleanup.apps` 和残留。逐个核对 `instances` 和 `cleanup.apps`，只以 `exited` 和实例退出记录确认结束。`partial` 逐个报告，禁止自动重试。测试通过与退出分开报告。拒绝、过期、未确认或失败都不重试。仅在上文限定条件下等待一次全新提问。不发送 `stop` 补救。已出现但过期的系统弹窗请本人点「否」收起。详见[一次确认](references/setup.md#一次确认)。
 - **v0.3.12 退出摘要**　按原测试 ID 查 `status` 或 `wait` 的 `exitReceipt`。先报告 `windowsRequest`（`attempted`、`notAttempted`、`unknown`）、`stage` 和可用的 `reason`。`requested` 只表示已提交，调用 Windows 也不证明 UAC 可见或用户同意。按 PID 与创建时间逐项报告 `apps[].state` 和 `nextAction`。`inOffer` 只表示候选，不能把联动启动的程序追加到清单或凭摘要重发。
-- `remaining` 只计 `present`，另报 `unknown`。`replaced` 表示原实例退出，不能操作新实例。v0.3.16 起，`exited` 或 `replaced` 的 `observedAt` 为首次确认时间，实际退出可能更早。证据不足时查原 ID 复核，不凭 PID 猜测或重发。仅 `allExited=true` 可报告已记录的原实例全部退出。摘要缺失、`observationIncomplete=true` 或结果不明时，查原 ID 的完整本机回执和[校验耗时](references/setup.md#未看到退出-uac)。按 `nextAction` 等待原任务、核对现有提醒或请本人核实。MCP 只返回摘要，不代替授权流程。
+- `remaining` 只计 `present`，另报 `unknown`。`replaced` 表示原实例退出，不能操作新实例。v0.3.16 起，`exited` 或 `replaced` 的 `observedAt` 为首次确认时间，实际退出可能更早。证据不足时查原 ID 复核，不凭 PID 猜测或重发。`allOfferedExited=true` 只确认本次退出清单的原实例都已退出，不代表用户同意、Windows 已弹窗或可操作清单外程序。仅 `allExited=true` 可报告已记录的原实例全部退出。摘要缺失、`observationIncomplete=true` 或结果不明时，查原 ID 的完整本机回执和[校验耗时](references/setup.md#未看到退出-uac)。按 `nextAction` 等待原任务、核对现有提醒或请本人核实。MCP 只返回摘要，不代替授权流程。
 - `manualReview`、没有退出清单或归属不清时，先复查实例状态，只对仍有需要的程序说明人工核对方式。旧参数 `-PromptForCleanup` 只记录手动核对状态，不能和 `-ConfirmCleanup` 合用。
 - 用户也能在测试 RDP 内双击 `RdpCleanup.exe`。窗口按当前登录自动列出运行中任务和历史残留，无需用户粘贴 ID。请说明要核对的项目、用例和程序，AI 自己保留每个原始任务 ID。勾选多个任务时，仍应按各自的 ID 分别核对和请求结束。
 - v0.2.8 起，按原 ID 查 `status`。`activity` 保留主进程 PID、起止时间、退出码和执行器终止请求。控制台退出码不能证明谁关了窗口。执行器丢失时保留最后观测，不猜测通过。

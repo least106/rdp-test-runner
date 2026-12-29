@@ -115,6 +115,8 @@ Query the original job with `status` and read `exitReceipt`. Check `windowsReque
 
 From v0.3.16, restricted queries trigger a second check of the PID, session and creation time. Both `exited` and `replaced` confirm the original instance is gone. A reused PID gives no authority over its new owner. `observedAt` records first confirmation. The actual exit may have happened earlier. Inconclusive results remain `unknown`. Require `allExited=true` before reporting that all recorded instances have exited.
 
+In the v0.4 preview, `exitReceipt.allOfferedExited=true` confirms all original instances on the exit offer are gone. Additional observations can keep `allExited=false`. An empty offer, missing target or incomplete observation cannot give a positive result. This field changes neither consent nor handoff rules.
+
 ## Share one desktop across projects
 
 Use the same installation and Windows submitting account for all projects. The queue admits probes, runs, resumed tests, refreshes and integrated legacy dispatchers in FIFO order. Check `& $entry -Action queue` for position, project, suite and age. The first item may be waiting for an external lock. [Runner upgrades](installation.en.md#upgrade) wait in their own process. After legacy handoff the worker waits up to two seconds for transient file sharing conflicts on the same dispatch. The receipt records `sharedLockWaitMs` when contention occurs. A persistent conflict returns `busy`. Separate installations or accounts retain mutual exclusion without shared ordering.

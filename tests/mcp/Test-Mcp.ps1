@@ -495,7 +495,7 @@ switch ($action) {
         if ($key.StartsWith('e')) { '{"state":"passed","id":"broken"}'; exit 0 }
         if ($key.StartsWith('f')) { exit 1 }
         $exits=@{stage='completed';windowsRequest='attempted';desktop='console';codexApproval='notObservable'
-            remaining=1;unknown=0;allExited=$false;observationIncomplete=$false;nextAction='manualReview'
+            remaining=1;unknown=0;allExited=$false;allOfferedExited=$true;observationIncomplete=$false;nextAction='manualReview'
             offerId='private-offer';reason='private-failure';apps=@(
                 @{image='Primary.exe';pid=102;created='120';state='exited';observedAt='2030-01-02T12:00:00.1234567Z';inOffer=$true;nextAction='none';path='private-path'},
                 @{image='关联.exe';pid=103;created='121';state='present';observedAt='2030-01-02T12:00:01Z';inOffer=$false;nextAction='manualReview'}
@@ -544,7 +544,7 @@ switch ($action) {
     $reply = Read-McpTestReply $server
     Assert-Mcp ($reply.result.protocolVersion -ceq '2025-11-25') 'Failed version negotiation.'
     Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and
-        $reply.result.serverInfo.version -ceq '0.4.0-preview.1') 'Stale MCP package version.'
+        $reply.result.serverInfo.version -ceq '0.4.0-preview.2') 'Stale MCP package version.'
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/list","id":1}' -32600
     Send-McpTestMessage $server @{jsonrpc='2.0';method='notifications/initialized'}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/list';id=2}
@@ -1011,7 +1011,7 @@ switch ($action) {
     $exits=$content.exitReceipt
     Assert-Mcp ($failure.content[0].text.Contains('2030-01-02T12:00:00.1234567Z') -and !$exits.apps[1].observedAt) 'Lost verified exit time or exposed an unverified time.'
     Assert-Mcp ($exits.windowsRequest -ceq 'attempted' -and $exits.stage -ceq 'completed' -and $exits.remaining -eq 1 -and
-        !$exits.allExited -and $exits.apps[0].inOffer -and $exits.apps[0].state -ceq 'exited' -and !$exits.apps[1].inOffer -and
+        !$exits.allExited -and $exits.allOfferedExited -and $exits.apps[0].inOffer -and $exits.apps[0].state -ceq 'exited' -and !$exits.apps[1].inOffer -and
         $exits.apps[1].image -ceq '关联.exe' -and $exits.apps[1].nextAction -ceq 'manualReview') 'Lost per-instance exit evidence.'
     $wait=Invoke-McpTestTool $server rdp_wait @{jobId=('8'*32)}
     $timeout=$wait.structuredContent.exitReceipt

@@ -2,7 +2,32 @@
 # Host-only ledger, never in either of the guest mappings. Only the exclusive owner writes it.
 function Get-LabMs { [Environment]::TickCount64-[long]$state.epochMs }
 
-function Write-LabRecord([string]$Name,$Value,[string]$Directory=$root) {
+# Both the live controller and the archive path use these gates. Do not wait
+# for another owner, or hold queue admission while querying Windows.
+function Enter-LabLease([string]$Base) {
+    $machine=[Threading.Mutex]::new($false,'Global\RdpTestRunner.Sandbox.v1')
+    $acquired=$false
+    try{
+        try{$acquired=$machine.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true}
+        if(!$acquired){throw 'Another sandbox controller is active. No action taken.'}
+        $path=Join-Path $Base 'instance.lock'
+        if((Test-Path -LiteralPath $path) -and ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)){throw 'Linked sandbox lock.'}
+        try{$file=[IO.File]::Open($path,'OpenOrCreate','ReadWrite','None')}
+        catch [IO.IOException]{throw 'Another sandbox lab holds the lock. No action taken.'}
+        [pscustomobject]@{machine=$machine;file=$file}
+    }catch{
+        if($acquired){$machine.ReleaseMutex()}
+        $machine.Dispose()
+        throw
+    }
+}
+
+function Exit-LabLease($Lease) {
+    if(!$Lease){return}
+    try{$Lease.file.Dispose()}finally{$Lease.machine.ReleaseMutex();$Lease.machine.Dispose()}
+}
+
+function Write-LabRecord([string]$Name,$Value,[string]$Directory=$root,[switch]$CreateOnly) {
     $target=Join-Path $Directory "$Name.json"
     $temp="$target.$([guid]::NewGuid().ToString('N')).tmp"
     $bytes=[Text.Encoding]::UTF8.GetBytes(($Value|ConvertTo-Json -Depth 10)+"`n")
@@ -11,7 +36,7 @@ function Write-LabRecord([string]$Name,$Value,[string]$Directory=$root) {
     # Atomic replacement may briefly be denied by a reader. Retry this rename only.
     try {
         for($attempt=0;;$attempt++){
-            try { [IO.File]::Move($temp,$target,($Name -cne 'owner')); return }
+            try { [IO.File]::Move($temp,$target,(!$CreateOnly -and $Name -cne 'owner')); return }
             catch [UnauthorizedAccessException],[IO.IOException] {
                 $code=$_.Exception.GetBaseException().HResult -band 0xffff
                 if($Name -cne 'checkpoint' -or $code -notin 5,32,33 -or $attempt -ge 12 -or
@@ -33,12 +58,18 @@ function Save-LabOwner($Record) {
         snapshot=$Record.snapshot;queueMember=$Record.queueMember}) -Directory $base
 }
 
-function Confirm-LabOwner($Record) {
+function Read-LabOwner {
     $file=Get-Item -LiteralPath "$base\owner.json" -Force -ErrorAction Stop
     if($file.Attributes -band [IO.FileAttributes]::ReparsePoint -or $file.Length -gt 2048){throw 'Invalid sandbox owner record.'}
-    $owner=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json -AsHashtable -Depth 3 -DateKind String
+    Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json -AsHashtable -Depth 3 -DateKind String
+}
+function Confirm-LabOwner($Record) {
+    $owner=Read-LabOwner
     foreach($key in 'schema','lab','ownerSid','console','logon','started','controllerCreated','snapshot','queueMember'){
-        if($null -eq $Record[$key] -or $owner[$key] -cne $Record[$key]){throw 'Sandbox owner mismatch. No action taken.'}
+        if($null -eq $Record[$key] -or ![object]::Equals($owner[$key],$Record[$key])){
+            if($owner[$key] -is [long] -and $Record[$key] -is [int] -and $owner[$key] -eq $Record[$key]){continue}
+            throw 'Sandbox owner mismatch. No action taken.'
+        }
     }
 }
 
@@ -73,12 +104,12 @@ function Assert-StandaloneSlot {
     }finally{$start.Dispose()}
 }
 
-function Read-LabRecord([string]$Name) {
+function Read-LabRecord([string]$Name,[switch]$Historical) {
     $f=Get-Item -LiteralPath "$root\$Name.json" -Force -ErrorAction Stop
     if($f.Attributes -band [IO.FileAttributes]::ReparsePoint -or $f.Length -gt 256KB){throw 'Invalid host record.'}
     $record=Get-Content -LiteralPath $f.FullName -Raw|ConvertFrom-Json -AsHashtable -DateKind String -Depth 10
     if($record.lab -cne $LabId.ToString('N') -or $record.backend -cne 'sandbox' -or $record.schema -ne 1 -or
-        $record.ownerSid -cne $caller.UserSid -or $record.console -ne $caller.Session) {throw 'Wrong lab, owner or session.'}
+        $record.ownerSid -cne $caller.UserSid -or (!$Historical -and $record.console -ne $caller.Session)) {throw 'Wrong lab, owner or session.'}
     $record
 }
 
@@ -119,18 +150,35 @@ function Test-LabProcess([string]$Name) {
     finally {foreach($process in $processes){$process.Dispose()}}
 }
 
-function Confirm-LabVacant {
-    # Only used after an explicit operator review. An empty list while the old
-    # start RPC is still queued is not sufficient. Observe a full server drain
-    # between two empty reads and reject outstanding clients and viewers.
-    if(@(Get-LabInstances).Count){throw 'A sandbox is still listed. No action taken.'}
+function Confirm-LabVacant([switch]$Archive) {
+    # A single empty list cannot exclude a queued create. Same-login manual
+    # closure requires a full drain. For an independent, later login only,
+    # the verified replacement server may remain between empty reads.
+    $live=@(Get-LabInstances)
+    if($live.Count){
+        if($Archive){
+            if(Test-LabOwner $live $labId){throw 'instancePresent'}
+            throw 'otherInstance'
+        }
+        throw 'A sandbox is still listed. No action taken.'
+    }
+    if($Archive){
+        if((Test-LabProcess wsb) -or (Test-LabProcess WindowsSandboxRemoteSession)){throw 'clientActive'}
+        $stamp=Get-ArchiveServerStamp
+        Start-Sleep -Milliseconds 500
+        if(@(Get-LabInstances).Count -or (Test-LabProcess wsb) -or (Test-LabProcess WindowsSandboxRemoteSession) -or
+           $stamp -cne (Get-ArchiveServerStamp)){throw 'changedDuringCheck'}
+        return
+    }
     $clock=[Diagnostics.Stopwatch]::StartNew()
     do {
         if((Test-LabProcess wsb) -or (Test-LabProcess WindowsSandboxRemoteSession)){
             throw 'Sandbox client or viewer still active. No action taken.'
         }
         if(!(Test-LabProcess WindowsSandboxServer)){break}
-        if($clock.Elapsed.TotalSeconds -ge 25){throw 'Sandbox server still active. Cannot confirm idle.'}
+        if($clock.Elapsed.TotalSeconds -ge 25){
+            throw 'Sandbox server still active. Cannot confirm idle.'
+        }
         Start-Sleep -Milliseconds 250
     }while($true)
     Start-Sleep -Milliseconds 500
@@ -197,10 +245,10 @@ function Start-LabWatch {
     } finally {$watch.Dispose();$current.Dispose()}
 }
 
-function Confirm-LabProgress {
+function Confirm-LabProgress([switch]$Historical) {
     if($state.jobs -isnot [array] -or $state.jobs.Count -notin 1..10 -or $state.results -isnot [array] -or
        $state.results.Count -gt $state.jobs.Count -or $state.snapshot -cnotmatch '\A[0-9a-f]{64}\z' -or
-       $state.epochMs -le 0 -or (Get-LabMs) -lt 0) {throw 'Invalid lab checkpoint.'}
+       $state.epochMs -le 0 -or (!$Historical -and (Get-LabMs) -lt 0)) {throw 'Invalid lab checkpoint.'}
     $seen=[Collections.Generic.HashSet[string]]::new()
     for($i=0;$i -lt $state.jobs.Count;$i++) {
         $key=$state.jobs[$i]

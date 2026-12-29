@@ -14,6 +14,31 @@ function Call($Server,$Name,$Fields=@{},[switch]$Reject){
     if([bool]$result.isError -ne $Reject.IsPresent){throw "Unexpected $Name result: $($result.structuredContent|ConvertTo-Json -Compress -Depth 6)"}
     $result.structuredContent
 }
+function Check-SkillWait($Ticket) {
+    $entry="$PSScriptRoot\..\..\skills\rdp-test-runner\scripts\Invoke-RdpTest.ps1"
+    $info=[Diagnostics.ProcessStartInfo]::new($shell)
+    $info.CreateNoWindow=$true
+    $info.UseShellExecute=$false
+    $info.RedirectStandardOutput=$info.RedirectStandardError=$true
+    foreach($arg in '-NoProfile','-NonInteractive','-File',$entry,'-InstallRoot',$lab,'-Action','wait','-JobId',$Ticket.Id){
+        $info.ArgumentList.Add($arg)
+    }
+    $child=[Diagnostics.Process]::Start($info)
+    try{
+        $read=$child.StandardOutput.ReadToEndAsync()
+        $peek=& $shell @($info.ArgumentList) -WaitSeconds 0|ConvertFrom-Json
+        Check (!$LASTEXITCODE -and $peek.state -ceq 'queued' -and !$peek.waitExpired) 'Explicit zero failed.'
+        $short=& $shell @($info.ArgumentList) -WaitSeconds 1|ConvertFrom-Json
+        Check ($LASTEXITCODE -eq 3 -and $short.waitExpired -and !$child.HasExited) 'Omitted wait returned immediately.'
+        $Ticket.State='failed'
+        $Ticket.Reason='queueTimeout'
+        $store.SetHead($Ticket,$false)
+        Check ($child.WaitForExit(10000) -and $child.ExitCode -eq 1 -and ($read.Result|ConvertFrom-Json).state -eq 'testFailed') 'Default wait missed terminal receipt.'
+    }finally{
+        if(!$child.HasExited){$child.Kill()}
+        $child.Dispose()
+    }
+}
 try{
     foreach($file in Get-RdpRunnerFiles){
         if($file -like 'probe\*'){continue}
@@ -33,6 +58,17 @@ function Enter-RdpLifecycle {[IO.MemoryStream]::new()}
 function Exit-RdpLifecycle($gate){$gate.Dispose()}
 '@)
     [IO.File]::WriteAllText("$lab\rdp-test.ps1",@'
+$ErrorActionPreference='Stop'
+if($args[0] -eq 'status'){
+    [IO.File]::AppendAllLines("$PSScriptRoot\reads.log",[string[]]@("$PID $args"))
+    $phase=[IO.File]::ReadAllText("$PSScriptRoot\phase")
+    if($phase -eq 'slow'){
+        if((Get-Content "$PSScriptRoot\reads.log" | Measure-Object).Count -gt 1){Start-Sleep -Seconds 3}
+        $phase='queued'
+    }
+    @{id=$args[1];state=$phase;position=1}|ConvertTo-Json
+    exit 0
+}
 if($args[0] -ne 'queue'){throw 'Unexpected native dispatch.'}
 '{"count":0,"items":[],"paused":false,"handoffBlocked":false}'
 '@)
@@ -118,8 +154,92 @@ function Get-LabInstances {}
     $done=Call $one rdp_status @{jobId=$key;userUrgency='normal'}
     Check ($done.state -ceq 'passed' -and $done.items.Count -eq 1 -and $done.items[0].id -ceq $job -and
         $done.inputRemoved -and $done.stopVerified) 'Valid archived result unavailable.'
-    Check ((@($plan,$first,$q,$pending,$end,$done)|ConvertTo-Json -Depth 10) -notmatch 'mcp-lanes-|S-1-5-|grantId|approvalId|sandboxApproval') 'Private fields returned.'
-    'PASS dual-lane schemas, local approval, plan, shared queue, replay, wait, revocation and cancellation'
+    # An interrupted test from an older sign-in remains a failure. It can be
+    # read by another client after release, including via wait with the same ID.
+    $head.Id=[guid]::NewGuid().ToString('N')
+    $head.Origin+=100
+    $head.Sequence++
+    $head.Intent=Get-TicketIntent $head
+    $head.State='failed'
+    $head.Reason='previousLogin'
+    $store.Admit($head)
+    $store.SetHead($head,$true)
+    $outcome.lab=$head.Id
+    $outcome.console=$head.Origin
+    $outcome.archivedAt=[datetime]::UtcNow.ToString('o')
+    $outcome.releaseEvidence='verifiedVacant'
+    $outcome.inputRemoved=$false
+    $outcome.state='failed'
+    $outcome.reason=$head.Reason
+    $outcome.results=@()
+    $dir=[IO.Directory]::CreateDirectory("$labBase\$($head.Id)").FullName
+    [IO.File]::WriteAllText("$dir\result.json",($outcome|ConvertTo-Json -Depth 8))
+    $archived=Call $two rdp_status @{jobId=$head.Id}
+    $waited=Call $one rdp_wait @{jobId=$head.Id;waitSeconds=1}
+    foreach($receipt in $archived,$waited){
+        Check ($receipt.archived -and $receipt.reason -ceq 'previousLogin' -and $receipt.state -ceq 'testFailed' -and
+            $receipt.releaseEvidence -ceq 'verifiedVacant' -and !$receipt.inputRemoved -and !$receipt.waitExpired) 'Lost interrupted outcome.'
+    }
+    Check ((@($plan,$first,$q,$pending,$end,$done,$archived,$waited)|ConvertTo-Json -Depth 10) -notmatch 'mcp-lanes-|S-1-5-|grantId|approvalId|sandboxApproval') 'Private fields returned.'
+    'PASS dual-lane schemas, local approval, plan, shared queue, replay, wait, revocation, cancellation and archive'
+    $head.Origin=$identity.Session
+    $head.Id=[guid]::NewGuid().ToString('N')
+    $head.Sequence++
+    $head.Intent=Get-TicketIntent $head
+    $head.State='queued'
+    $head.ClaimedAt=$null
+    $store.Admit($head)
+    Check-SkillWait $head
+    $interrupted=Call $one rdp_queue
+    Check (!$interrupted.count -and $interrupted.sandbox.items[0].state -eq 'testFailed') 'Partial archive broke the queue.'
+    $store.SetHead($head,$true)
+    $head.Id=[guid]::NewGuid().ToString('N')
+    $head.Sequence++
+    $head.ClaimedAt=[datetimeoffset]::UtcNow
+    $head.State='completed'
+    $head.Reason=''
+    $head.Intent=Get-TicketIntent $head
+    $store.Admit($head)
+    $complete=Get-Content "$labBase\$key\result.json" -Raw|ConvertFrom-Json -DateKind String
+    $complete.lab=$head.Id
+    $dir=[IO.Directory]::CreateDirectory("$labBase\$($head.Id)").FullName
+    [IO.File]::WriteAllText("$dir\result.json",($complete|ConvertTo-Json -Depth 8))
+    $interrupted=Call $two rdp_queue
+    Check ($interrupted.sandbox.items[0].state -ceq 'passed' -and $interrupted.sandbox.items[0].items.Count -eq 1) 'Verified completion unreadable before rename.'
+    $store.SetHead($head,$true)
+    'PASS explicit zero, bounded and default Skill wait, both interrupted terminal queue states'
+    $rdp=[SandboxLab.Ticket]@{Id=[guid]::NewGuid().ToString('N');Channel='rdp';Requested='rdp';Project='sample';Suite='first'
+        Origin=$identity.Session;OriginLogon=123;Repeat=1;Snapshot=$reg.snapshot;Sequence=100;State='reserved';QueuedAt=[datetimeoffset]::UtcNow}
+    $rdp.Intent=Get-TicketIntent $rdp
+    $store.Admit($rdp)
+    $plain=@{jobId=$rdp.Id}
+    $hint=@{jobId=$rdp.Id;impact='background';userUrgency='normal';neededBy='2031-01-01T00:00:00Z'}
+    foreach($arg in $plain,$hint){
+        $view=Call $one rdp_status $arg
+        Check ($view.channel -ceq 'rdp' -and $view.state -eq 'notSubmitted' -and $view.canResume) 'Hint hid a reservation.'
+    }
+    $view=Call $two rdp_wait @{jobId=$rdp.Id;userUrgency='normal';waitSeconds=3}
+    Check ($view.canResume -and !(Test-Path "$lab\reads.log")) 'Reservation wait queried native status.'
+    $store.MarkRdpDispatch($rdp,0)
+    foreach($phase in 'unknown','queued'){
+        [IO.File]::WriteAllText("$lab\phase",$phase)
+        foreach($arg in $plain,$hint){
+            $view=Call $one rdp_status $arg -Reject:($phase -eq 'unknown')
+            Check ($view.channel -ceq 'rdp' -and $view.id -ceq $rdp.Id -and $view.routing.selected -ceq 'rdp') 'Lost routing with hints.'
+            if($phase -eq 'unknown'){Check ($view.state -ceq 'dispatchUnknown' -and $view.canResubmit -eq $false) 'Allowed replay.'}
+            else{Check ($view.state -eq 'queued') 'Lost queued state.'}
+        }
+    }
+    Check ((Get-Content "$lab\reads.log" -Last 1) -like '*--user-urgency normal*--impact background*--needed-by 2031*') 'Timing hints lost at native boundary.'
+    [IO.File]::WriteAllText("$lab\phase",'slow')
+    [IO.File]::WriteAllText("$lab\reads.log",'')
+    $wait=Call $two rdp_wait @{jobId=$rdp.Id;userUrgency='normal';waitSeconds=6}
+    $queries=@(Get-Content "$lab\reads.log").Count
+    Check ($wait.state -eq 'queued' -and $wait.waitExpired -and $wait.queryTimedOut -and $queries -eq 2) 'Final query timeout lost or excessive polls.'
+    [IO.File]::AppendAllText("$lab\Session.ps1",[Environment]::NewLine+'function Get-IsolatedConsoleSessionId {0}')
+    $q=Call $one rdp_queue
+    Check ($q.count -eq 0 -and $q.sandbox.available -eq $false -and $q.sandbox.reason -ceq 'consoleRequired') 'Remote query lost native queue.'
+    'PASS hinted reservations, dispatch and wait, two native reads per six-second quiet wait, remote RDP queue'
 }finally{
     if($pump){$pump.Dispose()}
     try{Stop-McpTestClient $one}finally{Stop-McpTestClient $two}

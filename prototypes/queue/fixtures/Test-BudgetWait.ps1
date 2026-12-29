@@ -18,6 +18,7 @@ function Resolve-ChannelPlan($Ticket) {
 function Assert-RdpLaneRequest {return}
 function Get-HostSample {[pscustomobject]@{CpuPercent=100;FreeMiB=65536;CommitFreeMiB=65536}}
 function Get-SandboxHead {return}
+function Resolve-PreviousSandbox {return}
 function Get-SandboxPeer {return 'idle'}
 function Invoke-RdpLaneCli {throw 'Unexpected native invocation.'}
 function Submit-Blocked([int]$Session,[int]$Seconds) {

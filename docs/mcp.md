@@ -41,6 +41,9 @@ approval_mode = "prompt"
 - `blocked` 或 `deferred` 且 `admitted=false` 时没有新任务入队。资源恢复后同一 ID 再提交会先查已有决定。已入队的沙盒会等资源恢复。双通道 RDP 在派发前再采样，不足时保留排位。两边均不抢占在跑的任务。详见[预算规则](../prototypes/queue/README.md)。
 - 用 `rdp_status`、`rdp_wait` 查询原 ID。`running` 表示已领取，应用窗口可能尚未就绪。沙盒的 `passed` 还需核对每项 `exitCode`、回收标记和项目断言。遇到 `dispatchUnknown` 或 `needsReview` 保留原 ID，按[恢复说明](../prototypes/queue/README.md#中断和交接)处理。MCP 不接受本机路径、运行库或恢复授权。
 
+- `queryTimedOut=true` 说明最后一次查询超时，返回的可能是上次状态。`sandboxServiceUnavailable` 会保留队首并退避。非控制台调用仍可查询有权读取的 RDP 队列，`sandbox.available=false` 表示无法读取沙盒队列。
+- [旧登录归档](../prototypes/sandbox/README.md#已重启或重新登录)后，`archived=true` 表示未完成的旧测试已按失败收尾。`releaseEvidence=verifiedVacant` 表示已核实实例不在，原输入可能仍保留。已核实的原终态保持不变。MCP 只能读取这些回执。
+
 ## 跑一次测试
 
 可以这样请求 Codex。
@@ -181,5 +184,5 @@ approval_mode = "prompt"
 人工协作任务可用原测试 ID 查 `rdp_status` 或 `rdp_wait`。有 `exitReceipt` 时，分开核对三件事。
 
 - **请求**　`windowsRequest` 取值为 `attempted`、`notAttempted` 或 `unknown`。调用 Windows 不能证明用户看到了 UAC 或同意退出。结合 `stage` 和可用的 `reason` 定位，Codex 命令审核另行核实。
-- **实例**　按 `apps` 的 PID 和创建时间逐个核对。`inOffer` 只表示列为候选。联动启动的程序可能仍在清单外。`remaining` 与 `unknown` 分别统计仍在和状态未知的实例。仅 `allExited=true` 能确认记录中的原实例都已退出。
+- **实例**　按 `apps` 的 PID 和创建时间逐个核对。`inOffer` 只表示列为候选。`allOfferedExited=true` 表示非空退出清单里的原实例全部确认退出，清单外进程仍可能存在。它不证明用户授权或 UAC 成功。`remaining`、`unknown` 和 `allExited` 覆盖全部记录。旧版可能缺少新字段。
 - **下一步**　查看整体及各实例的 `nextAction`。缺少摘要、`observationIncomplete=true` 或结果不明时，复查原 ID 的本机回执。需要 `manualReview` 时请本人核对该实例。MCP 不发起 UAC，不凭摘要重发退出请求或扩大授权。详见[人工协作](security.md#人工协作)。

@@ -40,6 +40,21 @@ function Get-RdpPeer($Native) {
     if($item.state -ceq 'running' -and $known.EffectiveLoad -eq 'light' -and $Native.count -eq 1){return 'light'}
     'active'
 }
+function Resolve-PreviousSandbox {
+    $base=$labBase
+    $head=Get-SandboxHead
+    $id=$head.Id
+    $logon=$head.OriginLogon
+    if(!$head -and (Test-Path -LiteralPath "$base\owner.json")){
+        try{$owner=Read-LabOwner}catch{return}
+        if($owner.ownerSid -cne $identity.UserSid -or ![object]::Equals($owner.queueMember,$false)){return}
+        $id=$owner.lab
+        $logon=$owner.logon
+    }
+    if($id -and $logon -gt 0 -and $logon -lt (Get-RdpLogonTime $identity.Session)){
+        $null=Invoke-SandboxArchiveTurn $id
+    }
+}
 function Get-SandboxPeer($Head) {
     # A standalone lab may own the instance lock before wsb lists a VM.
     if($Head.State -eq 'needsReview'){return 'unknown'}
@@ -58,6 +73,7 @@ function Get-SandboxPeer($Head) {
             return 'idle'
         }
         if($Head.State -eq 'running' -and $Head.EffectiveLoad -eq 'light' -and
+            $Head.OriginLogon -gt 0 -and $Head.OriginLogon -eq (Get-RdpLogonTime $identity.Session) -and
             $Head.Origin -eq $identity.Session -and $Head.Intent -ceq (Get-TicketIntent $Head) -and
             (Test-LabOwner $instances $Head.Id)){return 'light'}
         'active'
@@ -161,6 +177,7 @@ function Resolve-ChannelPlan($Ticket,[switch]$PreviewOnly) {
 
 function Test-SameRequest($Ticket,$Known) {
     # Re-evaluating a duplicate could silently move it after the other lane becomes idle.
+    if($Known.Channel -ceq 'sandbox'){$Ticket.Origin=$Known.Origin}
     if(!$Known.Requested){
         if($Ticket.Requested -ne $Known.Channel -or $Ticket.Network -ne 'any' -or $Ticket.Load -ne 'normal' -or
            $Ticket.Portable -or $Ticket.RequiresHost -or $Ticket.PeakMiB){return $false}

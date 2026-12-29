@@ -70,7 +70,22 @@ if ($LASTEXITCODE) { throw "核对 $state\$id\result.json" }
 
 ### 已重启或重新登录
 
-旧登录的身份和单调时钟已无法复核。不要用 `-ConfirmNoInstance` 越过校验，也不要删除锁或改动状态文件。停止向沙盒提交新任务，保留安装目录下 `state\background` 中的 `owner.json`、原 ID 目录与对应队列记录。核对 Windows 沙盒列表、原 ID 和已有的终态回执，将没有终态证据的请求记为待人工核查。交由维护者根据原始记录处理，不能自行推断成功、重放旧测试或按名称结束实例。此版本尚无跨重启的自动归档命令。
+同一账号重新登录后，下一次唤醒沙盒队列或提交双通道 RDP 任务时会核对旧记录。没有登录脚本或常驻服务。需要提前检查时，在同账号的本机控制台运行下列命令。预览版升级遇到旧实例占位时，也可从新版源码目录先核查原安装。
+
+~~~powershell
+$cli = '.\prototypes\queue\Invoke-BackgroundTest.ps1'
+$check = & $cli -Action CheckSandbox | ConvertFrom-Json
+$check
+# 若已核对原 ID 且状态为 eligible，可显式归档
+if ($check.state -eq 'eligible') { & $cli -Action ArchiveSandbox -RequestId $check.id }
+~~~
+
+`CheckSandbox` 优先检查占位记录，缺少占位时检查沙盒队首。也可用 `-RequestId` 指明原 ID。它不会改动票据或控制实例。`ArchiveSandbox` 重新核查后才提交，成功后可唤醒后续队列。两者都不会向旧实例发送创建、输入或关闭请求。
+
+- 原登录须已结束。核对账号、WTS 登录时间、控制台、控制进程创建时间、快照和任务顺序。会话号可能重复，断开连接或单调时钟重置不足以证明原登录已结束。
+- 有占位记录时，持有实例锁并两次确认沙盒列表为空，排除在途客户端和查看器。仅允许同一路径、同一新登录、两次身份一致的新版沙盒服务进程留在场。旧服务、其他实例和身份不明都会阻止归档。
+- 已核实的终态原样保留。未开始的旧任务记为 `staleBeforeStart`，其他未完成任务按 `previousBoot` 或 `previousLogin` 失败归档。已完成的子项不会重跑。先写终态，再把占位记录移入原 ID 目录的 `archived-owner.json`，最后将队首移到历史。原检查点、输入和输出留在原处。
+- `blocked` 时按原因处理。`currentLogin` 走上方同登录恢复流程。`instancePresent`、`otherInstance` 或 `clientActive` 等原使用方结束后再查。`evidenceUnverified`、`ownerMissing` 等情况保留现场。不要删除锁、手工改票或用新 ID 重放测试。
 
 ## 前台诊断
 

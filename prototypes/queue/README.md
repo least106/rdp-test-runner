@@ -64,19 +64,22 @@ $route = @('-Channel','Auto','-Portable','-Load','light','-VcRuntime',$crt)
 - 默认状态根为 `%LOCALAPPDATA%\RdpTestRunner\state\background`。同一安装的各个入口共享 `queue\<SID>` 和请求 ID。`<请求 ID>\output` 保留各轮产物，`result.json` 记录整个请求。原型 CLI 的终态为 `completed`、`failed` 或 `cancelled`。Skill 和 MCP 将已核实回收的成功映射为 `passed`，失败为 `testFailed`。旧检出目录的历史文件留在原处，不自动迁移或重放。
 - 沙盒实例锁与 `owner.json` 共同保护启动和回收。监视器只处理本次请求及其原登录，归属未决时升级也会等待。切换旧版前先让旧原型任务收尾。只读记录不能代替重新验证实例身份。
 - 调度进程意外退出后，原监视器有一次恢复机会。恢复完成并释放实例锁后，会唤醒队列核对原回执。若恰在启动或归档时中断，可以用 `& $pwsh @cli -Action Resume -RequestId $id` 唤醒队列。它不重发已领取任务。`needsReview` 表示无法确认，先按[原 ID 恢复说明](../sandbox/README.md#中断后按原-id-恢复)核对，再唤醒。创建结果或归属不明时，可能仍需人工核查，不能按进程名清理或跳过队首。
-- 本轮限定为同一控制台登录期内的可信本机测试。两边共用 CPU、内存和磁盘。预算只检查启动条件，不做持续限流。没有联网沙盒或跨通道重试。旧版入口和直接调用沙盒实验的请求不共享这套 ID 索引。
+- 测试执行限定在原登录期。[重启或重新登录后](../sandbox/README.md#已重启或重新登录)可以核查和归档原任务。`CheckSandbox` 只读核查，`ArchiveSandbox` 必须指定原 ID。失败归档不会重发测试。
+- 两边共用 CPU、内存和磁盘。预算只检查启动条件，不做持续限流。没有联网沙盒或跨通道重试。旧版入口和直接调用沙盒实验的请求不共享这套 ID 索引。
 
 | 状态 | 安全处理 |
 | --- | --- |
 | 沙盒 preparing | 已预留资源，尚未允许创建实例。调度中断后重新唤醒队列，以失败归档未领取的请求。 |
 | 沙盒 running | 已绑定监视器并领取。监视器在结果写入后继续等待，直到原票归档且下一项接手或队列为空。 |
+| 沙盒 sandboxServiceUnavailable | 列表查询失败，队首保持排位，间隔从 2 秒逐步增加到 20 秒，原排队时限不变。只有持久化取消请求才能触发用户取消。 |
+| 沙盒 archived | 原登录已结束。查看原 ID 的失败原因、子项和释放证据。已核实的原终态仍返回原结果。 |
 | RDP notSubmitted | 已预登记，尚未进入提交阶段。仅原控制台登录、预登记未满两小时且 `canResume=true` 的受管单项可用原 ID 调用 Resume，复核快照、授权和预算。外部连接须用新 ID 重新取得独立决定。 |
 | RDP recoveryPending | 仅受管单项可在 Resume 时核验原生队位、原登录和权限，接管一次。 |
 | RDP dispatchUnknown | 派发证据不充分。只查询原 ID，不重发。原生调用限时返回，超时不会结束已提交的测试。 |
 
 ## 回归
 
-`fixtures/Test-SandboxHandoff.ps1` 在临时目录验证领取、归档、释放证明和后续唤醒。`fixtures/Test-RdpLaneRecovery.ps1` 模拟中断、超时、授权漂移和重复恢复。
+`fixtures/Test-SandboxHandoff.ps1` 在临时目录验证领取、归档、服务取消、释放证明和后续唤醒。`fixtures/Test-SandboxArchive.ps1` 使用独立目录、互斥量和模拟系统状态验证跨登录归档。`fixtures/Test-RdpLaneRecovery.ps1` 模拟中断、超时、授权漂移和重复恢复。
 
 - `fixtures\Test-BudgetWait.ps1` 使用已安装的公共类型和模拟锁，检查超时、默认立即返回、人工授权和启动争用。不派发测试。
 - `fixtures\Test-PressureRecovery.ps1 -Snapshot $snapshot -VcRuntime $crt` 仅在两边都空闲时运行。它只对这张新票的前三次采样依次收紧可用物理内存、提交余量和 CPU，随后恢复真实采样。不分配大块内存，不人为占满 CPU。通过条件包括三次等待期间队号不变、未创建实例、最终只执行一轮真实 dropdowns。原始采样与演练值保存在该实验的 `pressure.json` 中。

@@ -452,8 +452,10 @@ function Add-RdpReviewDelivery($Config,$Inbox,$Status,$OriginalOffer=$Status.exi
     # replaced it with a review receipt that has no PID list. A guard may
     # observe another application, but it never extends this set.
     $targets=@{}
+    $offered=0
     if ($OriginalOffer.offerId -cmatch '\A[0-9a-f]{32}\z') {
         foreach ($app in Get-RdpExitInstances $OriginalOffer) {
+            $offered++
             $targets["$($app.pid)/$($app.created)"]=$app.image
         }
     }
@@ -496,6 +498,9 @@ function Add-RdpReviewDelivery($Config,$Inbox,$Status,$OriginalOffer=$Status.exi
     $apps=@($rows.Values)
     $remaining=@($apps | Where-Object state -ceq 'present').Count
     $unknown=@($apps | Where-Object state -ceq 'unknown').Count
+    # Account for every original target, including those absent from the
+    # observation list. Extra processes do not enlarge the offer.
+    $gone=@($apps | Where-Object {$_.inOffer -and $_.state -cin 'exited','replaced'}).Count
     $next=if ($running) { 'waitForTest' }
         elseif ($choice -ceq 'waitForReview') { $choice }
         elseif ($incomplete) { 'checkStatus' }
@@ -507,6 +512,7 @@ function Add-RdpReviewDelivery($Config,$Inbox,$Status,$OriginalOffer=$Status.exi
         stage=$stage;reason=$reason;windowsRequest=$windows;desktop=$delivery.desktop
         codexApproval=$(if ($delivery) { $delivery.codexApproval } else { 'notObservable' })
         apps=$apps;remaining=$remaining;unknown=$unknown;observationIncomplete=$incomplete
+        allOfferedExited=(!$running -and !$incomplete -and $offered -gt 0 -and $gone -eq $offered)
         allExited=(!$running -and !$incomplete -and $apps.Count -gt 0 -and !$remaining -and !$unknown)
         nextAction=$next
     }

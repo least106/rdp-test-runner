@@ -379,7 +379,7 @@ internal sealed class McpTools(string shell, string entry, string root)
         if (source["snapshot"] != null && !Valid("snapshot", source["snapshot"])) throw new InvalidDataException();
         var result = Select(source, "id state mode position prioritized sequence project suite snapshot queuedAt ageSeconds paused handoffBlocked handoffUntil " +
             "exitCode stage reason dispatched session requestedAt started finished processExitCode probeExitCode workerPowerShell " +
-            "managed interactive autoApproved approvalScope waitExpired cancellationRequested");
+            "managed interactive autoApproved approvalScope waitExpired queryTimedOut cancellationRequested");
         if (source["coordinatorRecovered"]?.GetValueKind() == JsonValueKind.True) result["coordinatorRecovered"] = true;
         if (Text(source["state"]) == "queued" && source["recoveryPending"] is JsonValue flag &&
             flag.TryGetValue<bool>(out var pending) && pending) result["recoveryPending"] = true;
@@ -453,7 +453,7 @@ internal sealed class McpTools(string shell, string entry, string root)
             return null;
         var identities = new HashSet<(int, string)>();
         var rows = new JsonArray();
-        int remaining = 0, unknown = 0;
+        int remaining = 0, unknown = 0, offered = 0, gone = 0;
         foreach (var node in apps)
         {
             if (node is not JsonObject app || app["pid"] is not JsonValue number || !number.TryGetValue<int>(out int pid) ||
@@ -464,6 +464,10 @@ internal sealed class McpTools(string shell, string entry, string root)
                 !Boolean(app["inOffer"]) || !ExitAction(app["nextAction"])) return null;
             if (Text(app["state"]) == "present") ++remaining;
             if (Text(app["state"]) == "unknown") ++unknown;
+            if (app["inOffer"].GetValue<bool>()) {
+                ++offered;
+                if (Text(app["state"]) is "exited" or "replaced") ++gone;
+            }
             var row = Select(app, "image pid created state inOffer nextAction");
             if (Text(app["state"]) is "exited" or "replaced" && Valid("capturedAt", app["observedAt"]))
                 row["observedAt"] = Text(app["observedAt"]);
@@ -475,6 +479,11 @@ internal sealed class McpTools(string shell, string entry, string root)
                 receipt["observationIncomplete"].GetValue<bool>() ||
                 state is not ("passed" or "testFailed" or "timedOut" or "cancelled" or "environmentFailed")))) return null;
         var result = Select(receipt, "windowsRequest stage desktop codexApproval remaining unknown allExited observationIncomplete nextAction");
+        // Older workers do not attest that all offered identities were seen.
+        if (receipt["allOfferedExited"] is JsonValue value && value.TryGetValue<bool>(out bool closed))
+            result["allOfferedExited"] = closed && offered > 0 && offered == gone &&
+                !receipt["observationIncomplete"].GetValue<bool>() &&
+                state is ("passed" or "testFailed" or "timedOut" or "cancelled" or "environmentFailed");
         if (Text(receipt["reason"]) is "dispatchTimeout" or "preparationTimeout" or "consentTimeout" or "consentDeclined" or
             "helperValidationFailed" or "confirmationFailed" or "helperUnavailable" or "windowsRequestFailed" or "exitUnconfirmed" or
             "partialExit" or "decisionNotRecorded" or "uncertainDelivery" or "workerLost" or "manualReview" or "unavailable" or
@@ -848,11 +857,21 @@ internal sealed class McpTools(string shell, string entry, string root)
             !Valid("suite",obj["suite"]) || !Valid("snapshot",obj["snapshot"]) || !Valid("repeat",obj["repeat"]) ||
             Text(obj["state"]) is not ("queued" or "preparing" or "running" or "needsReview" or "passed" or "testFailed" or "cancelled"))
             throw new InvalidDataException();
-        var result=Select(obj,"id channel state project suite snapshot sequence position repeat claimedAt queuedAt waitExpired " +
+        var result=Select(obj,"id channel state project suite snapshot sequence position repeat claimedAt queuedAt waitExpired queryTimedOut " +
                               "readyMs elapsedMs memoryMiB stopVerified inputRemoved exitCode cancellationRequested");
         if (Text(obj["approvalScope"])=="sandboxSnapshot") result["approvalScope"]="sandboxSnapshot";
         if (Text(obj["reason"]) is "peerBusy" or "physicalMemory" or "commitMemory" or "cpuBusy" or "sampleUnavailable"
-            or "startBusy" or "sandboxOccupied" or "queueTimeout" or "interruptedBeforeClaim") result["reason"]=Text(obj["reason"]);
+            or "startBusy" or "sandboxOccupied" or "sandboxServiceUnavailable" or "queueTimeout" or "interruptedBeforeClaim"
+            or "previousLogin" or "previousBoot" or "staleBeforeStart" or "loginUnverified" or "originalLoginPresent"
+            or "controllerActive" or "ownerMissing" or "ownerMismatch" or "instancePresent" or "otherInstance"
+            or "clientActive" or "serverBusy" or "changedDuringCheck" or "evidenceUnverified") result["reason"]=Text(obj["reason"]);
+        if(obj["archived"]?.GetValueKind()==JsonValueKind.True) {
+            if(Text(obj["state"])!="testFailed" || Text(result["reason"]) is not ("previousLogin" or "previousBoot" or "staleBeforeStart"))
+                throw new InvalidDataException();
+            result["archived"]=true;
+            if(Text(obj["releaseEvidence"]) is "verifiedVacant" or "beforeCreation")
+                result["releaseEvidence"]=Text(obj["releaseEvidence"]);
+        }
         var passed=Text(obj["state"])=="passed";
         if (passed && (obj["stopVerified"]?.GetValueKind()!=JsonValueKind.True || obj["inputRemoved"]?.GetValueKind()!=JsonValueKind.True ||
             Integer(obj["memoryMiB"])!=2048 || obj["items"] is not JsonArray completed || completed.Count!=Integer(obj["repeat"])))
@@ -953,6 +972,9 @@ internal sealed class McpTools(string shell, string entry, string root)
                 foreach(var ticket in tickets) other.Add(SandboxReceipt(ticket as JsonObject ?? throw new InvalidDataException()));
                 queue["sandbox"]=new JsonObject { ["count"]=other.Count, ["items"]=other };
             }
+            else if (obj["sandbox"]?["available"]?.GetValueKind()==JsonValueKind.False &&
+                     Text(obj["sandbox"]?["reason"])=="consoleRequired")
+                queue["sandbox"]=new JsonObject { ["available"]=false, ["reason"]="consoleRequired" };
             return new(queue, false);
         }
         if (action == "inspect" && code == 0 && Text(obj["project"]) == Text(args["project"]) && Text(obj["suite"]) == Text(args["suite"]))

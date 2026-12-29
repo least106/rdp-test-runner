@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory)][ValidateSet('plan','submit','resumeBackground','sessions','projects','desktop','release','probe','inspect','preflight','preview','authorizeExternal','submitExternal','refresh','queue','resources','pause','resumeQueue','allowHandoff','prioritize','run','group','submitGroup','compare','compareSuites','stages','resume','status','observe','view','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('plan','submit','resumeBackground','checkSandbox','archiveSandbox','sessions','projects','desktop','release','probe','inspect','preflight','preview','authorizeExternal','submitExternal','refresh','queue','resources','pause','resumeQueue','allowHandoff','prioritize','run','group','submitGroup','compare','compareSuites','stages','resume','status','observe','view','wait','cancel','stop','review','claim','recover','delivered','prepareLaunch','launch')][string]$Action,
     [ValidateSet('auto','sandbox','rdp')][string]$Channel,
     [ValidateSet('light','normal','heavy')][string]$Load,
     [ValidateSet('any','offline','required')][string]$Network,
@@ -126,11 +126,21 @@ function Wait-RdpReceipt {
     }
 }
 
+function Convert-SandboxReceipt($Row) {
+    if($Row.channel -ne 'sandbox' -or $Row.state -notin 'completed','failed','cancelled'){return}
+    $success=$Row.state -eq 'completed'
+    if($success -and (!$Row.stopVerified -or !$Row.inputRemoved -or
+        !$Row.repeat -or $Row.repeat -ne $Row.items.Count)){throw 'Incomplete sandbox release receipt.'}
+    $Row.state=if($success){'passed'}elseif($Row.state -eq 'failed'){'testFailed'}else{'cancelled'}
+    $Row|Add-Member NoteProperty exitCode $(if($success){0}elseif($Row.state -eq 'cancelled'){2}else{1})
+}
+
 try {
+    if($Action -eq 'wait' -and !$PSBoundParameters.ContainsKey('WaitSeconds')){$WaitSeconds=86400}
     # Route only explicit submissions and previously bound IDs. Old callers
     # keep the native CLI, including its permissions, estimates and recovery.
     $fields='Channel','Load','Network','PeakMiB','Repeat','Portable','RequiresHost'
-    $newCall=$Action -in 'plan','submit','resumeBackground'
+    $newCall=$Action -in 'plan','submit','resumeBackground','checkSandbox','archiveSandbox'
     if($Action -notin 'plan','submit' -and @($fields|Where-Object {$PSBoundParameters.ContainsKey($_)}).Count){
         throw 'Routing parameters require plan or submit.'
     }
@@ -139,23 +149,15 @@ try {
     $lanes=$PSVersionTable.PSVersion -ge [version]'7.6' -and $PSVersionTable.PSVersion.Major -eq 7 -and
         [Environment]::Is64BitProcess -and $InstallRoot -match '\A[A-Za-z]:[\\/]' -and [IO.File]::Exists($background)
     $indexed=$false
-    $sandboxHints=$false
     if($lanes -and ($JobId -or $RequestId)){
         $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         $idx="$InstallRoot\state\background\queue\$sid"
         $key=if($JobId){$JobId}else{$RequestId}
         $indexed=[IO.File]::Exists("$idx\pending\$key.json") -or [IO.File]::Exists("$idx\history\$key.json")
         if($indexed -and !$newCall -and $RequestId){throw 'Request ID already bound to another submission. Use status.'}
-        # Pending contains only sandbox jobs. A completed ticket can have moved to
-        # history meanwhile. RDP estimate hints must never redirect a sandbox ID.
-        if($indexed -and $Action -in 'status','wait' -and ($UserUrgency -or $Impact -or $NeededBy)){
-            $sandboxHints=[IO.File]::Exists("$idx\pending\$key.json") -or
-                (([IO.File]::ReadAllText("$idx\history\$key.json")|ConvertFrom-Json -DateKind String).channel -ceq 'sandbox')
-        }
     }
     if($newCall -or ($lanes -and $Action -eq 'queue') -or
-       ($indexed -and $Action -in 'status','wait','cancel' -and $Until -in 'started','finished' -and
-           ($sandboxHints -or (!$UserUrgency -and !$Impact -and !$NeededBy)))){
+       ($indexed -and $Action -in 'status','wait','cancel' -and $Until -in 'started','finished')){
         if(!$lanes){throw 'The dual-lane entry requires the v0.4 preview and x64 PowerShell 7.6+.'}
         $allowed=@('Action','InstallRoot')
         $params=@{Action=$Action;ApprovedOnly=$true}
@@ -166,33 +168,30 @@ try {
             if($SessionId -and $Channel -ne 'rdp'){throw 'An external decision requires the RDP channel.'}
             $allowed+=$fields+@('Project','Suite','Snapshot','SessionId','RequestId')
         }elseif($Action -ne 'queue'){
-            if(!$JobId){throw 'Use the original job ID.'}
+            if(!$JobId -and $Action -ne 'checkSandbox'){throw 'Use the original job ID.'}
             $allowed+='JobId'
             $params.RequestId=$JobId
             if($Action -eq 'resumeBackground'){$params.Action='Resume'}
-            if($Action -eq 'wait'){$allowed+=@('Until','WaitSeconds')}
+            if($Action -eq 'wait'){$allowed+=@('Until','WaitSeconds','UserUrgency');$params.WaitSeconds=$WaitSeconds}
+            if($Action -eq 'status'){$allowed+=@('Impact','NeededBy','UserUrgency')}
         }
         foreach($key in $PSBoundParameters.Keys){
-            if($sandboxHints -and ($key -eq 'UserUrgency' -or ($Action -eq 'status' -and $key -in 'Impact','NeededBy'))){continue}
             if($key -notin $allowed){throw "Unsupported parameter for $Action."}
             if($key -notin 'Action','InstallRoot','JobId'){$params[$key]=$PSBoundParameters[$key]}
         }
         if($Action -eq 'wait' -and !$WaitSeconds){
-            $params=@{Action='Status';RequestId=$JobId;ApprovedOnly=$true}
+            $params.Action='Status'
+            $params.Remove('WaitSeconds')
+            $params.Remove('Until')
         }
         if([Console]::IsOutputRedirected){[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)}
         $response=& $background @params | ConvertFrom-Json -DateKind String
         if(!$response){throw 'No background receipt.'}
         if($Action -eq 'queue'){
+            foreach($row in $response.sandbox.items){Convert-SandboxReceipt $row}
             $response.rdp|Add-Member NoteProperty sandbox $response.sandbox
             $response=$response.rdp
-        }elseif($response.channel -eq 'sandbox' -and $response.state -in 'completed','failed','cancelled'){
-            $success=$response.state -eq 'completed'
-            if($success -and (!$response.stopVerified -or !$response.inputRemoved -or
-                !$response.repeat -or $response.repeat -ne $response.items.Count)){throw 'Incomplete sandbox release receipt.'}
-            $response.state=if($success){'passed'}elseif($response.state -eq 'failed'){'testFailed'}else{'cancelled'}
-            $response|Add-Member NoteProperty exitCode $(if($success){0}elseif($response.state -eq 'cancelled'){2}else{1})
-        }
+        }else{Convert-SandboxReceipt $response}
         $response|ConvertTo-Json -Depth 12
         if($response.waitExpired){exit 3}
         if($null -ne $response.exitCode){exit $response.exitCode}
@@ -444,7 +443,6 @@ try {
         $options += @('--wait',"$WaitSeconds")
     } elseif ($Action -eq 'wait') {
         if ($ExistingOnly -or $SessionId) { throw 'Wait does not select a desktop.' }
-        if (!$PSBoundParameters.ContainsKey('WaitSeconds')) { $WaitSeconds = 86400 }
     } elseif ($ExistingOnly -or $SessionId -or $PSBoundParameters.ContainsKey('WaitSeconds')) { throw 'Session and wait options require probe, run, resume or wait.' }
 
     if (!$InstallRoot) { $InstallRoot = Join-Path $env:LOCALAPPDATA 'RdpTestRunner' }

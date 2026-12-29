@@ -130,9 +130,29 @@ function Submit-RdpLaneRequest($Request,[int]$RequiredMiB) {
     Read-RdpLaneReply $Request (Invoke-RdpLaneCli $tokens)
 }
 
-function Get-RdpLaneStatus($Request,[int]$TimeoutMs=0) {
+function Wait-RdpLaneChange([string]$Id,[long]$Left) {
+    # Notification is only a wake-up hint. Cap the sleep even if a rename
+    # raced the subscription, and leave time for a final bounded status read.
+    $ms=[int][math]::Min(5000L,[math]::Max(1L,$Left-1200L))
+    if($Left -le 1200){Start-Sleep -Milliseconds ([int]$Left);return}
+    $dir=Join-Path $config.stateRoot "jobs\$Id"
+    $filter='*.json'
+    if(![IO.Directory]::Exists($dir)){
+        $dir=Join-Path $config.stateRoot "inbox\$($identity.UserSid)"
+        $filter="$Id.*"
+    }
+    $watch=$null
+    try{
+        $watch=[IO.FileSystemWatcher]::new($dir,$filter)
+        $null=$watch.WaitForChanged([IO.WatcherChangeTypes]'Renamed,Created,Deleted',$ms)
+    }catch [IO.IOException],[ArgumentException],[UnauthorizedAccessException]{
+        Start-Sleep -Milliseconds ([math]::Min(500,$ms))
+    }finally{if($watch){$watch.Dispose()}}
+}
+
+function Get-RdpLaneStatus($Request,[int]$TimeoutMs=0,[string[]]$Hints=@()) {
     Assert-RdpLaneBinding $Request
-    Read-RdpLaneReply $Request (Invoke-RdpLaneCli @('status',$Request.id) -TimeoutMs $TimeoutMs)
+    Read-RdpLaneReply $Request (Invoke-RdpLaneCli (@('status',$Request.id)+$Hints) -TimeoutMs $TimeoutMs)
 }
 
 function Read-RdpReservation($Ticket,[string]$Reason='submissionInterrupted',[int]$TimeoutMs=0) {
@@ -161,7 +181,7 @@ function Read-RdpReservation($Ticket,[string]$Reason='submissionInterrupted',[in
 
 # A bound request can outlive a caller that never received the native submit reply.
 # Only a durable, unconsumed reservation proves that submission never began.
-function Read-RdpDispatch($Ticket,[switch]$Submit,[int]$TimeoutMs=0,[int]$RequiredMiB=0) {
+function Read-RdpDispatch($Ticket,[switch]$Submit,[int]$TimeoutMs=0,[int]$RequiredMiB=0,[string[]]$Hints=@()) {
     try {
         if(!$Submit -and $Ticket.State -ceq 'reserved'){
             $start=$store.TryStart()
@@ -178,7 +198,7 @@ function Read-RdpDispatch($Ticket,[switch]$Submit,[int]$TimeoutMs=0,[int]$Requir
                 }
                 throw
             }
-        }else{$answer=Get-RdpLaneStatus $Ticket -TimeoutMs $TimeoutMs}
+        }else{$answer=Get-RdpLaneStatus $Ticket -TimeoutMs $TimeoutMs -Hints $Hints}
         if($answer.state -eq 'unknown'){throw 'No authoritative RDP receipt for this request.'}
         $answer|Add-Member NoteProperty channel 'rdp' -Force
         $answer

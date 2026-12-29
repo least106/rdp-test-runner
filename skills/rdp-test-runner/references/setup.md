@@ -17,6 +17,20 @@ $decision = & $tool -Action Grant @suite -Snapshot '<已审核的完整小写 SH
 
 重新登记或换快照后须重新核对。源码、Skill 和 MCP 共用同一安装目录的 `state\background`。不要复制旧队列、重放旧请求或手工删除 `owner.json`。已存在其他实例时保留它。
 
+系统重启或重新登录后，沙盒队列被唤醒时会先核对旧登录。需要手动复核时用本机 Skill 入口执行下列操作。核查不会启动或关闭沙盒。
+
+~~~powershell
+$homeDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+$entry = Join-Path $homeDir 'skills\rdp-test-runner\scripts\Invoke-RdpTest.ps1'
+$check = & $entry -Action checkSandbox | ConvertFrom-Json
+$check
+$id = $check.id
+# 仅在返回 eligible 并核对原 ID 后执行，仍会再次验证
+if ($check.state -eq 'eligible') { & $entry -Action archiveSandbox -JobId $id }
+~~~
+
+`blocked` 时保留记录和实例。`currentLogin` 表示仍属本次登录，应走原任务恢复流程。`instancePresent`、`otherInstance`、`serverBusy` 或 `clientActive` 时等待原使用方结束后再核对。`evidenceUnverified` 时保留原始证据。未完成的任务按失败归档，`releaseEvidence=verifiedVacant` 表示两次查询确认无实例，`inputRemoved=false` 表示原输入仍保留。不要删除锁、篡改记录或重新发送旧请求。
+
 ## 本机安装
 
 在测试程序所在的 Windows 主机安装。可以按需创建独立子会话，也可复用已经登录的测试 RDP。各电脑独立部署，不会通过网络控制另一台电脑。只复制 Skill 文件，不复制原机的任务、账号配置、结果或已安装的执行器目录。
