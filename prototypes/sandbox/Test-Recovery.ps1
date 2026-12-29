@@ -218,6 +218,40 @@ function Remove-LabInput {$calls.removals++}
     $calls.instances=@()
     $done=& $entry @argsRecovery | ConvertFrom-Json
     Check ($done.stopVerified -and $calls.releases -eq 1 -and $calls.stops -eq 1 -and $calls.starts -eq 1) 'Lost stop replay.'
+    Check ($done.reason -cne 'sandboxLost') 'Lost stop reply is not a lost test.'
+
+    # Controller and guest both disappear after the second start. A third
+    # item must never be sent. Exercise the real recovery and wakeup path.
+    [IO.File]::Delete("$root\result.json")
+    $lost=Read-LabRecord requested
+    $lost.phase='active'
+    $lost.state='running'
+    $lost.viewerPid=23
+    $lost.guest=@{boot='c'*32;session=1}
+    $lost.jobs=@(('1'*32),('2'*32),('3'*32))
+    $lost.results=@(@{id=$lost.jobs[0];guest=@{id=$lost.jobs[0];exitCode=0}})
+    $lost.inFlight=@{id=$lost.jobs[1];sentMs=5;firstReceiptMs=10;pid=97;started=$lost.started}
+    Write-LabRecord checkpoint $lost
+    Save-LabOwner $lost
+    $wakes=$calls.resumes.Count
+    $calls.busy='wsb'
+    Refuse {& $entry @argsRecovery} 'client active'
+    $calls.busy=''
+    $calls.appearAt=$calls.reads+2
+    Refuse {& $entry @argsRecovery} 'release uncertain'
+    $calls.instances=@(@{Id='foreign'})
+    Refuse {& $entry @argsRecovery} 'Foreign sandbox'
+    Check ((Test-Path "$base\owner.json") -and !(Test-Path "$root\result.json") -and
+        $calls.resumes.Count -eq $wakes -and $calls.stops -eq 1) 'Unverified disappearance advanced the queue.'
+    $calls.instances=@()
+    $done=& $entry @argsRecovery|ConvertFrom-Json
+    Check ($done.state -ceq 'failed' -and $done.reason -ceq 'sandboxLost' -and $done.stopVerified -and
+        $done.releaseEvidence -ceq 'verifiedVacant' -and $done.inputRemoved -and $done.results.Count -eq 1 -and
+        $done.inFlight.id -ceq $lost.jobs[1] -and $done.inFlight.pid -eq 97 -and $calls.starts -eq 1 -and
+        $calls.stops -eq 1 -and $calls.resumes.Count -eq $wakes+1 -and !(Test-Path "$base\owner.json")) 'Lost in-flight evidence.'
+    $hash=(Get-FileHash "$root\result.json").Hash
+    $null=& $entry @argsRecovery
+    Check ((Get-FileHash "$root\result.json").Hash -ceq $hash -and $calls.starts -eq 1 -and $calls.stops -eq 1) 'Replayed lost test.'
 
     # Crash after writing requested but before creating intent.
     [IO.File]::Delete("$root\result.json")

@@ -880,6 +880,18 @@ internal sealed class McpTools(string shell, string entry, string root)
             if(Text(obj["releaseEvidence"]) is "verifiedVacant" or "beforeCreation")
                 result["releaseEvidence"]=Text(obj["releaseEvidence"]);
         }
+        if (Text(obj["reason"])=="sandboxLost") {
+            if (Text(obj["state"])!="environmentFailed" || obj["archived"]!=null ||
+                obj["stopVerified"]?.GetValueKind()!=JsonValueKind.True || Text(obj["releaseEvidence"])!="verifiedVacant" ||
+                !Valid("jobId",obj["interruptedItemId"]) || obj["items"] is not JsonArray prior ||
+                prior.Any(row=>Text(row?["id"])==Text(obj["interruptedItemId"])) ||
+                Integer(obj["notStarted"])<0 || Integer(obj["notStarted"])!=Integer(obj["repeat"])-prior.Count-1)
+                throw new InvalidDataException();
+            result["reason"]="sandboxLost";
+            result["releaseEvidence"]="verifiedVacant";
+            result["interruptedItemId"]=Text(obj["interruptedItemId"]);
+            result["notStarted"]=Integer(obj["notStarted"]);
+        }
         var passed=Text(obj["state"])=="passed";
         if (passed && (obj["stopVerified"]?.GetValueKind()!=JsonValueKind.True || obj["inputRemoved"]?.GetValueKind()!=JsonValueKind.True ||
             Integer(obj["memoryMiB"])!=2048 || obj["items"] is not JsonArray completed || completed.Count!=Integer(obj["repeat"])))

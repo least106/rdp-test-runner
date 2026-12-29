@@ -50,6 +50,10 @@ function Confirm-Final($Ticket){
        ($end.state -ceq 'completed' -and (!$end.stopVerified -or $end.results.Count -ne $Ticket.Repeat))){
         throw 'Sandbox completion or release not verified. Retaining head.'
     }
+    if($end.reason -ceq 'sandboxLost'){
+        Assert-InterruptedItem $end
+        $null=Get-SandboxItems $end $false
+    }
     Save-Head $Ticket $end.state $end.reason $true
     $true
 }

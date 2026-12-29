@@ -285,6 +285,10 @@ function Test-LabOwner([object[]]$Instances,[guid]$Id){
 
 function Stop-LabInstance([guid]$Id,$Display,[scriptblock]$Verify){
     $listed=@(Get-LabInstances)
+    if(!$listed.Count -and $Verify){
+        Confirm-LabDisappearance $Display
+        return
+    }
     if($listed.Count) {
         if(!(Test-LabOwner $listed $Id)){throw 'Sandbox identity changed. Left it untouched.'}
         if($Verify){

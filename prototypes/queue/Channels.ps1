@@ -121,6 +121,17 @@ function Get-SandboxItems($Record,[bool]$Completed) {
         [pscustomobject]@{id=$part.id;exitCode=$guest.exitCode;elapsedMs=$guest.elapsedMs}
     }
 }
+function Assert-InterruptedItem($Record) {
+    $state=$Record
+    Confirm-LabProgress -Historical
+    $pending=$Record.inFlight
+    if($Record.state -cne 'failed' -or ![object]::Equals($Record.queueMember,$true) -or $Record.archivedAt -or $Record.stopIssued -or
+       $Record.releaseEvidence -cne 'verifiedVacant' -or ![object]::Equals($Record.stopVerified,$true) -or
+       !(Test-IsolatedInteger $pending.firstReceiptMs) -or $pending.firstReceiptMs -le 0 -or !$pending.started -or
+       !(Test-IsolatedInteger $pending.pid) -or $pending.pid -le 0){
+        throw 'Unverified interrupted sandbox item.'
+    }
+}
 function Get-SandboxTicketView($Ticket,$Position) {
     $view=[ordered]@{channel='sandbox';id=$Ticket.Id;state=$Ticket.State;position=$Position
         project=$Ticket.Project;suite=$Ticket.Suite;snapshot=$Ticket.Snapshot;repeat=$Ticket.Repeat
@@ -134,7 +145,7 @@ function Get-SandboxTicketView($Ticket,$Position) {
     if($Ticket.State -in 'completed','failed','cancelled'){
         $view.result="$labBase\$($Ticket.Id)\result.json"
         if(![IO.File]::Exists($view.result)){
-            if($Ticket.State -eq 'completed'){throw 'Missing sandbox terminal receipt.'}
+            if($Ticket.State -eq 'completed' -or $Ticket.Reason -ceq 'sandboxLost'){throw 'Missing sandbox terminal receipt.'}
             $view.result=$null
         }else{
             $record=Read-RdpJson (Get-RdpLocalPath $view.result)
@@ -146,6 +157,13 @@ function Get-SandboxTicketView($Ticket,$Position) {
                [string]$record.sandboxApproval -cne [string]$Ticket.SandboxApproval -or
                $record.jobs.Count -ne $Ticket.Repeat -or !$record.queueMember){throw 'Sandbox result binding changed.'}
             $view.stopVerified=[object]::Equals($record.stopVerified,$true)
+            if($Ticket.Reason -ceq 'sandboxLost' -or $record.reason -ceq 'sandboxLost'){
+                if($Ticket.Reason -cne $record.reason){throw 'Interrupted sandbox reason changed.'}
+                Assert-InterruptedItem $record
+                $view.releaseEvidence=$record.releaseEvidence
+                $view.interruptedItemId=$record.inFlight.id
+                $view.notStarted=$record.jobs.Count-$record.results.Count-1
+            }
             if($record.archivedAt){
                 if($record.state -cne 'failed' -or $record.reason -cnotin 'previousLogin','previousBoot' -or
                     $record.releaseEvidence -cnotin 'verifiedVacant','beforeCreation' -or

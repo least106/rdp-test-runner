@@ -185,6 +185,27 @@ function Test-LabProcess([string]$Name) {
     finally {foreach($process in $processes){$process.Dispose()}}
 }
 
+# Only after a confirmed creation and a first empty inventory, while holding
+# the original lease. Never issue a stop or resend a gate on this path.
+function Confirm-LabDisappearance($Display) {
+    if($state.phase -cnotin 'viewing','active','closing' -or !$state.stagedMs -or
+       $state.logon -ne (Get-RdpLogonTime $caller.Session)){throw 'Unverified sandbox login or creation.'}
+    Confirm-LabOwner $state
+    if(Test-LabProcess wsb){throw 'Sandbox client active. No action taken.'}
+    Start-Sleep -Milliseconds 500
+    if(@(Get-LabInstances).Count -or (Test-LabProcess wsb) -or
+       $state.logon -ne (Get-RdpLogonTime $caller.Session)){throw 'Sandbox release uncertain. No action taken.'}
+    Confirm-LabOwner $state
+    if($Display){$Display.CloseAfterStop()}
+    $state.releaseEvidence='verifiedVacant'
+    # A missing response to our own stop is not an interrupted test.
+    if($state.inFlight.firstReceiptMs -and $state.state -cne 'cancelled' -and
+       ($state.phase -ceq 'active' -or [object]::Equals($state.stopIssued,$false))){
+        $state.state='failed'
+        $state.reason='sandboxLost'
+    }
+}
+
 function Confirm-LabVacant([switch]$Archive) {
     # A single empty list cannot exclude a queued create. Same-login manual
     # closure requires a full drain. For an independent, later login only,

@@ -10,9 +10,9 @@ function Get-LabPackage {throw 'Unexpected sandbox launch.'}
 function Get-RdpLaneQueue { [pscustomobject]@{count=0;paused=$false;handoffBlocked=$false} }
 function Get-HostSample { [pscustomobject]@{FreeMiB=$script:free;CommitFreeMiB=9999;CpuPercent=0} }
 function Resolve-RdpSuite {throw 'Polling attempted to rehash a deployment.'}
-function New-Head([long]$Sequence,[string]$State){
+function New-Head([long]$Sequence,[string]$State,[int]$Repeat=1){
     $row=[SandboxLab.Ticket]@{Id=[guid]::NewGuid().ToString('N');Channel='sandbox';Project='demo';Suite='smoke'
-        Origin=$identity.Session;OriginLogon=123;Repeat=1;Snapshot='a'*64;Sequence=$Sequence;State=$State;QueuedAt=[datetimeoffset]::UtcNow}
+        Origin=$identity.Session;OriginLogon=123;Repeat=$Repeat;Snapshot='a'*64;Sequence=$Sequence;State=$State;QueuedAt=[datetimeoffset]::UtcNow}
     $row.Intent=Get-TicketIntent $row
     $store.Admit($row)
     $row
@@ -74,6 +74,34 @@ try{
     Invoke-SandboxPump ($store.TryPump())
     if($store.Pending().Length -or $store.Find($last.Id).State -cne 'completed'){throw 'Verified release did not advance.'}
     'PASS sandbox budget, pre-claim interruption, final receipt, archive interruption, unresolved and verified release'
+    # Keep the second ticket blocked until the failed head proves both
+    # the release and which prefix ran. Neither condition grants a replay.
+    $lost=New-Head 5 preparing 3
+    Confirm-SandboxClaim $lost
+    $tail=New-Head 6 queued
+    $jobs=@(('1'*32),('2'*32),('3'*32))
+    $root=[IO.Directory]::CreateDirectory("$labBase\$($lost.Id)").FullName
+    $partial=@{schema=1;lab=$lost.Id;backend='sandbox';ownerSid=$identity.UserSid;console=$lost.Origin;logon=$lost.OriginLogon
+        project=$lost.Project;suite=$lost.Suite;snapshot=$lost.Snapshot;queueMember=$true;jobs=$jobs;phase='finished'
+        memoryMiB=2048;state='failed';reason='sandboxLost';stagedMs=4;epochMs=1;stopVerified=$true;inputRemoved=$true
+        releaseEvidence='verifiedVacant';results=@(@{id=$jobs[0];guest=@{id=$jobs[0];exitCode=0;elapsedMs=1}})
+        inFlight=@{id=$jobs[1];pid=99;started='original';firstReceiptMs=23}}
+    foreach($bad in @(@{stopVerified=$false},@{releaseEvidence='missing'},@{stopIssued=$true},@{inFlight=$null},
+            @{inFlight=@{id=$jobs[2];pid=99;started='changed';firstReceiptMs=23}})){
+        $record=$partial.Clone()
+        foreach($field in $bad.Keys){$record[$field]=$bad[$field]}
+        [IO.File]::WriteAllText("$root\result.json",($record|ConvertTo-Json -Depth 6))
+        Invoke-SandboxPump ($store.TryPump())
+        if($store.Pending().Length -ne 2 -or $store.Find($lost.Id).State -cne 'needsReview' -or
+           $store.Find($tail.Id).ClaimedAt){throw 'Unverified loss consumed a claim.'}
+    }
+    [IO.File]::WriteAllText("$root\result.json",($partial|ConvertTo-Json -Depth 6))
+    $store.Cancel($tail)
+    Invoke-SandboxPump ($store.TryPump())
+    $receipt=Read-ChannelStatus $lost.Id
+    if($receipt.interruptedItemId -cne $jobs[1] -or $receipt.notStarted -ne 1 -or $receipt.items.Count -ne 1 -or
+       $store.Pending().Length -or $store.Find($tail.Id).State -ne 'cancelled'){throw 'Partial outcome or handoff mismatch.'}
+    'PASS loss blocks unverified handoff and preserves the completed prefix, interrupted ID and unsent tail'
     $requests=@(6..8|ForEach-Object {New-Head $_ queued})
     $script:rpc=0
     $script:backoff=@()

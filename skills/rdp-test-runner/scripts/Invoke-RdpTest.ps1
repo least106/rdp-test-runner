@@ -134,7 +134,7 @@ function Convert-SandboxReceipt($Row) {
     if($success -and (!$Row.stopVerified -or !$Row.inputRemoved -or
         !$Row.repeat -or $Row.repeat -ne $Row.items.Count)){throw 'Incomplete sandbox release receipt.'}
     $Row.state=if($success){'passed'}elseif($Row.state -eq 'cancelled'){'cancelled'}
-        elseif($Row.beforeCreation -or ($Row.reason -in 'queueTimeout','interruptedBeforeClaim','sandboxServiceUnavailable','sandboxPreparationTimeout')){
+        elseif($Row.beforeCreation -or ($Row.reason -in 'queueTimeout','interruptedBeforeClaim','sandboxServiceUnavailable','sandboxPreparationTimeout','sandboxLost')){
             'environmentFailed'
         }else{'testFailed'}
     $Row|Add-Member NoteProperty exitCode $(if($success){0}elseif($Row.state -eq 'cancelled'){2}else{1})

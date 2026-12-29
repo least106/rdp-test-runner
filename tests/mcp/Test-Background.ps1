@@ -182,6 +182,41 @@ function Get-LabInstances {}
     }
     Check ((@($plan,$first,$q,$pending,$end,$done,$archived,$waited)|ConvertTo-Json -Depth 10) -notmatch 'mcp-lanes-|S-1-5-|grantId|approvalId|sandboxApproval') 'Private fields returned.'
     'PASS dual-lane schemas, local approval, plan, shared queue, replay, wait, revocation, cancellation and archive'
+    # A live guest disappeared after accepting item two. Preserve item one
+    # and distinguish this from a failed assertion or a previous login.
+    $lost=[SandboxLab.Ticket]@{Id=[guid]::NewGuid().ToString('N');Project=$head.Project;Suite=$head.Suite
+        Snapshot=$reg.snapshot;Origin=$identity.Session;OriginLogon=123;Repeat=3;Channel='sandbox'
+        Sequence=$head.Sequence+1;QueuedAt=[datetimeoffset]::UtcNow;ClaimedAt=[datetimeoffset]::UtcNow
+        State='failed';Reason='sandboxLost'}
+    $lost.Intent=Get-TicketIntent $lost
+    $store.Admit($lost)
+    $store.SetHead($lost,$true)
+    $lostDir=[IO.Directory]::CreateDirectory("$labBase\$($lost.Id)").FullName
+    $partial=$outcome.Clone()
+    $partial.Remove('archivedAt')
+    $partial.Remove('sandboxApproval')
+    $partial.lab=$lost.Id
+    $partial.console=$identity.Session
+    $partial.reason=$lost.Reason
+    $partial.inputRemoved=$true
+    $partial.jobs=@(1..3|ForEach-Object {[guid]::NewGuid().ToString('N')})
+    $partial.epochMs=1
+    $partial.results=@(@{id=$partial.jobs[0];guest=@{id=$partial.jobs[0];exitCode=0;elapsedMs=12}})
+    $partial.inFlight=@{id=$partial.jobs[1];pid=22;started=[datetime]::UtcNow.ToString('o');firstReceiptMs=28}
+    [IO.File]::WriteAllText("$lostDir\result.json",($partial|ConvertTo-Json -Depth 8))
+    foreach($receipt in @((Call $one rdp_status @{jobId=$lost.Id} -Reject),
+                          (Call $two rdp_wait @{jobId=$lost.Id;waitSeconds=1} -Reject))){
+        Check ($receipt.state -ceq 'environmentFailed' -and $receipt.reason -ceq 'sandboxLost' -and
+            $receipt.releaseEvidence -ceq 'verifiedVacant' -and $receipt.stopVerified -and $receipt.inputRemoved -and
+            $receipt.items.Count -eq 1 -and $receipt.items[0].id -ceq $partial.jobs[0] -and
+            $receipt.interruptedItemId -ceq $partial.jobs[1] -and $receipt.notStarted -eq 1 -and
+            !$receipt.archived -and !$receipt.waitExpired) 'Wrong interrupted item or lost completed work'
+    }
+    $partial.inFlight.id=$partial.jobs[0]
+    [IO.File]::WriteAllText("$lostDir\result.json",($partial|ConvertTo-Json -Depth 8))
+    $broken=Call $one rdp_status @{jobId=$lost.Id} -Reject
+    Check (!$broken.interruptedItemId -and $broken.reason -ne 'sandboxLost') 'Mismatched interrupted ID accepted'
+    'PASS sandbox loss preserves the completed prefix and rejects a duplicate interrupted ID'
     $head.Origin=$identity.Session
     $head.Id=[guid]::NewGuid().ToString('N')
     $head.Sequence++

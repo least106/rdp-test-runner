@@ -71,6 +71,7 @@ $route = @('-Channel','Auto','-Portable','-Load','light','-VcRuntime',$crt)
 | --- | --- |
 | 沙盒 preparing | 已预留资源，尚未允许创建实例。调度中断后重新唤醒队列，以失败归档未领取的请求。 |
 | 沙盒 running | 已绑定监视器并领取。监视器在结果写入后继续等待，直到原票归档且下一项接手或队列为空。 |
+| 沙盒 sandboxLost | 已收到启动回执，尚未收到结果时实例消失。两次确认空闲并核实原查看器已退出后，以环境失败交接。已完成的项保留，中断项和未启动的项不重发。 |
 | 沙盒 sandboxServiceUnavailable | 调度器或控制器领取前查列表失败，保留原排位与时限，间隔从 2 秒逐步增加到 20 秒。领取后由原控制器在创建前按 2、4、8 秒退避，期间检查取消和时限。耗尽后返回环境失败，不重新领取。 |
 | 沙盒 archived | 原登录已结束。查看原 ID 的失败原因、子项和释放证据。已核实的原终态仍返回原结果。 |
 | RDP notSubmitted | 已预登记，尚未进入提交阶段。仅原控制台登录、预登记未满两小时且 `canResume=true` 的受管单项可用原 ID 调用 Resume，复核快照、授权和预算。外部连接须用新 ID 重新取得独立决定。 |
@@ -85,4 +86,12 @@ $route = @('-Channel','Auto','-Portable','-Load','light','-VcRuntime',$crt)
 - `fixtures\Test-PressureRecovery.ps1 -Snapshot $snapshot -VcRuntime $crt` 仅在两边都空闲时运行。它只对这张新票的前三次采样依次收紧可用物理内存、提交余量和 CPU，随后恢复真实采样。不分配大块内存，不人为占满 CPU。通过条件包括三次等待期间队号不变、未创建实例、最终只执行一轮真实 dropdowns。原始采样与演练值保存在该实验的 `pressure.json` 中。
 - 验证自动创建与复用时，先确认无人使用手动 RDP，并核对该快照已有受管自动授权。新 ID 用 `-Channel Auto` 提交，不声明可复制。核验结束后，在空闲释放前用新 ID 加上 `-Portable -VcRuntime $crt`。只有受管桌面仍在且队列空闲时才预期 `reuseManaged`。比对两次会话与查看器身份，等待默认空闲释放，不注销用户手动连接。
 
-`Test-Routing.ps1` 使用模拟采样检查决策。`Test-LaneStore.ps1` 只读写临时测试目录，模拟 RDP 回执。`fixtures\Test-QueueRecovery.ps1 -Snapshot $snapshot -VcRuntime $crt` 是实机演练，仅在沙盒队列空闲时显式运行。它排入 3 轮和 1 轮 dropdowns，核实进程句柄、创建时间、命令行和两张新票后中断本次调度器，等待监视器自动交接，逐轮检查原始回执和产物。不会中断 RDP。
+`Test-Routing.ps1` 使用模拟采样检查决策。`Test-LaneStore.ps1` 只读写临时测试目录，模拟 RDP 回执。
+
+在两条队列和沙盒均空闲时，可显式运行 `fixtures\Test-QueueRecovery.ps1 -Snapshot $snapshot -VcRuntime $crt -Fault Controller` 或 `-Fault Instance`。每次在 `.deps` 下创建独立副本和队列，读取已登记的 FrameRai 快照，按顺序排入 3 轮和 1 轮 dropdowns。故障注入只存在于测试副本中，不升级本机执行器，不触碰 RDP。
+
+- `Controller` 核实进程句柄、创建时间、命令行和队列后，中断本轮调度器。监视器须接管原来宾、读回同一进程的结果，再自动交接。
+- `Instance` 在第二轮收到启动回执后，重新核实来宾、实例和两张票，调用 Windows 沙盒停止接口模拟实例丢失。第一轮应保留，第二轮标为中断，第三轮不派发。后继请求必须在确认释放后通过。两种演练都核对各轮原始回执与应用断言，保留目录供复核。
+- `Combined` 在确认演练实例已停止、调度器尚未来得及记录结果时，再中断本轮调度器。监视器须根据原检查点和两次空列表确认释放，仅接管一次。
+
+默认 2 GiB 断网配置已用 FrameRai dropdowns 验证这三种情况。只中断调度器时原来宾完成三轮。两种实例丢失场景都保留首轮、报告第二轮中断、跳过第三轮。三组后继任务均自行接手。这些演练没有模拟磁盘写入丢失或主机断电。

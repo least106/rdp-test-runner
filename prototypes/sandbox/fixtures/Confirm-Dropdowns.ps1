@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Directory,
-    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$Snapshot
+    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$Snapshot,
+    [switch]$BeforeInstanceLoss
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -34,9 +35,14 @@ $root=Get-EvidencePath $Directory -Folder
 $lab=Read-EvidenceJson "$root\result.json"
 if ($lab.lab -cnotmatch '\A[0-9a-f]{32}\z' -or $lab.lab -cne [IO.Path]::GetFileName($root) -or
     $lab.backend -cne 'sandbox' -or $lab.project -cne 'framerai' -or $lab.suite -cne 'dropdowns' -or
-    $lab.snapshot -cne $Snapshot -or $lab.state -cne 'completed' -or ![object]::Equals($lab.stopVerified,$true) -or
+    $lab.snapshot -cne $Snapshot -or ![object]::Equals($lab.stopVerified,$true) -or
     !(Test-PositiveInteger $lab.desktopChecks) -or $lab.jobs -isnot [array] -or $lab.results -isnot [array] -or
-    $lab.jobs.Count -notin 1..10 -or $lab.jobs.Count -ne $lab.results.Count) { throw 'Incomplete or unrelated sandbox run.' }
+    $lab.jobs.Count -notin 1..10) { throw 'Incomplete or unrelated sandbox run.' }
+if($BeforeInstanceLoss){
+    if($lab.schema -ne 1 -or $lab.state -cne 'failed' -or $lab.reason -cne 'sandboxLost' -or
+       $lab.releaseEvidence -cne 'verifiedVacant' -or $lab.results.Count -ne 1 -or $lab.jobs.Count -ne 3 -or
+       $lab.inFlight.id -cne $lab.jobs[1]){throw 'Expected the second of three jobs to be interrupted.'}
+}elseif($lab.state -cne 'completed' -or $lab.jobs.Count -ne $lab.results.Count){throw 'Incomplete sandbox run.'}
 
 $output=Get-EvidencePath "$root\output" -Folder
 $ready=Read-EvidenceJson "$output\ready.json"
@@ -52,7 +58,8 @@ if ($hasLedger) {
     if ($lab.schema -ne 1 -or $lab.phase -cne 'finished' -or ![object]::Equals($lab.inputRemoved,$true) -or
         $ready.boot -cnotmatch '\A[a-f0-9]{32}\z' -or $ready.boot -cne $lab.guest.boot) {throw 'Invalid recovery identity.'}
     foreach ($suffix in 'accepted','started','result') {
-        if (@(Get-ChildItem -LiteralPath $output -Force -Filter "*.$suffix.json").Count -ne $lab.jobs.Count) {
+        $count=$lab.results.Count+[int]($BeforeInstanceLoss -and $suffix -ne 'result')
+        if (@(Get-ChildItem -LiteralPath $output -Force -Filter "*.$suffix.json").Count -ne $count) {
             throw "Wrong number of $suffix receipts."
         }
     }
@@ -61,7 +68,7 @@ $names='previewQuality','sourceAudio','insertPlacement','audioTarget','rangeScop
     'monitorColorMode','exportFormat','exportCodec','exportQuality'
 $states='closed','hover','focus','disabled','open'
 $seen=[Collections.Generic.HashSet[string]]::new()
-$verified=for ($i=0;$i -lt $lab.jobs.Count;$i++) {
+$verified=for ($i=0;$i -lt $lab.results.Count;$i++) {
     $id=$lab.jobs[$i]
     $item=$lab.results[$i]
     if ($id -isnot [string] -or $id -cnotmatch '\A[0-9a-f]{32}\z' -or $id -ceq ('0'*32) -or

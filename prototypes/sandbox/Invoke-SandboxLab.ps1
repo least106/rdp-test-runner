@@ -211,13 +211,12 @@ try{
         }
         $display=Open-LabDisplay
         if (!$listed.Count) {
-            Start-Sleep -Milliseconds 500
-            if(@(Get-LabInstances).Count -or (Test-LabProcess wsb)){throw 'Sandbox release uncertain. No action taken.'}
-            if($display){$display.CloseAfterStop()}
+            Confirm-LabDisappearance $display
             $state.stopVerified=$true
             Save-LabRelease
             $canFinalize=$true
-            if(!$closing){throw 'Sandbox disappeared. No automatic replay.'}
+            if(!$closing -and $state.reason -cne 'sandboxLost'){throw 'Sandbox disappeared. No automatic replay.'}
+            $closing=$true
         }else{
             if(!$display){throw 'Original viewer missing. Left sandbox untouched.'}
             Assert-LabDirectory $inputRoot
