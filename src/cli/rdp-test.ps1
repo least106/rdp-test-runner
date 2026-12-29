@@ -512,6 +512,7 @@ try {
     $first = 1
     $allowed = @('--session','--wait','--desktop','--request-id')
     if ($command -eq 'run') { $allowed += @('--project','--suite','--set','--mode','--approval','--cleanup','--cleanup-app','--cleanup-paths','--cleanup-description','--cleanup-grace','--delivery','--high-load-apps') }
+    if ($command -eq 'run') { $allowed += '--start-reserve-mib' }
     if ($command -eq 'refresh') { $allowed = @('--project','--suite') }
     if ($command -eq 'inspect') { $allowed = @('--project','--suite','--set') }
     if ($command -eq 'resume') {
@@ -541,6 +542,7 @@ try {
             $options[$key] = $value
         }
     }
+    $startReserve=Get-RdpStartReserve $options
     if ($command -eq 'refresh') {
         if ($identity.Elevated -or !$options['--project'] -or !$options['--suite']) { throw 'Refresh requires a limited caller, a snapshot manifest and a suite.' }
         $file = Get-Item -LiteralPath $options['--project']
@@ -719,6 +721,7 @@ try {
             if ($confirmCleanup) { $intent=Get-RdpIntent @($intent,'cleanup-grace',$grace) }
             if ($tracked) { $intent=Get-RdpIntent @($intent,'tracked-delivery') }
             if ($heavyNames) { $intent=Get-RdpIntent @($intent,'high-load',$options['--high-load-apps']) }
+            if ($startReserve) { $intent=Get-RdpIntent @($intent,'start-reserve-mib',$startReserve) }
             $known=if ([IO.File]::Exists("$inbox\$id.json")) { Read-RdpJson "$inbox\$id.json" }
                 elseif ([IO.File]::Exists("$inbox\$id.turn.json")) { (Read-RdpJson "$inbox\$id.turn.json").request }
                 elseif ([IO.File]::Exists("$inbox\$id.queue-end.json")) { Read-RdpJson "$inbox\$id.queue-end.json" }
@@ -783,6 +786,7 @@ try {
                     image=$bound.CleanupTarget.image;registration=$bound.RegistrationId;description=$options['--cleanup-description']
                 })
             }
+            if ($startReserve) { $request | Add-Member NoteProperty startReserveMiB $startReserve }
             Add-RdpSubmission $config $identity $inbox $request $task
         }
     } finally { Exit-RdpLifecycle $gate }

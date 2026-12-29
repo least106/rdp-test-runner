@@ -304,6 +304,35 @@ function New-RdpTurn($Identity,$Id,$Kind,$Project,$Suite,$Turns) {
         owner=(Get-RdpQueueOwner ([Diagnostics.Process]::GetCurrentProcess()))}
 }
 
+function Get-RdpStartReserve($Options) {
+    if (!$Options.ContainsKey('--start-reserve-mib')) { return 0 }
+    $text=$Options['--start-reserve-mib']
+    if ($PSVersionTable.PSVersion.Major -ne 7 -or $text -cnotmatch '\A[1-9][0-9]{3,6}\z' -or
+        [int]$text -lt 2561 -or [int]$text -gt 1051136) { throw 'Invalid start memory reserve.' }
+    [int]$text
+}
+
+function Get-RdpCapacitySample {
+    if (!('SandboxLab.HostBudget' -as [type])) { Add-Type -Path "$PSScriptRoot\HostBudget.cs" }
+    [SandboxLab.HostBudget]::Sample()
+}
+
+# Only dual-lane clients request a final check. An unavailable sample keeps
+# the original turn pending. No sleep between retries inside the lifecycle lock.
+function Test-RdpStartCapacity($Request,$Context) {
+    if (!$Request -or !$Request.PSObject.Properties['startReserveMiB']) { return $true }
+    $need=$Request.startReserveMiB
+    if (!(Test-IsolatedInteger $need) -or $need -lt 2561 -or $need -gt 1051136) { return $false }
+    if ($Context -and $Context.blockedId -ceq $Request.id -and $Context.retry.ElapsedMilliseconds -lt 3000) { return $false }
+    try {
+        $sample=Get-RdpCapacitySample
+        if ($null -ne $sample.CpuPercent -and $sample.CpuPercent -ge 0 -and $sample.CpuPercent -lt 85 -and
+            $sample.FreeMiB -ge $need -and $sample.CommitFreeMiB -ge $need) { return $true }
+    } catch { [Console]::Error.WriteLine("Capacity sample unavailable: $($_.Exception.Message)") }
+    if ($Context) { $Context.blockedId=$Request.id; $Context.retry=[Diagnostics.Stopwatch]::StartNew() }
+    $false
+}
+
 function Test-RdpDispatchAvailable($Config,$Task,$Timing) {
     $busy=Test-RdpTaskBusy $Task
     $available=[RdpTest.Scheduler]::Available($busy, $Config.sharedLockFile)
@@ -378,7 +407,8 @@ function Invoke-RdpQueuePump($Config,$Identity,$Inbox,$Task,$Join) {
             $timing.gateWaitMs=$context.gateWaitMs
             $timing.scanMs=$context.cycle.ElapsedMilliseconds-$timing.gateWaitMs
             $context.cycle.Restart()
-            $available=Test-RdpDispatchAvailable $Config $Task $timing
+            $available=(Test-RdpDispatchAvailable $Config $Task $timing) -and
+                (Test-RdpStartCapacity $context.rows[0].request $context)
             $timing.availabilityMs=$context.cycle.ElapsedMilliseconds
             return $available
         },
@@ -991,7 +1021,7 @@ function Add-RdpSubmission($Config,$Identity,$Inbox,$Request,$Task) {
     if ($Request.mode -notin 'probe','run') { throw 'Exit review requires an explicit decision.' }
     $turn=New-RdpTurn $Identity $Request.id $Request.mode $Request.project $Request.suite $turns
     $ready=[RdpTest.Scheduler]::CanStart($Inbox,@($turns | ForEach-Object { $_.queueTicket }),$Request.id,
-        { Test-RdpDispatchAvailable $Config $Task })
+        { (Test-RdpDispatchAvailable $Config $Task) -and (Test-RdpStartCapacity $Request $null) })
     if (!$ready) {
         $turn.owner=Start-RdpCoordinator $turns $Identity $Inbox
         $turn | Add-Member NoteProperty background $true

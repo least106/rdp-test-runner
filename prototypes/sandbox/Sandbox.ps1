@@ -22,17 +22,74 @@ function Invoke-Wsb([string[]]$Arguments,[int]$Timeout=40) {
         $stderr=$p.StandardError.ReadToEndAsync()
         if (!$p.WaitForExit($Timeout*1000)) {
             $p.Kill()
-            throw "Timeout in wsb $($Arguments[0]). Check the sandbox ID before any further action."
+            throw [TimeoutException]::new("Timeout in wsb $($Arguments[0]). Check the sandbox ID before any further action.")
         }
-        if ($p.ExitCode) {throw "wsb $($Arguments[0]) failed ($($p.ExitCode)). $($stderr.Result) $($stdout.Result)"}
+        if ($p.ExitCode) {
+            $message="wsb $($Arguments[0]) failed ($($p.ExitCode)). $($stderr.Result) $($stdout.Result)"
+            if($p.ExitCode -eq -2146233088 -and $message.Contains('StatusCode="Cancelled"') -and
+               $message.Contains('System.OperationCanceledException')){
+                throw [OperationCanceledException]::new($message)
+            }
+            throw $message
+        }
         if ($stdout.Result.Trim()) {ConvertFrom-Json -InputObject $stdout.Result}
     }finally{$p.Dispose()}
 }
 
 function Get-LabInstances {
-    $all=Invoke-Wsb @('list') 10
+    # The server can exit while a read is connecting. Never replay start, stop or guest input.
+    try {$all=Invoke-Wsb @('list') 10}
+    catch [TimeoutException],[OperationCanceledException] {
+        $all=Invoke-Wsb @('list') 10
+    }
     if ($all.WindowsSandboxEnvironments -isnot [array] -or @($all.WindowsSandboxEnvironments | Where-Object { $_.Id -isnot [string] -or !$_.Id }).Count) {throw 'Unexpected Windows Sandbox list response.'}
     $all.WindowsSandboxEnvironments
+}
+
+# On 0.8.114.0 the old server can still accept a connection just as it goes
+# away, about ten seconds after a stop. This host-only hint grants no ownership.
+function Get-LabServer {
+    $path=Join-Path (Split-Path -Parent $cli) 'WindowsSandboxServer.exe'
+    $servers=@(Get-Process -Name WindowsSandboxServer -ErrorAction SilentlyContinue |
+        Where-Object {$_.SessionId -eq $caller.Session -and $_.Path -ieq $path})
+    if($servers.Count -eq 1){return $servers[0]}
+}
+
+function Save-LabRelease {
+    $server=$null
+    try {
+        $tick=[Environment]::TickCount64
+        $server=Get-LabServer
+        if(!$server){return}
+        $path=Join-Path $base 'last-release.json'
+        Write-RdpJson $path ([ordered]@{
+            tick=$tick;serverPid=$server.Id;created=$server.StartTime.ToUniversalTime().ToFileTimeUtc()
+        }) -Replace:([IO.File]::Exists($path))
+    }catch{
+        # A disappearing server or an unavailable hint must not undo a verified stop.
+        $state.releaseHintUnavailable=$true
+    }finally{if($server){$server.Dispose()}}
+}
+
+function Wait-LabServerHandoff {
+    if($state.startGuard){return}
+    $server=$null
+    try {
+        $file=[IO.FileInfo]::new((Join-Path $base 'last-release.json'))
+        if(!$file.Exists -or $file.Length -gt 1024 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)){return}
+        $hint=[IO.File]::ReadAllText($file.FullName)|ConvertFrom-Json -Depth 3 -ErrorAction Stop
+        $age=[Environment]::TickCount64-[long]$hint.tick
+        if($age -lt 8000 -or $age -ge 11000){return}
+        $server=Get-LabServer
+        if(!$server -or $server.Id -ne $hint.serverPid -or
+           $server.StartTime.ToUniversalTime().ToFileTimeUtc() -ne $hint.created){return}
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        $exited=$server.WaitForExit([int](11000-$age))
+        $state.startGuard=[ordered]@{ageMs=$age;waitMs=$watch.ElapsedMilliseconds;exited=$exited}
+    }catch{
+        $state.releaseHintUnavailable=$true
+    }finally{if($server){$server.Dispose()}}
+    # Callers must still enumerate all instances and validate the returned creation ID.
 }
 
 # Check path components before creating anything under a potentially redirected directory.
@@ -83,10 +140,14 @@ function New-LabConfig([string]$InputRoot,[string]$OutputRoot,[int]$MemoryMiB){
 </Configuration>
 "@
 }
-function Test-LabSuite($Bound) {
-    $requirements=Get-RdpRequirements $Bound
-    !$Bound.IsScript -and !$Bound.HighLoadApps.Count -and $requirements.executionLevel -ceq 'asInvoker' -and
-        !$requirements.requiresAdministrator -and !$requirements.requiresInteraction -and !$requirements.uiAccess
+function Test-OrdinarySuiteExecutable($Bound,$Requirements) {
+    !$Bound.IsScript -and $Requirements.executionLevel -ceq 'asInvoker' -and
+        !$Requirements.requiresAdministrator -and !$Requirements.uiAccess
+}
+
+function Test-LabSuite($Bound,$Requirements=(Get-RdpRequirements $Bound)) {
+    (Test-OrdinarySuiteExecutable $Bound $Requirements) -and
+        !$Bound.HighLoadApps.Count -and !$Requirements.requiresInteraction
 }
 
 function Assert-LabSuite($Bound) {
@@ -179,7 +240,12 @@ function Stop-LabInstance([guid]$Id,$Display,[scriptblock]$Verify){
     $listed=@(Get-LabInstances)
     if($listed.Count) {
         if(!(Test-LabOwner $listed $Id)){throw 'Sandbox identity changed. Left it untouched.'}
-        if($Verify){& $Verify}
+        if($Verify){
+            & $Verify
+            # Persisting stop intent can briefly wait for a checkpoint reader.
+            # Do not act on an instance list sampled before that wait.
+            if(!(Test-LabOwner @(Get-LabInstances) $Id)){throw 'Sandbox identity changed before stop. No stop issued.'}
+        }
         $null=Invoke-Wsb @('stop','--id',$Id.ToString('D'))
     }
     $watch=[Diagnostics.Stopwatch]::StartNew()

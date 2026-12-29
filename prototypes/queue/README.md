@@ -39,25 +39,41 @@ $route = @('-Channel','Auto','-Portable','-Load','light','-VcRuntime',$crt)
 & $pwsh @cli -Action Submit -Channel Rdp -RequestId $authorizedId @plan -SessionId $session
 ~~~
 
+调试时按上例传入同一份计划和新 ID，将通道参数改为 `-Channel Sandbox -VcRuntime $crt -TraceQtShortcuts`。仅记录来宾内的[前台变化与快捷键诊断](../sandbox/README.md#前台诊断)。更改诊断开关须用新的请求 ID。
+
 ## 预算和预检
 
 `Plan` 在本机只读试算，不分配队位或消费授权。`context.RdpAvailable` 表示受管模式可用性，`unchecked` 表示该项无需探测。指定外部会话时看 `requiresExternalDecision`，提交才会核对一次性决定。环境可能在试算后变化。需要锁定位置时在提交时指定通道。
 
-- `-Load light|normal|heavy` 默认 normal。仅两个明确的轻量任务允许并行。遇到未识别的旧任务、其他沙盒、暂停或交接保护时不尝试抢占。已登记高负载程序按重载处理。`-PeakMiB` 表示预计的应用峰值，0 表示使用预算默认值。超过 1280 MiB 不选 2 GiB 沙盒。
+- `-Load light|normal|heavy` 默认 normal。仅两个明确的轻量任务允许并行。需要人工交互的普通权限 `asInvoker` EXE 可以在指定的外部 RDP 上以 `light` 运行，仍需逐次授权，也不能进入沙盒。脚本、需要提权或 UIAccess 的程序、权限无法确认的程序都不能按轻量并行。已登记高负载程序或 `-PeakMiB` 超过 1280 的任务按重载处理，不能进入 2 GiB 沙盒。`-PeakMiB` 表示预计的应用峰值，0 表示使用预算默认值。遇到未识别的旧任务、其他沙盒、暂停或交接保护时不尝试抢占。
 - 启动前按需采样约 200 毫秒。CPU 忙碌度达到 85%，或可用物理内存、提交余量任一小于预算，就不启动。保留宿主 1536 MiB，沙盒再计 2048 MiB 和 768 MiB 查看器等开销。RDP 再计 1024 MiB 和应用峰值，轻、普通、重载默认分别为 768、1536、4096 MiB，重载最低按 4096 MiB 计。另一轻量任务在运行时再预留 2816 MiB。数值是原型的保守估计。
 - `blocked` 表示缺少可行位置。沙盒队首会重新采样，资源紧张时保留队位，条件恢复后按原 ID 启动。已入队的沙盒请求不需要保留提交端进程。
 - 受管 RDP 仍走正式队列。提交时可加 `-BudgetWaitSeconds 60`，在当前命令内最多等待 60 秒的资源准入，默认 0，最大 600。等待时不持有启动锁或 RDP 队位，选定位置不变。真正提交时重新核对授权与快照。外部会话不允许延迟消费人工决定。自动模式选中沙盒时按沙盒规则等待。
 - 如果没有等待或等待到期，`deferred` 和 `admitted=false` 表示尚未入队。此时不要调用 Wait 等待不存在的任务。确认条件允许后用同一 ID 和参数重提，若已有记录则只读原状态。入队后的 `-Action Wait -WaitSeconds` 仅限制查询时长。发生过等待时，`routing.firstBlock` 与 `routing.budgetWaitMs` 分别记录首个原因及到领取沙盒任务或登记 RDP 请求的时间，不包含测试耗时。
 - 这些检查只限制新任务启动，不会终止或降速正在运行的程序。既有 RDP 入口仍可独立接单，不能保证开跑后的 CPU、显存、网络流量或后续其他入口的负载。
 
+预检保守看待尚未归档的原生票，不清退过期任务。已有 ID 只返回 `bound` 和原通道路由，当前结果用 Status 查询。普通权限的人工交互 EXE 可以显式声明轻量，仍需本人对专用会话做单次决定。预算不足时沙盒先等待，放行后才读取并复核整个部署。
+
+搭配本轮新执行器时，双通道入口还把 RDP 的内存预算随原票保存，轮到队首才复查可用物理内存、提交余量和 CPU。失败时保留原顺序，约 3 秒后重新采样，沿用队列总超时。使用旧版执行器时仅做提交前检查。其他入口不会被自动加上这个限制。
+
 ## 中断和交接
 
-- 等待超时只返回 `waitExpired`，不会取消任务。原 ID、原参数重提只查询，跨通道或变更参数会拒绝。RDP 返回 `dispatchUnknown` 时只查原 ID，不能推断任务未启动。
+- 等待到期返回 `waitExpired`，不会取消任务。若还带有 `queryTimedOut`，说明状态查询也超时，返回本次等待中最后一次查到的状态，未查到时返回 `waiting`。原 ID、原参数重提只查询，跨通道或变更参数会拒绝。RDP 返回 `dispatchUnknown` 时只查原 ID，不能推断任务未启动。
 - 沙盒排队文件放在 `.deps\sandbox040\queue` 下，按本机用户隔离。仅队列非空时需要一个临时调度进程。每轮回执位于 `.deps\sandbox040\<请求 ID>\output`，`result.json` 记录整个请求。终态为 `completed`、`failed` 或 `cancelled`，查询成功与测试通过需分开判断。
 - 调度进程意外退出后，原监视器有一次恢复机会。恢复完成并释放实例锁后，会唤醒队列核对原回执。若恰在启动或归档时中断，可以用 `& $pwsh @cli -Action Resume -RequestId $id` 唤醒队列。它不重发已领取任务。`needsReview` 表示无法确认，先按[原 ID 恢复说明](../sandbox/README.md#中断后按原-id-恢复)核对，再唤醒。创建结果或归属不明时，可能仍需人工核查，不能按进程名清理或跳过队首。
 - 本轮限定为同一控制台登录期内的可信本机测试。两边共用 CPU、内存和磁盘。预算只检查启动条件，不做持续限流。没有联网沙盒或跨通道重试。旧版入口和直接调用沙盒实验的请求不共享这套 ID 索引。
 
+| 状态 | 安全处理 |
+| --- | --- |
+| 沙盒 preparing | 已预留资源，尚未允许创建实例。调度中断后重新唤醒队列，以失败归档未领取的请求。 |
+| 沙盒 running | 已绑定监视器并领取。监视器在结果写入后继续等待，直到原票归档且下一项接手或队列为空。 |
+| RDP notSubmitted | 已预登记，尚未进入提交阶段。仅原控制台登录、预登记未满两小时且 `canResume=true` 的受管单项可用原 ID 调用 Resume，复核快照、授权和预算。外部连接须用新 ID 重新取得独立决定。 |
+| RDP recoveryPending | 仅受管单项可在 Resume 时核验原生队位、原登录和权限，接管一次。 |
+| RDP dispatchUnknown | 派发证据不充分。只查询原 ID，不重发。原生调用限时返回，超时不会结束已提交的测试。 |
+
 ## 回归
+
+`fixtures/Test-SandboxHandoff.ps1` 在临时目录验证领取、归档、释放证明和后续唤醒。`fixtures/Test-RdpLaneRecovery.ps1` 模拟中断、超时、授权漂移和重复恢复。
 
 - `fixtures\Test-BudgetWait.ps1` 使用已安装的公共类型和模拟锁，检查超时、默认立即返回、人工授权和启动争用。不派发测试。
 - `fixtures\Test-PressureRecovery.ps1 -Snapshot $snapshot -VcRuntime $crt` 仅在两边都空闲时运行。它只对这张新票的前三次采样依次收紧可用物理内存、提交余量和 CPU，随后恢复真实采样。不分配大块内存，不人为占满 CPU。通过条件包括三次等待期间队号不变、未创建实例、最终只执行一轮真实 dropdowns。原始采样与演练值保存在该实验的 `pressure.json` 中。

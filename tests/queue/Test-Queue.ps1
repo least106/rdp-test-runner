@@ -104,6 +104,16 @@ function Get-RdpTask {
     $stub
 }
 '@)
+    [IO.File]::AppendAllText("$lab\Queue.ps1", [Environment]::NewLine + @'
+function Get-RdpCapacitySample {
+    $pressure=Join-Path $PSScriptRoot 'simulated-pressure'
+    if ([IO.File]::Exists($pressure)) {
+        [IO.File]::WriteAllText("$pressure.observed",'1')
+        return [pscustomobject]@{FreeMiB=3300;CommitFreeMiB=65536;CpuPercent=5}
+    }
+    [pscustomobject]@{FreeMiB=65536;CommitFreeMiB=65536;CpuPercent=5}
+}
+'@)
     Write-RdpJson "$lab\runner.json" @{version=1;stateRoot="$lab\state";registryRoot="$lab\registry";snapshotRoot="$lab\snapshots"
         targetSid=$sid;submitterSids=@($sid);taskName='unused';sharedLockFile="$lab\external.lock"}
     $lock=[IO.File]::Open("$lab\external.lock",'CreateNew','ReadWrite','None')
@@ -300,6 +310,23 @@ function Get-RdpTask {
     & "$PSScriptRoot\..\support\New-PermissionFixture.ps1" -Destination "$lab\fixture"
     $manifest="$lab\fixture\desktop-tests.json"
     $null=& "$lab\Register-Project.ps1" -Manifest $manifest -Submitter $sid
+    if ($PSVersionTable.PSVersion.Major -eq 7) {
+        $plan=@('run','--project','permission-check-023','--suite','native','--session','3','--wait','0','--start-reserve-mib')
+        $null=Invoke-TestCli ($plan+'-1') 1 '*Invalid start memory reserve*'
+        $lock=[IO.File]::Open("$lab\external.lock",'Open','ReadWrite','None')
+        $pending=Invoke-TestCli ($plan+'3328')
+        $key=$pending.id
+        $pressure="$lab\simulated-pressure"
+        [IO.File]::WriteAllText($pressure,'1')
+        $lock.Dispose();$lock=$null
+        Wait-ForFile "$pressure.observed"
+        $turn=Read-RdpJson "$inbox\$key.turn.json"
+        Require ($turn.request.startReserveMiB -eq 3328 -and ![IO.File]::Exists("$inbox\$key.json")) 'Insufficient capacity failed to hold the original ticket.'
+        [IO.File]::Delete($pressure)
+        Wait-ForFile "$lab\state\jobs\$key\result.json"
+        Require (@(Get-Content "$lab\order.txt" | Where-Object {$_ -ceq $key}).Count -eq 1) 'Capacity recovery replayed a task.'
+        'PASS late memory pressure at the queue head, automatic dispatch once after recovery'
+    }
     $lock=[IO.File]::Open("$lab\external.lock",'Open','ReadWrite','None')
     $job=Invoke-TestCli @('run','--project','permission-check-023','--suite','native','--session','3','--wait','0')
     [IO.File]::WriteAllText("$lab\fixture\revision.txt",'different')
@@ -983,7 +1010,13 @@ function Get-RdpCleanup($Status,$Request,$Identity,$Inbox,[switch]$Stop) {
     elseif (Test-Path -LiteralPath $lab) {
         $resolved=(Get-Item -LiteralPath $lab).FullName
         if ([IO.Path]::GetDirectoryName($resolved) -ieq $parent -and [IO.Path]::GetFileName($resolved) -ceq $leaf) {
-            Remove-Item -LiteralPath $resolved -Recurse -Force
+            # A final coordinator may still have its working directory open
+            # while the client unwinds. Preserve the primary assertion.
+            try { Remove-Item -LiteralPath $resolved -Recurse -Force }
+            catch [IO.IOException] {
+                if (($_.Exception.GetBaseException().HResult -band 65535) -notin 32,33) { throw }
+                Write-Warning "Queue fixture still in use. Preserved $resolved."
+            }
         }
     }
 }

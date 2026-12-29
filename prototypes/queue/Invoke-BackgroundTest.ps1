@@ -12,12 +12,16 @@ param(
     [ValidateRange(1,2147483647)][int]$SessionId,
     [ValidateRange(1,10)][int]$Repeat=1,
     [string]$VcRuntime,
+    [switch]$TraceQtShortcuts,
     [ValidateRange(0,600)][int]$BudgetWaitSeconds=0,
     [ValidateRange(1,600)][int]$WaitSeconds=30
 )
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot\Channels.ps1"
 if($Action -eq 'Plan' -and !$RequestId){$RequestId=[guid]::NewGuid().ToString('N')}
+if($TraceQtShortcuts -and ($Action -notin 'Plan','Submit' -or $Channel -ne 'Sandbox')){
+    throw 'Use -TraceQtShortcuts only with an explicit sandbox plan or submission.'
+}
 if($Action -ne 'Queue' -and ![RdpTest.QueueStore]::ValidId($RequestId)){throw 'Supply a nonzero 32-digit lowercase request ID.'}
 if($Action -notin 'Plan','Submit' -and ($Portable -or $RequiresHost -or $PeakMiB -or $Network -ne 'any' -or $Load -ne 'normal' -or $Channel -or $Project -or $Suite -or $Snapshot -or $SessionId -or $VcRuntime -or $PSBoundParameters.ContainsKey('Repeat'))){
     throw 'Specify the channel and plan only when submitting.'
@@ -33,6 +37,7 @@ $answer=switch ($Action) {
         $ticket=[SandboxLab.Ticket]@{Id=$RequestId;Channel=$Channel.ToLowerInvariant();Project=$Project;Suite=$Suite
             Snapshot=$Snapshot;Origin=$identity.Session;SessionId=$SessionId;Repeat=$Repeat;VcRuntime=$VcRuntime}
         $ticket.Requested=$ticket.Channel
+        $ticket.TraceQtShortcuts=$TraceQtShortcuts.IsPresent
         $ticket.Portable=$Portable.IsPresent
         $ticket.RequiresHost=$RequiresHost.IsPresent
         $ticket.Network=$Network.ToLowerInvariant()
@@ -56,22 +61,33 @@ $answer=switch ($Action) {
         try{
             $t=$store.Find($RequestId)
             Assert-Ticket $t
-            if($t.Channel -ne 'sandbox'){throw 'Use the existing RDP recovery command for RDP jobs.'}
-            if($t.State -notin 'completed','failed','cancelled'){Start-QueuePump}
+            if($t.Channel -eq 'sandbox'){Start-QueuePump}
         }finally{$gate.Dispose()}
-        Read-ChannelStatus $RequestId
+        if($t.Channel -eq 'rdp'){Resume-RdpLane $t}else{Read-ChannelStatus $RequestId}
     }
     'Status' {Read-ChannelStatus $RequestId}
     'Wait' {
         $clock=[Diagnostics.Stopwatch]::StartNew()
+        $reply=$null
+        $done=$false
         do{
-            $reply=Read-ChannelStatus $RequestId
-            $done=$reply.state -in 'completed','cancelled','failed','needsReview','dispatchUnknown' -or
+            $left=$WaitSeconds*1000-$clock.ElapsedMilliseconds
+            if($left -le 0 -and $reply){break}
+            $latest=Read-ChannelStatus $RequestId -TimeoutMs ([int][Math]::Clamp($left,1L,15000L))
+            if($latest.queryTimedOut -and $reply){
+                $reply|Add-Member NoteProperty queryTimedOut $true -Force
+                break
+            }
+            $reply=$latest
+            if($reply.queryTimedOut){break}
+            $done=$reply.state -in 'completed','cancelled','failed','needsReview','dispatchUnknown','notSubmitted' -or
+                $reply.recoveryPending -or
                 ($reply.channel -eq 'rdp' -and $null -ne $reply.exitCode)
-            if($done -or $clock.Elapsed.TotalSeconds -ge $WaitSeconds){break}
-            Start-Sleep -Milliseconds 450
+            $left=$WaitSeconds*1000-$clock.ElapsedMilliseconds
+            if($done -or $left -le 0){break}
+            Start-Sleep -Milliseconds ([int][Math]::Min(450L,$left))
         }while($true)
-        $reply|Add-Member NoteProperty waitExpired (!$done) -Force
+        $reply|Add-Member NoteProperty waitExpired (!$done -or $reply.queryTimedOut) -Force
         $reply
     }
 }

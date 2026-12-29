@@ -27,12 +27,6 @@ if ($LASTEXITCODE) { throw "核对 .deps\sandbox040\$id\result.json" }
 - `.deps\sandbox040\<id>` 中的 `ready.json` 记录检查结果，`result.json` 记录各次耗时、退出码和回收状态。`output` 留存来宾回执和产物。`stopVerified` 表示已确认本次实例消失、查看器退出。`inputRemoved` 只指暂存输入已清除。执行器通过不代替项目断言。
 - `-WaitForStart` 用于协调并发验证。看到 `ready.json` 后，75 秒内在同目录创建空文件 `start`。运行期间在该目录创建 `cancel` 可请求取消。请让执行器完成回收再核对结果。
 
-### 临时诊断 Qt 快捷键
-
-单实例入口可在固定合成输入的 Qt 测试上显式加 `-TraceQtShortcuts`。只改变来宾测试进程的 Qt 日志规则和消息格式，按约 10 毫秒间隔观察来宾前台窗口归属及窗口类，最多记录 96 次变化。不会采集工作桌面或 RDP 窗口。Qt 可能在日志中写入测试键值，只用于无敏感输入的用例。诊断默认关闭，额外日志和采样可能改变时序。
-
-核对 `output/<子任务 ID>.foreground.json` 和 Qt 日志。对于 dropdowns，先看是否到达最后一次 Esc，再看窗口快捷键的 ExactMatch 和 dispatchEvent。成功派发不保证工具状态改变，仍以原断言和产物为准。
-
 ### 反向启动与断线演练
 
 `-Step` 只用于把连续测试对齐到外部事件。首项按原计划开始，从第 2 项起等待宿主目录的 `continue-2` 至 `continue-N`。每次至多 180 秒，原实验总预算 420 秒保持不变。它不写入来宾派发文件，重复观察同一事件不增加任务。未传该参数时自动连续执行。
@@ -50,7 +44,7 @@ if ($LASTEXITCODE) { throw "核对 .deps\sandbox040\$id\result.json" }
 
 ## 中断后按原 ID 恢复
 
-宿主在创建实例前启动一个普通权限的临时监视进程 `LabWatch.exe`。只监测本次启动的 PowerShell 进程句柄和终态文件，等候上限 12 分钟。调度器异常退出且没有终态时，监视器只启动一次下面的恢复命令。它不触碰 RDP，不是常驻服务。请用示例中的标准安装路径和独立 `pwsh -File` 进程运行。自动恢复使用默认执行器安装目录，脚本自定义安装目录时应另行核对。
+宿主在创建实例前启动普通权限的临时监视器 `LabWatch.exe`，核对本次 PowerShell 进程的句柄与创建时间，最多等 12 分钟。单实例等到结果落盘，队列任务还要等交接确认。调度器提前退出时，监视器按原 ID 尝试一次恢复。使用独立的 `pwsh -File` 进程和默认执行器安装目录。
 
 ~~~powershell
 & $pwsh -NoProfile -NonInteractive -File "$lab\Invoke-SandboxLab.ps1" -Recover -LabId $id
@@ -61,7 +55,32 @@ if ($LASTEXITCODE) { throw "核对 .deps\sandbox040\$id\result.json" }
 - 宿主先原子记录派发意图，再写开始信号。来宾在启动每个任务前以独占新建方式写入 `*.accepted.json`。恢复只等已发任务原来的回执，继续尚未派发的部分。已有意图但信号对不上时停止本轮。缺失回执不会触发重跑，超时也不会自动延长原实验预算。
 - 若实例刚创建但还未保存查看器身份、实例被替换、原查看器丢失、来宾不再回应或状态损坏，可能需要人工核对。不能确认归属就保留实例。来宾结束后最多继续回应约 10 分钟。锁屏、整机重启、监视器或恢复进程再次被中断均不保证自动回收。请勿用新 ID 代替恢复，也不要仅依据 `wsb list --raw` 中的 ID 结束实例。
 
-### 中断演练
+### 创建或关闭结果不明
+
+创建、停止、派发和输入都不自动重发。仅在读取列表超时或指定的服务取消错误时重查一次。上次回收后 8 至 11 秒内，若旧沙盒服务的会话、路径、PID 和创建时间仍然匹配，最多等待 3 秒。即使服务退出也须重新核对实例。
+
+如果创建回执丢失、上次停止请求未确认或原实例已由本人关闭，先核对原实验记录及沙盒列表。**仅当本人已确认没有沙盒或在途请求**，才可在原控制台用原 ID 明确收尾。
+
+~~~powershell
+& $pwsh -NoProfile -NonInteractive -File "$lab\Invoke-SandboxLab.ps1" -Recover -LabId $id -ConfirmNoInstance
+~~~
+
+此命令核对原请求与检查点，等待旧服务退出并再次确认空列表。发现活动客户端、查看器或实例时拒绝。核对成功将原任务记为失败，保留待核实的旧回执并唤醒队列。不得把这一步当作测试通过或超时后的自动清理。运行 `Test-Recovery.ps1` 可离线检查这些分支。
+
+## 前台诊断
+
+单实例和显式沙盒队列均可加 `-TraceQtShortcuts`。来宾在受限令牌和断网检查后记录前台进程名、PID、窗口类与相对时间，覆盖部署、等待、运行和用例间隔。前台时间线 `output/foreground.jsonl` 不采集标题、键入内容或工作桌面，事件最多 1024 条，截断另有标志。Qt 自身的快捷键日志可能包含测试键值，仅对无敏感输入的合成测试开启。
+
+~~~powershell
+& "$lab\fixtures\Read-Foreground.ps1" -Directory ".deps\sandbox040\$id" |
+    Format-Table step,phase,traceMs,ms,maxGapMs,processName,windowClass,own
+~~~
+
+`traceMs` 从来宾诊断开始计时，`ms` 从当前子测试启动计时。短于采样间隔的切换可能漏记。`own=false` 也可能是正常的启动或退出。应将窗口变化与断言和测试日志一起核对。诊断不激活窗口、不补发按键、不更改登录任务。
+
+对于 dropdowns，核对最后一次 Esc、快捷键 ExactMatch 和 dispatchEvent。成功派发不保证工具状态改变，仍以原断言和产物为准。诊断可能改变时序，应保留不开诊断的对照。
+
+## 中断演练
 
 仅在沙盒空闲并已核对快照后运行。下列命令启动默认 2 GiB 沙盒，使用本次创建的调度器句柄中断该进程，保留检查点。`BeforeReady` 和 `BeforeStart` 验证取消后零派发，后者还验证并发领取只有一个成功。`Running` 要求恢复第一个用例的原进程，完成 3 次下拉框测试。每轮结束后再次读取终态并检查结果文件未被改写。
 

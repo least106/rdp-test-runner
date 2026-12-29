@@ -50,12 +50,24 @@ internal static class LabWatch {
             return child.ExitCode;
         }
     }
+    // A lab result is not a queue handoff. If the pump dies between writing
+    // result.json and archiving its ticket, recovery must still wake that ID.
+    static bool Settled(string root,string id,bool queued) {
+        if (!queued) return File.Exists(Path.Combine(root,"result.json"));
+        try {
+            var marker=new FileInfo(Path.Combine(root,"handoff.done"));
+            return marker.Exists && marker.Length==32 && (marker.Attributes&FileAttributes.ReparsePoint)==0 &&
+                File.ReadAllText(marker.FullName,Encoding.ASCII)==id;
+        } catch (IOException) { return false; }
+          catch (UnauthorizedAccessException) { return false; }
+    }
     static int Main(string[] args) {
         try {
             uint pid;
             long creation;
             Guid lab;
-            if (args.Length!=4 || !UInt32.TryParse(args[0],NumberStyles.None,CultureInfo.InvariantCulture,out pid) ||
+            if (args.Length!=5 || (args[4]!="queue" && args[4]!="lab") ||
+                !UInt32.TryParse(args[0],NumberStyles.None,CultureInfo.InvariantCulture,out pid) ||
                 pid==0 || !Int64.TryParse(args[1],NumberStyles.None,CultureInfo.InvariantCulture,out creation) ||
                 creation<=0 || !Guid.TryParseExact(args[3],"N",out lab) || lab==Guid.Empty ||
                 lab.ToString("N")!=args[3]) return 2;
@@ -81,15 +93,15 @@ internal static class LabWatch {
                     using(var writer=new StreamWriter(ready,Encoding.ASCII))
                         writer.WriteLine(self.Id.ToString(CultureInfo.InvariantCulture));
                 }
-                string result=Path.Combine(root,"result.json");
+                bool queued=args[4]=="queue";
                 var clock=Stopwatch.StartNew();
                 while (clock.Elapsed.TotalMinutes<12) {
-                    if (File.Exists(result)) return 0;
+                    if (Settled(root,id,queued)) return 0;
                     uint state=WaitForSingleObject(owner,1000);
                     if (state==258) continue;
                     if (state!=0) return 3;
                     if (!ExpectedFiles(root,script,id)) return 2;
-                    return File.Exists(result) ? 0 : Recover(root,script,id);
+                    return Settled(root,id,queued) ? 0 : Recover(root,script,id);
                 }
                 return 4;
             } finally { CloseHandle(owner); }

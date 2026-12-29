@@ -2,7 +2,7 @@
 # One allowlist for fresh installs, audited upgrades and portable packaging.
 # Only deploy source files. Worker state, registrations and logs stay on the PC.
 function Get-RdpRunnerFiles {
-    'Common.ps1','Session.ps1','Session.cs','Queue.cs','Dispatch.cs','AutoDesktop.ps1','DesktopHost.cs','Viewer.cs','HostMain.cs',
+    'Common.ps1','Session.ps1','Session.cs','Queue.cs','Dispatch.cs','HostBudget.cs','AutoDesktop.ps1','DesktopHost.cs','Viewer.cs','HostMain.cs',
     'Set-ConsoleStartup.ps1','Set-AutoApproval.ps1','Set-DesktopIdle.ps1','Restore-ConsoleStartup.cmd',
     'StartupManager.cs','StartupFilter.cs','StartupStore.cs','StartupPolicy.cs','StartupObservation.cs','Restore-Startup.cmd',
     'Set-PicPickStartup.ps1','PicPickStartup.cs','Restore-PicPickStartup.cmd','Get-StartupDiagnostics.ps1',

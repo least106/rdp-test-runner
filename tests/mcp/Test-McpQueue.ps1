@@ -33,6 +33,11 @@ try {
     }
     # Private event and mutex names keep the real queue and viewer idle policy untouched.
     [IO.File]::WriteAllText("$lab\Queue.ps1",[IO.File]::ReadAllText("$root\Queue.ps1").Replace('Local\RdpTestRunner.QueueActive',"Local\$leaf.active"))
+    [IO.File]::AppendAllText("$lab\Queue.ps1",[Environment]::NewLine + @'
+function Get-RdpCapacitySample {
+    [pscustomobject]@{CpuPercent=10;FreeMiB=6144;CommitFreeMiB=6144}
+}
+'@)
     New-RdpCoreBinary "$lab\RdpCore.dll"
     $stop=[Threading.EventWaitHandle]::new($false,'ManualReset',"Local\RdpTestRunner.Stop.$token")
     $refresh=[Threading.EventWaitHandle]::new($false,'ManualReset',"Local\RdpTestRunner.Refresh.$token")
@@ -466,6 +471,23 @@ function Get-RdpTask {
         $preview.phase -ceq 'submitted' -and !$preview.canSubmit -and
         @([IO.File]::ReadAllLines("$lab\dispatch.log")|Where-Object {$_ -eq $reqId}).Count -eq 1) "Lost the one-use decision: $($sent.structuredContent.reason)"
     'PASS external preflight, read-only preview, exact single-use dispatch, logon drift and replay'
+    # The dual-lane CLI can add a dispatch reserve to an authorized external turn.
+    # A duplicate with another reserve must neither change the binding nor consume it again.
+    $budgetId=[guid]::NewGuid().ToString('N')
+    $budgetPermit=& "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -File $entry -InstallRoot $lab -Action authorizeExternal -Project example -Suite first -SessionId 3 -Snapshot $reg.snapshot -RequestId $budgetId | ConvertFrom-Json
+    Assert-McpQueue ($LASTEXITCODE -eq 0 -and $budgetPermit.canSubmit) 'Missing external decision for the budget fixture.'
+    $command=@('-NoProfile','-NonInteractive','-File',"$lab\rdp-test.ps1",'submitexternal','--project','example','--suite','first',
+        '--session','3','--snapshot',$reg.snapshot,'--request-id',$budgetId,'--start-reserve-mib')
+    $null=& "$PSHOME\pwsh.exe" @command '1' 2>$null
+    Assert-McpQueue ($LASTEXITCODE -ne 0 -and [IO.File]::Exists("$lab\registry\external.$budgetId.permit")) 'Invalid budget consumed the decision.'
+    foreach($attempt in 1..2){
+        $answer=& "$PSHOME\pwsh.exe" @command '6144' | ConvertFrom-Json
+        Assert-McpQueue ($LASTEXITCODE -eq 0 -and $answer.id -ceq $budgetId) "Failed external admission on attempt $attempt."
+    }
+    $null=& "$PSHOME\pwsh.exe" @command '3328' 2>$null
+    Assert-McpQueue ($LASTEXITCODE -ne 0 -and (Read-RdpJson "$inbox\$budgetId.json").startReserveMiB -eq 6144 -and
+        @([IO.File]::ReadAllLines("$lab\dispatch.log")|Where-Object {$_ -eq $budgetId}).Count -eq 1) 'External reserve or duplicate dispatch mismatch.'
+    'PASS external decision survives invalid reserve and binds a single dispatch to the agreed budget'
     $expiredId=[guid]::NewGuid().ToString('N')
     $expired=Read-RdpJson "$lab\registry\external.$reqId.permit.used"
     $expired.id=$expiredId

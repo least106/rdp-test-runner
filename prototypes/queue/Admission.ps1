@@ -1,7 +1,7 @@
 #requires -Version 7.6
 # Observe native state outside the admission lock. Never open, release or choose a manual session here.
 function Get-HostSample {
-    if(!('SandboxLab.HostBudget' -as [type])){Add-Type -Path "$PSScriptRoot\HostBudget.cs"}
+    if(!('SandboxLab.HostBudget' -as [type])){Add-Type -Path "$PSScriptRoot\..\..\src\core\HostBudget.cs"}
     [SandboxLab.HostBudget]::Sample()
 }
 function Get-RouteView($Ticket) {
@@ -38,6 +38,7 @@ function Get-RdpPeer($Native) {
 function Get-SandboxPeer($Head) {
     # A standalone lab may own the instance lock before wsb lists a VM.
     if($Head.State -eq 'needsReview'){return 'unknown'}
+    if($Head.State -eq 'preparing'){return 'active'}
     try{
         if(!$Head.ClaimedAt -and [IO.File]::Exists("$labBase\instance.lock")){
             [IO.File]::Open("$labBase\instance.lock",'Open','Read','ReadWrite').Dispose()
@@ -61,12 +62,31 @@ function Get-LaneBudget($Ticket,$Sample,[string]$Peer){
     Get-StartBudget -Channel $Ticket.Channel -Load $weight -PeakMiB $Ticket.PeakMiB -Sample $Sample -Peer $Peer
 }
 
-function Resolve-ChannelPlan($Ticket) {
+function Get-EffectiveLoad($Ticket,$Bound,$Requirements) {
+    if($Bound.HighLoadApps.Count -or $Ticket.PeakMiB -gt 1280){return 'heavy'}
+    # Interaction determines where a test can run. A light external EXE still needs its one-use decision.
+    if($Ticket.Load -eq 'light' -and !(Test-OrdinarySuiteExecutable $Bound $Requirements)){return 'normal'}
+    $Ticket.Load
+}
+
+function Get-NativeQueuePreview {
+    # Native "queue" reconciles dead and expired turns. Plan only needs to
+    # know if there is a peer. Treat any outstanding turn as busy, including
+    # an expired reservation whose retirement the native pump has yet to commit.
+    $inbox=Join-Path $config.stateRoot "inbox\$($identity.UserSid)"
+    $gate=Enter-RdpLifecycle -QueueOnly -Milliseconds 3000
+    try{
+        $turns=@([IO.Directory]::EnumerateFiles($inbox,'*.turn.json'))
+        [pscustomobject]@{count=$turns.Count;paused=[RdpTest.QueueStore]::Paused($inbox)
+            handoffBlocked=$false;items=@();preview=$true}
+    }finally{Exit-RdpLifecycle $gate}
+}
+function Resolve-ChannelPlan($Ticket,[switch]$PreviewOnly) {
     $bound=Resolve-RdpSuite $config $Ticket.Project $Ticket.Suite $identity.UserSid
     if($bound.Snapshot -cne $Ticket.Snapshot){throw 'Registered snapshot changed.'}
-    $eligible=Test-LabSuite $bound
-    $Ticket.EffectiveLoad=if($bound.HighLoadApps.Count -or $Ticket.PeakMiB -gt 1280){'heavy'}
-        elseif(!$eligible -and $Ticket.Load -eq 'light'){'normal'}else{$Ticket.Load}
+    $requirements=Get-RdpRequirements $bound
+    $eligible=Test-LabSuite $bound $requirements
+    $Ticket.EffectiveLoad=Get-EffectiveLoad $Ticket $bound $requirements
 
     $head=Get-SandboxHead
     $context=[pscustomobject]@{Eligible=$eligible;SandboxAvailable=$false;SandboxBusy=($null -ne $head)
@@ -82,7 +102,7 @@ function Resolve-ChannelPlan($Ticket) {
             if($Ticket.Requested -eq 'sandbox'){throw}
         }
     }
-    $native=Get-RdpLaneQueue
+    $native=if($PreviewOnly){Get-NativeQueuePreview}else{Get-RdpLaneQueue}
     $context.RdpBusy=[bool]($native.count -or $native.paused -or $native.handoffBlocked)
     $sample=Get-HostSample
     if($Ticket.Requested -in 'rdp','auto' -and !$Ticket.SessionId -and $Ticket.Network -ne 'offline' -and $Ticket.Repeat -eq 1){
@@ -110,7 +130,8 @@ function Resolve-ChannelPlan($Ticket) {
     $Ticket.Channel=$route.channel
     $Ticket.RouteReason=$route.reason
     $Ticket.Intent=Get-TicketIntent $Ticket
-    $peer=if($Ticket.Channel -eq 'rdp'){Get-SandboxPeer $head}else{Get-RdpPeer $native}
+    $peer=if($Ticket.Channel -eq 'rdp'){Get-SandboxPeer $head}
+        elseif($PreviewOnly -and $context.RdpBusy){'active'}else{Get-RdpPeer $native}
     $budget=Get-LaneBudget $Ticket $sample $peer
     [pscustomobject]@{id=$Ticket.Id;state='planned';admitted=$false;channel=$Ticket.Channel;reason=$route.reason
         routing=(Get-RouteView $Ticket);context=$context;budget=$budget;requiresExternalDecision=($Ticket.SessionId -gt 0)}

@@ -49,6 +49,16 @@ $script:list=@($mine)
 Stop-LabInstance $id $null
 Stop-LabInstance $id $null
 Assert-Lab ($script:stops -eq 1) 'single stop'
+$script:list=@($mine)
+Assert-Refused { Stop-LabInstance $id $null -Verify { $script:list=@($other) } } 'identity changed before stop'
+Assert-Lab ($script:stops -eq 1) 'changed instance during stop intent'
+$script:reads=0
+function Invoke-Wsb($Arguments,$Timeout){
+    if($Arguments[0] -ne 'list'){throw 'Unexpected write command.'}
+    if(++$script:reads -eq 1){throw [OperationCanceledException]::new('Server was restarting.')}
+    @{WindowsSandboxEnvironments=$script:list}
+}
+Assert-Lab ((Test-LabOwner @(Get-LabInstances) ([guid]$other.Id)) -and $script:reads -eq 2) 'read-only retry'
 $script:list=@(@{Id=''})
 Assert-Refused { Get-LabInstances } 'Unexpected'
 $good=@{admin=$false;integrity='S-1-16-8192';session=1;desktop='Default';restricted=$true;offline=$true}
@@ -117,6 +127,25 @@ try {
     Assert-Refused { Initialize-LabRoot "$PSScriptRoot\..\.." $id } 'exist'
     $null=New-Item -ItemType Directory -Path $inputRoot
     Test-RecoveryLedger $inputRoot $id
+    # The diagnostic reader may inspect a live JSONL file shared by the guest.
+    $traceId=$id.ToString('N')
+    $labDir=Join-Path $inputRoot $traceId
+    $null=[IO.Directory]::CreateDirectory("$labDir\output")
+    $ready=@{lab=$traceId;backend='sandbox';guest=@{boot=('d'*32)};jobs=@($traceId)}
+    [IO.File]::WriteAllText("$labDir\ready.json",($ready|ConvertTo-Json -Depth 4))
+    $event=@{id=$traceId;boot=$ready.guest.boot;phase='running';traceMs=250;ms=100;processName='fixture.exe'
+        utc=[datetime]::UtcNow.ToString('o');uptimeMs=8000;maxGapMs=12;own=$true;pid=12;rootPid=12
+        windowClass='Fixture';windowSeq=1}
+    $writer=[IO.File]::Open("$labDir\output\foreground.jsonl",'CreateNew','Write','Read')
+    try{
+        $writer.Write([Text.Encoding]::UTF8.GetBytes(($event|ConvertTo-Json -Compress)+[char]10+'{'))
+        $writer.Flush()
+        $events=@(& "$PSScriptRoot\fixtures\Read-Foreground.ps1" -Directory $labDir -WarningAction SilentlyContinue)
+        Assert-Lab ($events.Count -eq 1 -and $events[0].step -eq 1 -and $events[0].traceMs -eq 250) 'live guest event prefix'
+        $writer.Write([Text.Encoding]::UTF8.GetBytes('"traceMs":251,"boot":"other"}'+[char]10))
+        $writer.Flush()
+        Assert-Refused { & "$PSScriptRoot\fixtures\Read-Foreground.ps1" -Directory $labDir } 'identity or trace order'
+    }finally{$writer.Dispose()}
     $report=Join-Path $inputRoot 'report.json'
     [IO.File]::WriteAllText($report,'{"exitCode":0}')
     Assert-Lab ($null -eq (Read-LabFile $report)) 'partial receipt'

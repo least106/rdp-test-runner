@@ -40,6 +40,140 @@ internal static class SandboxGuest {
         using(var f=new FileStream(Output+name+".json",FileMode.CreateNew,FileAccess.Write,FileShare.None))
         using(var writer=new StreamWriter(f,new UTF8Encoding(false))) writer.WriteLine(Json.Serialize(value));
     }
+    // Constructed only inside the verified, restricted guest. Keep watching while the
+    // main thread copies files or waits for the next gate, including between tests.
+    sealed class ForegroundTrace : IDisposable {
+        [DllImport("kernel32")] static extern ulong GetTickCount64();
+        [DllImport("kernel32")] static extern Microsoft.Win32.SafeHandles.SafeFileHandle OpenProcess(int access,bool inherit,int pid);
+        [DllImport("kernel32",CharSet=CharSet.Unicode)]
+        static extern bool QueryFullProcessImageName(Microsoft.Win32.SafeHandles.SafeFileHandle handle,int flags,StringBuilder name,ref int size);
+
+        readonly object sync=new object();
+        readonly Stopwatch elapsed=Stopwatch.StartNew();
+        readonly JavaScriptSerializer serializer=new JavaScriptSerializer();
+        readonly List<object> changes=new List<object>();
+        StreamWriter log;
+        Stopwatch test;
+        string phase="deploy",id;
+        int rootPid,lastPid=-1,windowSeq,rows,legacyBytes;
+        long lastSample,maxGap;
+        IntPtr lastWindow;
+        bool stopped,truncated;
+
+        static string ImageName(int pid) {
+            if(pid<=0) return null;
+            using(var process=OpenProcess(0x1000,false,pid)) { // PROCESS_QUERY_LIMITED_INFORMATION
+                if(process.IsInvalid) return null;
+                var path=new StringBuilder(1024);
+                int size=path.Capacity;
+                if(!QueryFullProcessImageName(process,0,path,ref size)) return null;
+                string full=path.ToString();
+                string name=full.Substring(full.LastIndexOf('\\')+1);
+                return name.Length<=80?name:name.Substring(0,80);
+            }
+        }
+        public ForegroundTrace() {
+            try {
+                log=new StreamWriter(new FileStream(Output+"foreground.jsonl",FileMode.CreateNew,FileAccess.Write,FileShare.Read),
+                                     new UTF8Encoding(false)) {AutoFlush=true};
+                Sample(true);
+                new Thread(Watch) {IsBackground=true}.Start();
+            } catch(IOException) { Dispose(); }
+              catch(UnauthorizedAccessException) { Dispose(); }
+        }
+        void Watch() {
+            while(true) {
+                Thread.Sleep(10);
+                lock(sync) {
+                    if(stopped) return;
+                    Sample(false);
+                }
+            }
+        }
+        void Sample(bool boundary) {
+            if(stopped) return;
+            long now=elapsed.ElapsedMilliseconds;
+            maxGap=Math.Max(maxGap,now-lastSample);
+            lastSample=now;
+            int pid;
+            var window=GetForegroundWindow();
+            if(GetWindowThreadProcessId(window,out pid)==0) pid=0;
+            bool changed=window!=lastWindow || pid!=lastPid;
+            if(changed) {
+                lastWindow=window;
+                lastPid=pid;
+                windowSeq++;
+            } else if(!boundary) return;
+            // No titles, keys, command lines, paths or native handles. Resolve the
+            // image immediately; a transient owner may exit before the test does.
+            long? ms=test==null?(long?)null:test.ElapsedMilliseconds;
+            var utc=DateTime.UtcNow.ToString("o");
+            ulong uptimeMs=GetTickCount64();
+            var kind=new StringBuilder(80);
+            GetClassName(window,kind,kind.Capacity);
+            var windowClass=kind.ToString();
+            var processName=ImageName(pid);
+            bool own=rootPid!=0 && pid==rootPid;
+            try {
+                if(rows++<1024) {
+                    log.WriteLine(serializer.Serialize(new {boot=Boot,id,phase,traceMs=now,uptimeMs,utc,ms,maxGapMs=maxGap,
+                        rootPid,own,pid,processName,windowClass,windowSeq}));
+                } else {
+                    log.WriteLine(serializer.Serialize(new {boot=Boot,traceMs=now,truncated=true}));
+                    Dispose();
+                    return;
+                }
+            } catch(IOException) { Dispose(); return; }
+              catch(UnauthorizedAccessException) { Dispose(); return; }
+            maxGap=0;
+            if(test!=null && !truncated && (changed || changes.Count==0)) {
+                var change=new {ms,own,windowClass,pid,processName,windowSeq};
+                legacyBytes+=Encoding.UTF8.GetByteCount(serializer.Serialize(change))+1;
+                if(changes.Count<96 && legacyBytes<=16000) changes.Add(change);
+                else truncated=true;
+            }
+        }
+        public void Wait(string job) {
+            lock(sync) {
+                id=job;
+                phase="waiting";
+                Sample(true);
+            }
+        }
+        public void Start(int pid,Stopwatch clock) {
+            lock(sync) {
+                phase="running";
+                changes.Clear();
+                legacyBytes=0;
+                truncated=false;
+                rootPid=pid;
+                test=clock;
+                Sample(true);
+            }
+        }
+        public void Finish() {
+            lock(sync) {
+                phase="finished";
+                Sample(true);
+                test=null;
+                rootPid=0;
+                phase="between";
+                // Keep the original per-test shape and the 16 KiB report budget.
+                try { Write(id+".foreground",new {id,changes,truncated=truncated || stopped}); }
+                catch(IOException) { /* Diagnostics are not a job receipt. */ }
+                catch(UnauthorizedAccessException) { }
+            }
+        }
+        public void Dispose() {
+            lock(sync) {
+                if(stopped) return;
+                stopped=true;
+                try { if(log!=null) log.Dispose(); }
+                catch(IOException) { }
+                catch(UnauthorizedAccessException) { }
+            }
+        }
+    }
     static bool Offline() {
         return !NetworkInterface.GetAllNetworkInterfaces().Any(n =>
             n.NetworkInterfaceType!=NetworkInterfaceType.Loopback && n.OperationalStatus==OperationalStatus.Up);
@@ -95,7 +229,9 @@ internal static class SandboxGuest {
            || !Environment.UserInteractive || Session<=0) return 2;
         SetErrorMode(0x8003);
         bool published=false;
+        ForegroundTrace trace=null;
         try {
+            Plan plan;
             using(var user=WindowsIdentity.GetCurrent()) {
                 if(user.IsSystem) return 3;
                 bool admin=new WindowsPrincipal(user).IsInRole(WindowsBuiltInRole.Administrator);
@@ -106,6 +242,8 @@ internal static class SandboxGuest {
                 }
                 if(admin || integrity!="S-1-16-8192" || !OnDefault() || !Offline())
                     throw new InvalidOperationException("Expected a medium-integrity offline interactive desktop.");
+                plan=Json.Deserialize<Plan>(File.ReadAllText(Input+"plan.json"));
+                if(plan.trace) trace=new ForegroundTrace();
                 CopyTree(Input+"suite",Local+"suite");
                 if(Directory.Exists(Input+"runtime")) CopyTree(Input+"runtime",Local+"runtime");
                 var size=Screen.PrimaryScreen.Bounds;
@@ -113,17 +251,18 @@ internal static class SandboxGuest {
                     restricted=args.Length==1, width=size.Width,height=size.Height });
                 published=true;
             }
-            var plan=Json.Deserialize<Plan>(File.ReadAllText(Input+"plan.json"));
             foreach(string id in plan.ids) {
+                if(trace!=null) trace.Wait(id);
                 WaitForGate(id,plan.step);
                 if(!OnDefault() || !Offline()) throw new InvalidOperationException("Guest environment changed.");
-                if(!Run(plan,id)) return 1;
+                if(!Run(plan,id,trace)) return 1;
             }
             return 0;
         } catch(Exception e) {
             Write("error",new {kind=e.GetType().Name,code=e.HResult,message=e.Message});
             return 4;
         } finally {
+            if(trace!=null) trace.Dispose();
             // Stay available until normal shutdown, even if the last receipt preceded a host crash.
             if(published) {
                 var end=Stopwatch.StartNew();
@@ -134,7 +273,7 @@ internal static class SandboxGuest {
             }
         }
     }
-    static bool Run(Plan plan,string id) {
+    static bool Run(Plan plan,string id,ForegroundTrace trace) {
         // CreateNew before starting a process. Even a second guest entry cannot rerun this ID.
         Write(id+".accepted",new {id,boot=Boot,session=Session});
         string dir=Directory.CreateDirectory(Output+id).FullName;
@@ -150,35 +289,27 @@ internal static class SandboxGuest {
         using(var test=RdpTest.JobProcess.Start(plan.executable.Replace(Input,Local),args,plan.cwd.Replace(Input,Local),env,dir+@"\stdout.txt",dir+@"\stderr.txt")) {
             int pid=test.RootProcessId, observations=0, foreground=0;
             var started=DateTime.UtcNow.ToString("o");
-            Write(id+".started",new {id,pid,session=Session,started});
+            if(trace!=null) trace.Start(pid,clock);
             bool timedOut=false;
-            var changes=new List<object>();
-            IntPtr previous=IntPtr.Zero;
-            bool lastOwned=false;
-            while(test.ActiveProcesses>0) {
-                AnswerHost();
-                int current;
-                IntPtr window=GetForegroundWindow();
-                GetWindowThreadProcessId(window,out current);
-                if(plan.trace && changes.Count<96 && (observations==0 || lastOwned!=(current==pid) || (current==pid && window!=previous))) {
-                    var kind=new StringBuilder(80);
-                    GetClassName(window,kind,kind.Capacity);
-                    changes.Add(new {ms=clock.ElapsedMilliseconds,own=current==pid,windowClass=kind.ToString()});
-                    lastOwned=current==pid;
-                    previous=window;
+            try {
+                Write(id+".started",new {id,pid,session=Session,started});
+                while(test.ActiveProcesses>0) {
+                    AnswerHost();
+                    int current;
+                    IntPtr window=GetForegroundWindow();
+                    GetWindowThreadProcessId(window,out current);
+                    observations++;
+                    if(current==pid) foreground++;
+                    if(clock.Elapsed.TotalSeconds>plan.timeout) {
+                        timedOut=true;
+                        test.TerminateAndWait(124);
+                        break;
+                    }
+                    Thread.Sleep(plan.trace?10:50);
                 }
-                observations++;
-                if(current==pid) foreground++;
-                if(clock.Elapsed.TotalSeconds>plan.timeout) {
-                    timedOut=true;
-                    test.TerminateAndWait(124);
-                    break;
-                }
-                Thread.Sleep(plan.trace?10:50);
-            }
+            } finally { if(trace!=null) trace.Finish(); }
             int exitCode=timedOut?124:test.ExitCode;
             bool offline=Offline(), active=OnDefault();
-            if(plan.trace) Write(id+".foreground",new {id,changes});
             Write(id+".result",new {id,pid,session=Session,started,finished=DateTime.UtcNow.ToString("o"),
                 elapsedMs=clock.ElapsedMilliseconds,exitCode,observations,foreground,timedOut,active,offline});
             return exitCode==0 && active && offline;

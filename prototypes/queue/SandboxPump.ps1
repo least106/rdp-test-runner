@@ -11,6 +11,27 @@ function Save-Head($Ticket,[string]$State,[string]$Reason,[bool]$Retire){
     $Ticket.Reason=$Reason
     $gate=$store.Admission()
     try{$store.SetHead($Ticket,$Retire)}finally{$gate.Dispose()}
+    if($Retire -and $Ticket.ClaimedAt){$retired.Add($Ticket.Id)}
+}
+function Complete-SandboxHandoff {
+    # Keep the witness until a successor has its own watcher or the FIFO
+    # is empty. A crash during archive must still wake the next ticket.
+    foreach($id in $retired){
+        $dir=Join-Path $labBase $id
+        try{
+            if([IO.File]::Exists("$dir\watch.ready")){
+                $stream=[IO.File]::Open("$dir\handoff.done",'CreateNew','Write','None')
+                try{$stream.Write([Text.Encoding]::ASCII.GetBytes($id))}finally{$stream.Dispose()}
+            }
+        }catch [IO.IOException],[UnauthorizedAccessException]{[Console]::Error.WriteLine("No handoff marker for $id. $_")}
+    }
+    $retired.Clear()
+}
+function Confirm-SandboxClaim($Ticket){
+    if($Ticket.State -cne 'preparing' -or $Ticket.ClaimedAt){throw 'Unexpected sandbox claim.'}
+    $Ticket.ClaimedAt=[datetimeoffset]::UtcNow
+    Save-Head $Ticket 'running' '' $false
+    Complete-SandboxHandoff
 }
 function Confirm-Final($Ticket){
     $path="$labBase\$($Ticket.Id)\result.json"
@@ -20,6 +41,7 @@ function Confirm-Final($Ticket){
        $end.ownerSid -ne $identity.UserSid -or $end.console -ne $Ticket.Origin -or
        $end.project -cne $Ticket.Project -or $end.suite -cne $Ticket.Suite -or $end.snapshot -cne $Ticket.Snapshot -or
        $end.jobs.Count -ne $Ticket.Repeat -or $end.phase -cne 'finished' -or $end.memoryMiB -ne 2048 -or
+       ($Ticket.TraceQtShortcuts -and ![object]::Equals($end.traceQtShortcuts,$true)) -or
        $end.state -cnotin 'completed','failed','cancelled' -or
        ($end.stagedMs -and ![object]::Equals($end.stopVerified,$true)) -or
        ($end.state -ceq 'completed' -and (!$end.stopVerified -or $end.results.Count -ne $Ticket.Repeat))){
@@ -31,6 +53,7 @@ function Confirm-Final($Ticket){
 
 function Invoke-SandboxPump($pump) {
     if(!$pump){return}
+    $retired=[Collections.Generic.List[string]]::new()
     try{
         while($true){
             $gate=$store.Admission()
@@ -39,12 +62,19 @@ function Invoke-SandboxPump($pump) {
                 if(!$head){
                     $pump.Dispose()
                     $pump=$null
+                    Complete-SandboxHandoff
                     return
                 }
             }finally{$gate.Dispose()}
             $labPath="$labBase\$($head.Id)"
             try{
                 Assert-Ticket $head
+                if($head.State -ceq 'preparing' -and !$head.ClaimedAt){
+                    # The pump is exclusive. A previous owner could not issue a
+                    # start before durably switching this ticket to running.
+                    if(!(Confirm-Final $head)){Save-Head $head 'failed' 'interruptedBeforeClaim' $true}
+                    continue
+                }
                 if($head.ClaimedAt){
                     # The previous pump died. LabWatch owns the one recovery attempt. A missing PID
                     # or a briefly empty wsb list is never sufficient evidence to hand off.
@@ -62,41 +92,31 @@ function Invoke-SandboxPump($pump) {
                     continue
                 }
                 if(Test-Path -LiteralPath $labPath){throw 'Lab ID already exists.'}
+                if($head.Channel -cne 'sandbox' -or $head.SessionId -or $head.Repeat -notin 1..10){throw 'Invalid sandbox ticket.'}
+                if($head.VcRuntime){$null=Get-RdpLocalPath $head.VcRuntime -Directory}
                 $cli=Join-Path (Get-LabPackage).InstallLocation 'wsb.exe'
                 if(@(Get-LabInstances).Count){
                     if($head.Reason -ne 'sandboxOccupied'){Save-Head $head 'queued' 'sandboxOccupied' $false}
                     Start-Sleep -Seconds 3
                     continue
                 }
-                Assert-SandboxRequest $head
-                # Admission samples can age while a ticket waits. Check again just before claiming.
-                $start=$store.TryStart()
-                $why='startBusy'
-                if($start){
-                    try{
-                        try{
-                            $peer=Get-RdpPeer (Get-RdpLaneQueue)
-                            $budget=Get-LaneBudget $head (Get-HostSample) $peer
-                            $why=if(!$budget.allowed){$budget.reason}
-                        }catch{$why='sampleUnavailable'}
-                        if(!$why){
-                            $head.ClaimedAt=[datetimeoffset]::UtcNow
-                            Save-Head $head 'running' '' $false
-                        }
-                    }finally{$start.Dispose()}
-                }
+                # Don't read the whole snapshot on every blocked poll. The
+                # sandbox entry revalidates its exact digest before staging.
+                $why=Reserve-SandboxStart $head
                 if($why){
                     if($head.Reason -ne $why){Save-Head $head 'queued' $why $false}
                     Start-Sleep -Seconds 5
                     continue
                 }
-                $plan=@{Project=$head.Project;Suite=$head.Suite;Snapshot=$head.Snapshot;Repeat=$head.Repeat;LabId=$head.Id;QueueMember=$true}
+                $plan=@{Project=$head.Project;Suite=$head.Suite;Snapshot=$head.Snapshot;Repeat=$head.Repeat;LabId=$head.Id
+                    QueueMember=$true;OnPrepared={Confirm-SandboxClaim $head}}
                 if($head.VcRuntime){$plan.VcRuntime=$head.VcRuntime}
+                if($head.TraceQtShortcuts){$plan.TraceQtShortcuts=$true}
                 $null=& "$PSScriptRoot\..\sandbox\Invoke-SandboxLab.ps1" @plan
                 if(!(Confirm-Final $head)){throw 'No final receipt.'}
             }catch{
                 $message=$_.Exception.GetBaseException().Message
-                $uncertain=$head.ClaimedAt -and ((Test-Path -LiteralPath $labPath) -or $head.Origin -ne $identity.Session)
+                $uncertain=$head.ClaimedAt -or $head.Origin -ne $identity.Session
                 if($uncertain){
                     Save-Head $head 'needsReview' $message $false
                     return
@@ -105,6 +125,19 @@ function Invoke-SandboxPump($pump) {
             }
         }
     }finally{if($pump){$pump.Dispose()}}
+}
+
+function Reserve-SandboxStart($Ticket){
+    $start=$store.TryStart()
+    if(!$start){return 'startBusy'}
+    try{
+        try{
+            $peer=Get-RdpPeer (Get-RdpLaneQueue)
+            $budget=Get-LaneBudget $Ticket (Get-HostSample) $peer
+        }catch{return 'sampleUnavailable'}
+        if(!$budget.allowed){return $budget.reason}
+        Save-Head $Ticket 'preparing' '' $false
+    }finally{$start.Dispose()}
 }
 
 if($MyInvocation.InvocationName -ne '.'){Invoke-SandboxPump ($store.TryPump())}

@@ -8,7 +8,21 @@ function Write-LabRecord([string]$Name,$Value) {
     $bytes=[Text.Encoding]::UTF8.GetBytes(($Value|ConvertTo-Json -Depth 10)+"`n")
     $stream=[IO.File]::Open($temp,'CreateNew','Write','None')
     try { $stream.Write($bytes); $stream.Flush($true) } finally { $stream.Dispose() }
-    [IO.File]::Move($temp,$target,$true)
+    # Atomic replacement may briefly be denied by a reader. Retry this rename only.
+    try {
+        for($attempt=0;;$attempt++){
+            try { [IO.File]::Move($temp,$target,$true); return }
+            catch [UnauthorizedAccessException],[IO.IOException] {
+                $code=$_.Exception.GetBaseException().HResult -band 0xffff
+                if($Name -cne 'checkpoint' -or $code -notin 5,32,33 -or $attempt -ge 12 -or
+                    ![IO.File]::Exists($temp) -or ![IO.File]::Exists($target)){throw}
+                Start-Sleep -Milliseconds ([math]::Min(80,10*($attempt+1)))
+            }
+        }
+    } catch {
+        [IO.File]::Delete($temp)
+        throw
+    }
 }
 
 function Read-LabRecord([string]$Name) {
@@ -41,6 +55,67 @@ function Get-LabInputStamp {
 
 function Save-LabCheckpoint { Write-LabRecord checkpoint $state }
 
+function Resume-LabQueue($Record) {
+    # The queue validates the original ticket and release record. A lost wakeup
+    # can be repaired by reading the same terminal record again, even post-rename.
+    if([object]::Equals($Record.queueMember,$true)){
+        $null=& "$PSScriptRoot\..\queue\Invoke-BackgroundTest.ps1" -Action Resume -RequestId $Record.lab
+    }
+}
+
+function Test-LabProcess([string]$Name) {
+    $processes=[Diagnostics.Process]::GetProcessesByName($Name)
+    try { return $processes.Length -gt 0 }
+    finally {foreach($process in $processes){$process.Dispose()}}
+}
+
+function Confirm-LabVacant {
+    # Only used after an explicit operator review. An empty list while the old
+    # start RPC is still queued is not sufficient. Observe a full server drain
+    # between two empty reads and reject outstanding clients and viewers.
+    if(@(Get-LabInstances).Count){throw 'A sandbox is still listed. No action taken.'}
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        if((Test-LabProcess wsb) -or (Test-LabProcess WindowsSandboxRemoteSession)){
+            throw 'Sandbox client or viewer still active. No action taken.'
+        }
+        if(!(Test-LabProcess WindowsSandboxServer)){break}
+        if($clock.Elapsed.TotalSeconds -ge 25){throw 'Sandbox server still active. Cannot confirm idle.'}
+        Start-Sleep -Milliseconds 250
+    }while($true)
+    Start-Sleep -Milliseconds 500
+    if((Test-LabProcess WindowsSandboxServer) -or @(Get-LabInstances).Count -or
+        (Test-LabProcess wsb) -or (Test-LabProcess WindowsSandboxRemoteSession)){
+        throw 'Sandbox state changed during review. No action taken.'
+    }
+}
+
+function Confirm-LabManualClose {
+    if($state.phase -cnotin 'creating','viewing','active','closing' -or !$state.stagedMs) {
+        throw 'Manual reconciliation requires the original pending lab.'
+    }
+    if(Test-Path -LiteralPath "$root\requested.json"){
+        $request=Read-LabRecord requested
+        if($request.phase -cne 'creating' -or $request.snapshot -cne $state.snapshot -or
+            $request.project -cne $state.project -or $request.suite -cne $state.suite -or
+            $request.started -cne $state.started -or $request.stagedMs -ne $state.stagedMs -or
+            ($request.jobs -join ',') -cne ($state.jobs -join ',')){
+            throw 'Original sandbox request does not match the checkpoint.'
+        }
+    }elseif($state.phase -cne 'creating' -or $state.state -cne 'starting' -or $state.inFlight -or
+        $state.results.Count -or !$state.controllerCreated -or !$state.watchPid){
+        # Older builds wrote creating before requested. Only the original,
+        # untouched pre-start checkpoint is admissible without that second file.
+        throw 'Missing original sandbox request.'
+    }
+    Confirm-LabVacant
+    $state.reviewedAt=[datetime]::UtcNow.ToString('o')
+    $state.releaseEvidence='operatorConfirmedVacant'
+    $state.stopVerified=$true
+    $state.state='failed'
+    $state.reason='Operator verified the sandbox was gone. No stop or test replayed.'
+}
+
 function Start-LabWatch {
     $current=[Diagnostics.Process]::GetCurrentProcess()
     $exe="$root\LabWatch.exe"
@@ -51,7 +126,8 @@ function Start-LabWatch {
     $p.UseShellExecute=$false
     $p.CreateNoWindow=$true
     $p.WorkingDirectory=$root
-    foreach ($arg in $current.Id,$current.StartTime.ToUniversalTime().ToFileTimeUtc(),"$PSScriptRoot\Invoke-SandboxLab.ps1",$state.lab) {
+    $mode=if($state.queueMember){'queue'}else{'lab'}
+    foreach ($arg in $current.Id,$current.StartTime.ToUniversalTime().ToFileTimeUtc(),"$PSScriptRoot\Invoke-SandboxLab.ps1",$state.lab,$mode) {
         $p.ArgumentList.Add([string]$arg)
     }
     $watch=[Diagnostics.Process]::Start($p)
@@ -85,13 +161,50 @@ function Confirm-LabProgress {
        $state.inFlight.id -cne $state.jobs[$state.results.Count])){throw 'Unexpected pending dispatch.'}
 }
 
+# A guest reader may briefly deny write access. Retry opening the file only.
+# A write or flush failure is an ambiguous publication and must never replay.
+function Write-LabSignal([ValidateSet('gate','challenge')][string]$Name,[string]$Value) {
+    if($Value -cnotmatch '\A[0-9a-f]{32}\z' -or $Value -ceq ('0'*32)){throw 'Invalid lab signal.'}
+    $path="$inputRoot\$Name.txt"
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    for($attempt=0;;$attempt++){
+        if($Name -eq 'gate'){
+            if($Value -cne $state.inFlight.id){throw 'Missing dispatch intent.'}
+            if([IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
+            if(!$display.Visible() -or (Get-LabMs) -ge 420000){throw 'Expired or lost desktop before dispatch.'}
+        }
+        if([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint){throw 'Linked lab signal.'}
+        try {
+            $stream=[IO.File]::Open($path,'Open','ReadWrite','None')
+            break
+        }catch [IO.IOException]{
+            $code=$_.Exception.GetBaseException().HResult -band 0xffff
+            if($code -notin 32,33 -or $clock.ElapsedMilliseconds -ge 1500){throw}
+            Start-Sleep -Milliseconds ([math]::Min(75,12+11*$attempt))
+        }
+    }
+    try {
+        if($Name -eq 'gate'){
+            $previous=if($state.results.Count){$state.results[-1].id}else{'pending'}
+            $old=[byte[]]::new($previous.Length)
+            if($stream.Length -ne $old.Length -or $stream.Read($old,0,$old.Length) -ne $old.Length -or
+                [Text.Encoding]::ASCII.GetString($old) -cne $previous){throw 'Unexpected guest gate. No replay.'}
+            $stream.Position=0
+        }
+        $bytes=[Text.Encoding]::ASCII.GetBytes($Value)
+        $stream.Write($bytes,0,$bytes.Length)
+        $stream.SetLength($bytes.Length)
+        $stream.Flush($true)
+    }finally{$stream.Dispose()}
+    if($attempt){$state["$($Name)OpenRetries"]+=$attempt}
+}
+
 function Confirm-LabProof {
     if(!(Test-LabOwner @(Get-LabInstances) $LabId) -or !$display.Visible()){throw 'Lost sandbox or viewer identity.'}
     $challenge=[guid]::NewGuid().ToString('N')
     $path="$outputRoot\proof-$challenge.json"
     if([IO.File]::Exists($path)){throw 'Stale challenge.'}
-    if([IO.File]::GetAttributes("$inputRoot\challenge.txt") -band [IO.FileAttributes]::ReparsePoint){throw 'Linked challenge.'}
-    [IO.File]::WriteAllText("$inputRoot\challenge.txt",$challenge)
+    Write-LabSignal challenge $challenge
     $clock=[Diagnostics.Stopwatch]::StartNew()
     do {
         $proof=Read-LabFile $path

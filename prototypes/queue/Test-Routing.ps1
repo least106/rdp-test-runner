@@ -99,4 +99,43 @@ Assert-Lane sandbox @{Network='offline'} @{PreferRdp=$true}
 Assert-Lane none @{Channel='sandbox';PeakMiB=4000} @{Warm=$true}
 Assert-Lane rdp @{Channel='auto';SessionId=8} @{RdpAvailable=$false}
 Assert-Lane none @{Channel='auto';RequiresHost=$true;Network='offline'}
+
+# Exercise the planner as well as the policy. Calling Get-StartBudget with a literal
+# 'light' would miss an interactive request being reclassified before admission.
+. "$PSScriptRoot\Admission.ps1"
+. "$PSScriptRoot\..\sandbox\Sandbox.ps1"
+$config=@{}
+$identity=@{UserSid='offline'}
+function Resolve-RdpSuite { $boundFixture }
+function Get-RdpRequirements { $requirementsFixture }
+function Get-SandboxHead { $null }
+function Get-SandboxPeer { 'light' }
+function Get-RdpLaneQueue { @{count=0;paused=$false;handoffBlocked=$false} }
+function Get-HostSample { $sample }
+function Get-TicketIntent { 'offline' }
+function Assert-ExternalPlan([string]$Expected,[string]$Load='light',[int]$Peak=0,
+    [string]$Level='asInvoker',[switch]$ScriptEntry,[switch]$Admin,[switch]$UiAccess,[switch]$HighLoad) {
+    $boundFixture=@{Snapshot='a'*64;IsScript=$ScriptEntry.IsPresent;HighLoadApps=@(if($HighLoad){'render.exe'})}
+    $requirementsFixture=@{executionLevel=$Level;requiresInteraction=$true;requiresAdministrator=$Admin.IsPresent
+        uiAccess=$UiAccess.IsPresent;script=$ScriptEntry.IsPresent}
+    $ticket=[pscustomobject]@{Id='b'*32;Requested='rdp';Channel='rdp';SessionId=7;Project='sandbox-manual'
+        Suite='confirm';Snapshot=$boundFixture.Snapshot;Load=$Load;PeakMiB=$Peak;Network='any';Repeat=1
+        RequiresHost=$false;EffectiveLoad=$null;Intent=$null;RouteReason=$null;BlockedAt=$null}
+    $plan=Resolve-ChannelPlan $ticket
+    if($plan.channel -cne 'rdp' -or !$plan.requiresExternalDecision -or $plan.context.Eligible -or
+        $plan.routing.load -cne $Expected -or $plan.budget.allowed -ne ($Expected -eq 'light')){
+        throw "Expected external RDP load $Expected, got $($plan|ConvertTo-Json -Compress -Depth 5)"
+    }
+    $script:checks++
+}
+Assert-ExternalPlan light
+Assert-ExternalPlan light -Peak 1280
+Assert-ExternalPlan normal -Load normal
+Assert-ExternalPlan heavy -Load heavy
+Assert-ExternalPlan heavy -HighLoad
+Assert-ExternalPlan heavy -Peak 1281
+Assert-ExternalPlan normal -ScriptEntry
+Assert-ExternalPlan normal -Admin
+Assert-ExternalPlan normal -UiAccess
+Assert-ExternalPlan normal -Level unknown
 "PASS: $script:checks offline routing checks"

@@ -156,7 +156,10 @@ function Invoke-RdpExternalSubmission($Config,$Identity,$Inbox,$Options,[switch]
         if ([IO.File]::Exists("$path.used")) { $phase='submitted' }
         return Get-RdpExternalPreview $p $phase
     }
-    $intent=Get-RdpIntent @('external-v1',$p)
+    $permitIntent=Get-RdpIntent @('external-v1',$p)
+    $intent=$permitIntent
+    $reserve=Get-RdpStartReserve $Options
+    if ($reserve) { $intent=Get-RdpIntent @($intent,'start-reserve-mib',$reserve) }
     $gate=Enter-RdpLifecycle
     try {
         if ([IO.File]::Exists("$path.used")) {
@@ -168,7 +171,7 @@ function Invoke-RdpExternalSubmission($Config,$Identity,$Inbox,$Options,[switch]
         }
         if ($phase -ceq 'expired') { throw 'External authorization expired.' }
         if ($phase -ceq 'unavailable') { throw 'External session unavailable.' }
-        if ($phase -cne 'authorized' -or $intent -cne (Get-RdpIntent @('external-v1',(Read-RdpExternalPermit $Identity $path $id)))) {
+        if ($phase -cne 'authorized' -or $permitIntent -cne (Get-RdpIntent @('external-v1',(Read-RdpExternalPermit $Identity $path $id)))) {
             throw 'External binding changed.'
         }
         Assert-RdpExternalIdFree $Config $Inbox $id
@@ -189,6 +192,7 @@ function Invoke-RdpExternalSubmission($Config,$Identity,$Inbox,$Options,[switch]
         if ([DateTimeOffset]::UtcNow -ge [DateTimeOffset]::Parse($p.expiresAt)) { throw 'External authorization expired.' }
         # Consume before dispatch. A crash can require a fresh decision but
         # cannot cause the same permission to start a second program.
+        if ($reserve) { $request | Add-Member NoteProperty startReserveMiB $reserve }
         [IO.File]::Move($path,"$path.used")
         Add-RdpSubmission $Config $Identity $Inbox $request $task
     } finally { Exit-RdpLifecycle $gate }
@@ -203,6 +207,7 @@ function Invoke-RdpExternalCommand($Config,$Identity,$Inbox,[string[]]$Tokens) {
     $allowed=@('--project','--suite','--session')
     if ($action -ne 'preflight') { $allowed+=@('--snapshot','--request-id') }
     if ($action -eq 'authorizeexternal') { $allowed+=@('--cleanup-paths','--cleanup-description') }
+    if ($action -eq 'submitexternal') { $allowed+='--start-reserve-mib' }
     $options=@{}
     for ($n=1;$n -lt $Tokens.Count;$n+=2) {
         $key=$Tokens[$n]

@@ -47,11 +47,25 @@ try {
         try { [IO.File]::Open($lock.Name,'Open','ReadWrite','None').Dispose() }
         catch [IO.IOException] { $blocked=($_.Exception.GetBaseException().HResult -band 65535) -eq 32 }
         Assert-Store $blocked 'Admission handle is not exclusive'
+        Assert-StoreRefusal { $peer.Admission(25) } 'Queue admission busy'
         $store.Admit($second)
         $store.Admit($first)
         $store.Admit($rdp)
         Assert-Store (($peer.Pending().Id -join ',') -ceq "$($first.Id),$($second.Id)") 'FIFO or RDP lane separation'
         Assert-Store ($peer.Find($rdp.Id).Matches($rdp)) 'External lane binding missing'
+        Assert-StoreRefusal { $store.MarkRdpDispatch($rdp,0) } 'already consumed'
+        $bound=New-StoreTicket rdp 6
+        $bound.State='reserved'
+        $store.Admit($bound)
+        $stale=$peer.Find($bound.Id)
+        $changed=$peer.Find($bound.Id)
+        $changed.Snapshot='c'*64
+        Assert-StoreRefusal { $peer.MarkRdpDispatch($changed,4096) } 'reservation changed'
+        $store.MarkRdpDispatch($bound,4096)
+        $attempt=$peer.Find($bound.Id)
+        Assert-Store ($attempt.State -ceq 'dispatching' -and $attempt.ClaimedAt -and
+            $attempt.StartReserveMiB -eq 4096) 'Missing durable dispatch marker'
+        Assert-StoreRefusal { $peer.MarkRdpDispatch($stale,0) } 'already consumed'
         Assert-Store ($null -eq $other.Find($rdp.Id) -and !$other.Pending().Count) 'Cross-account ticket leak'
         Assert-StoreRefusal { $peer.Admit($first) } 'already bound'
         $alias=New-StoreTicket sandbox 30

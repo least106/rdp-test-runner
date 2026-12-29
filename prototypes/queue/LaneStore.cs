@@ -18,6 +18,7 @@ namespace SandboxLab {
         public string Network {get;set;}
         public string Load {get;set;}
         public int PeakMiB {get;set;}
+        public int StartReserveMiB {get;set;}
         public string EffectiveLoad {get;set;}
         public string RouteReason {get;set;}
         public string Project {get;set;}
@@ -26,7 +27,9 @@ namespace SandboxLab {
         public int SessionId {get;set;}
         public int Repeat {get;set;}
         public string VcRuntime {get;set;}
+        public bool TraceQtShortcuts {get;set;}
         public int Origin {get;set;}
+        public long OriginLogon {get;set;}
         public string Intent {get;set;}
         public long Sequence {get;set;}
         public DateTimeOffset QueuedAt {get;set;}
@@ -38,7 +41,8 @@ namespace SandboxLab {
         public bool Matches(Ticket other) {
             return other!=null && other.Id==Id && other.Channel==Channel && other.Intent==Intent &&
                 other.Project==Project && other.Suite==Suite && other.Snapshot==Snapshot &&
-                other.Origin==Origin && other.SessionId==SessionId && other.Repeat==Repeat && other.VcRuntime==VcRuntime;
+                other.Origin==Origin && other.SessionId==SessionId && other.Repeat==Repeat && other.VcRuntime==VcRuntime &&
+                other.TraceQtShortcuts==TraceQtShortcuts;
         }
     }
 
@@ -72,13 +76,17 @@ namespace SandboxLab {
             try {return File.Open(path,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}
             catch(IOException e) when ((e.HResult & 65535)==32) {return null;}
         }
-        public FileStream Admission() {
+        public FileStream Admission() { return Admission(5000); }
+        public FileStream Admission(int timeoutMs) {
+            if(timeoutMs<1 || timeoutMs>5000) throw new ArgumentOutOfRangeException(nameof(timeoutMs));
             var time=Stopwatch.StartNew();
             do {
                 var handle=TryLock("admit");
                 if(handle!=null) return handle;
-                Thread.Sleep(25);
-            }while(time.ElapsedMilliseconds<5000);
+                var left=timeoutMs-time.ElapsedMilliseconds;
+                if(left<=0) break;
+                Thread.Sleep((int)Math.Min(25L,left));
+            }while(time.ElapsedMilliseconds<timeoutMs);
             throw new TimeoutException("Queue admission busy.");
         }
         // Separate from admission: queue reads must not wait for a native RDP submission.
@@ -143,6 +151,22 @@ namespace SandboxLab {
         public void Admit(Ticket t) {
             if(Find(t.Id)!=null) throw new InvalidOperationException("Request ID already bound.");
             Write(t.Channel=="sandbox"?pending:history,t,false);
+        }
+        // Under the admission lock, durably consume the right to start the native CLI.
+        // A crash from here on is ambiguous. No receipt is NOT proof that a run is safe.
+        public void MarkRdpDispatch(Ticket t, int reserveMiB) {
+            var saved=ReadFrom(history,t.Id);
+            if(t.Channel!="rdp" || !t.Matches(saved) || t.Sequence!=saved.Sequence ||
+               saved.State!="reserved" || saved.ClaimedAt.HasValue || reserveMiB<0 ||
+               saved.OriginLogon!=t.OriginLogon || saved.QueuedAt!=t.QueuedAt)
+                throw new InvalidOperationException("RDP reservation changed or already consumed.");
+            saved.State="dispatching";
+            saved.ClaimedAt=DateTimeOffset.UtcNow;
+            saved.StartReserveMiB=reserveMiB;
+            Write(history,saved,true);
+            t.State=saved.State;
+            t.ClaimedAt=saved.ClaimedAt;
+            t.StartReserveMiB=reserveMiB;
         }
         public void SetHead(Ticket t,bool retire) {
             var head=Pending().FirstOrDefault();

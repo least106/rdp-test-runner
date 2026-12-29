@@ -1,0 +1,218 @@
+#requires -Version 7.6
+# Standalone offline crash tests. The lab entry and ledger run in a disposable
+# tree with no installed runner, real viewer, queue, process control or wsb.
+$ErrorActionPreference='Stop'
+if('SandboxLab.PrivateDisplay' -as [type]){throw 'Run Test-Recovery.ps1 in a fresh pwsh process.'}
+$checks=0
+function Check([bool]$Ok,[string]$Message){
+    if(!$Ok){throw $Message}
+    $script:checks++
+}
+function Refuse([scriptblock]$Action,[string]$Reason){
+    try{$null=& $Action}
+    catch{
+        if($_.Exception.Message -notlike "*$Reason*"){throw}
+        $script:checks++
+        return
+    }
+    throw "Expected rejection: $Reason"
+}
+
+function Test-RecordContention {
+    $root=[IO.Directory]::CreateDirectory("$temp\locked").FullName
+    $inputRoot=$root
+    $state=@{epochMs=[Environment]::TickCount64;inFlight=@{id='d'*32};results=@()}
+    $display=[pscustomobject]@{}
+    $display|Add-Member ScriptMethod Visible {return $true}
+    # Release the conflicting handle on the first retry, without a timer race.
+    function Start-Sleep($Milliseconds){$reader.Dispose()}
+    Save-LabCheckpoint
+    $reader=[IO.File]::OpenRead("$root\checkpoint.json")
+    $state.state='running'
+    try{Save-LabCheckpoint}finally{$reader.Dispose()}
+    Check ((Get-Content "$root\checkpoint.json" -Raw|ConvertFrom-Json).state -eq 'running') 'Checkpoint rename missed.'
+    $gate="$root\gate.txt"
+    [IO.File]::WriteAllText($gate,'pending')
+    $reader=[IO.File]::OpenRead($gate)
+    try{Write-LabSignal gate $state.inFlight.id}finally{$reader.Dispose()}
+    Check ($state.gateOpenRetries -eq 1 -and [IO.File]::ReadAllText($gate) -ceq $state.inFlight.id) 'Gate open retry.'
+    Refuse {Write-LabSignal gate $state.inFlight.id} 'No replay'
+    Refuse {Write-LabSignal gate ('b'*32)} 'intent'
+    [IO.File]::WriteAllText("$root\cancel",'')
+    Refuse {Write-LabSignal gate $state.inFlight.id} 'cancelled'
+}
+
+function Test-WatchAck {
+    $dir=[IO.Directory]::CreateDirectory("$temp\ack").FullName
+    $labKey=[guid]::NewGuid().ToString('N')
+    $type=Add-Type -Path "$PSScriptRoot\LabWatch.cs" -PassThru | Where-Object Name -eq LabWatch
+    $settled=$type.GetMethod('Settled',[Reflection.BindingFlags]'NonPublic,Static')
+    [IO.File]::WriteAllText("$dir\result.json",'{}')
+    Check ($settled.Invoke($null,@($dir,$labKey,$false))) 'Standalone lab must finish on result.'
+    Check (!$settled.Invoke($null,@($dir,$labKey,$true))) 'Queued lab lost wakeup after result.'
+    [IO.File]::WriteAllText("$dir\handoff.done",'0'*32)
+    Check (!$settled.Invoke($null,@($dir,$labKey,$true))) 'Wrong handoff ID.'
+    [IO.File]::WriteAllText("$dir\handoff.done",$labKey)
+    Check ($settled.Invoke($null,@($dir,$labKey,$true))) 'Missing handoff acknowledgement.'
+}
+
+. "$PSScriptRoot\Recovery.ps1"
+$temp=[IO.Directory]::CreateTempSubdirectory('sandbox-recovery-').FullName
+try{
+    Test-RecordContention
+    Test-WatchAck
+    $lab=[IO.Directory]::CreateDirectory("$temp\prototypes\sandbox").FullName
+    $queue=[IO.Directory]::CreateDirectory("$temp\prototypes\queue").FullName
+    foreach($name in 'Invoke-SandboxLab.ps1','Recovery.ps1'){
+        [IO.File]::Copy("$PSScriptRoot\$name","$lab\$name")
+    }
+    $entry="$lab\Invoke-SandboxLab.ps1"
+    [IO.File]::WriteAllText("$lab\Session.ps1",'')
+    [IO.File]::WriteAllText("$lab\PrivateDisplay.cs",@'
+namespace SandboxLab {
+    public class PrivateDisplay {
+        public static void RequireDefault() {}
+        public static object Reopen(string exe,System.Guid id,int pid,long creation,string name) {
+            return pid==23 ? new PrivateDisplay() : null;
+        }
+        public void CloseAfterStop() {}
+        public void Dispose() {}
+    }
+}
+'@)
+    [IO.File]::WriteAllText("$queue\Invoke-BackgroundTest.ps1",@'
+param($Action,$RequestId)
+if($Action -cne 'Resume'){throw 'Only Resume is allowed.'}
+$calls.resumes.Add($RequestId)
+'@)
+    [IO.File]::WriteAllText("$lab\Common.ps1",@'
+function Get-RdpExecutionIdentity {@{UserSid='test';Session=1}}
+function Get-IsolatedConsoleSessionId {1}
+function Get-RdpConfiguration {}
+function Resolve-RdpSuite {@{Snapshot='a'*64}}
+function Get-CimInstance {@{FreePhysicalMemory=8MB}}
+function Start-LabWatch {$state.watchPid=7;$calls.bound=$true}
+function Test-LabProcess($Name){$calls.busy -eq $Name}
+function Get-LabInputStamp {'stamp'}
+function Confirm-LabProof {}
+'@)
+    [IO.File]::WriteAllText("$lab\Sandbox.ps1",@'
+function Get-LabPackage {@{Version='offline';InstallLocation='offline'}}
+function Test-LabOwner($Instances,$Id){$Instances.Count -eq 1 -and $Instances[0].Id -ceq $Id.ToString('D')}
+function Confirm-LabReady {}
+function Get-LabInstances {
+    $calls.reads++
+    if($calls.appearAt -eq $calls.reads){return @{Id='foreign'}}
+    $calls.instances
+}
+function Initialize-LabRoot {
+    if(Test-Path -LiteralPath $root){throw 'Lab already exists.'}
+    [IO.Directory]::CreateDirectory($root).FullName
+}
+function Initialize-LabInput { @{} }
+function New-LabConfig {'offline'}
+function Wait-LabServerHandoff {$calls.guarded=$true}
+function Save-LabRelease {$calls.releases++}
+function Invoke-Wsb($Arguments) {
+    if($Arguments[0] -cne 'start' -or !$calls.claimed -or !$calls.guarded){throw 'Unexpected RPC.'}
+    if((Read-LabRecord requested).phase -ne 'creating' -or (Read-LabRecord checkpoint).phase -ne 'creating'){
+        throw 'No durable start intent.'
+    }
+    $calls.starts++
+    throw [TimeoutException]::new('Lost creation reply')
+}
+function Stop-LabInstance($Id,$Display,$Verify){
+    & $Verify
+    if(!(Read-LabRecord checkpoint).stopIssued){throw 'Stop without durable intent.'}
+    $calls.stops++
+    throw 'Lost stop reply.'
+}
+function Remove-LabInput {$calls.removals++}
+'@)
+    $calls=@{starts=0;stops=0;removals=0;reads=0;instances=@();resumes=[Collections.Generic.List[string]]::new()}
+    $caller=@{UserSid='test';Session=1}
+    $LabId=[guid]::NewGuid()
+    $key=$LabId.ToString('N')
+    $root="$temp\.deps\sandbox040\$key"
+    $argsRun=@{LabId=$LabId;Project='sample';Suite='test';Snapshot='a'*64;InstallRoot=$lab;QueueMember=$true}
+    $argsRecovery=@{LabId=$LabId;Recover=$true;InstallRoot=$lab}
+    Refuse {& $entry @argsRun} 'claim callback'
+    $argsRun.OnPrepared={
+        if(!$calls.bound -or (Read-LabRecord checkpoint).phase -ne 'preparing'){throw 'Early claim.'}
+        $calls.claimed=$true
+    }
+    Refuse {& $entry @argsRun} 'Start uncertain'
+    $state=Read-LabRecord checkpoint
+    Check ($state.state -ceq 'needsReview' -and $state.phase -ceq 'creating' -and $calls.starts -eq 1) 'No uncertain checkpoint.'
+    Refuse {& $entry @argsRecovery} 'Start not confirmed'
+    $calls.instances=@(@{Id=$LabId.ToString('D')})
+    Refuse {& $entry @argsRecovery -ConfirmNoInstance} 'still listed'
+    $calls.instances=@()
+    $calls.busy='wsb'
+    Refuse {& $entry @argsRecovery -ConfirmNoInstance} 'client or viewer'
+    $calls.busy='WindowsSandboxRemoteSession'
+    Refuse {& $entry @argsRecovery -ConfirmNoInstance} 'client or viewer'
+    $calls.busy=''
+    $calls.appearAt=$calls.reads+2
+    Refuse {& $entry @argsRecovery -ConfirmNoInstance} 'state changed'
+    Check (!(Test-Path "$root\result.json") -and !$calls.removals -and !$calls.resumes.Count) 'Unverified release.'
+
+    # Legacy unverified failure must not strand the FIFO or become success.
+    $old=Read-LabRecord checkpoint
+    $old.phase='finished'
+    $old.state='failed'
+    Write-LabRecord result $old
+    Refuse {& $entry @argsRecovery} 'Unverified previous'
+    $done=& $entry @argsRecovery -ConfirmNoInstance | ConvertFrom-Json
+    Check ($done.state -eq 'failed' -and $done.stopVerified -and $done.releaseEvidence -eq 'operatorConfirmedVacant' -and
+        (Test-Path "$root\unresolved.json") -and $calls.resumes[0] -ceq $key) 'Manual failed closure.'
+    $hash=(Get-FileHash "$root\result.json").Hash
+    $null=& $entry @argsRecovery
+    Check ($calls.resumes.Count -eq 2 -and $calls.resumes[1] -ceq $key -and
+        (Get-FileHash "$root\result.json").Hash -ceq $hash) 'Terminal read lost resume or rewrote result.'
+
+    # A lost stop acknowledgement (including older ledgers) permits reads only.
+    [IO.File]::Delete("$root\result.json")
+    $state.phase='closing'
+    $state.state='failed'
+    $calls.instances=@(@{Id=$LabId.ToString('D')})
+    Save-LabCheckpoint
+    Refuse {& $entry @argsRecovery} 'Previous stop'
+    $state.stopIssued=$false
+    $state.viewerPid=23
+    $state.guest=@{boot='c'*32}
+    Save-LabCheckpoint
+    Refuse {& $entry @argsRecovery} 'Lost stop reply'
+    Check ($calls.stops -eq 1 -and (Read-LabRecord checkpoint).stopIssued) 'No stop intent.'
+    Refuse {& $entry @argsRecovery} 'Previous stop'
+    $calls.instances=@()
+    $done=& $entry @argsRecovery | ConvertFrom-Json
+    Check ($done.stopVerified -and $calls.releases -eq 1 -and $calls.stops -eq 1 -and $calls.starts -eq 1) 'Lost stop replay.'
+
+    # Crash after writing requested but before creating intent.
+    [IO.File]::Delete("$root\result.json")
+    $state.phase='preparing'
+    $state.Remove('stagedMs')
+    Save-LabCheckpoint
+    $done=& $entry @argsRecovery | ConvertFrom-Json
+    Check ($done.state -ceq 'failed' -and $done.reason -like '*before sandbox creation*' -and
+        $calls.starts -eq 1 -and $calls.stops -eq 1) 'Interrupted preflight.'
+
+    # Legacy creation record without requested is reviewable only before any job.
+    [IO.File]::Delete("$root\result.json")
+    $state=Read-LabRecord requested
+    [IO.File]::Delete("$root\requested.json")
+    $state.inFlight=@{id=$state.jobs[0]}
+    Save-LabCheckpoint
+    Refuse {& $entry @argsRecovery -ConfirmNoInstance} 'Missing original'
+    $state.inFlight=$null
+    Save-LabCheckpoint
+    $done=& $entry @argsRecovery -ConfirmNoInstance | ConvertFrom-Json
+    Check ($done.stopVerified -and $done.state -eq 'failed' -and $calls.starts -eq 1 -and $calls.stops -eq 1) 'Legacy closure.'
+}finally{
+    if($temp -and (Split-Path $temp -Leaf) -like 'sandbox-recovery-*' -and
+        (Split-Path $temp -Parent) -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath())){
+        Remove-Item -LiteralPath $temp -Force -Recurse
+    }
+}
+"PASS: $checks offline recovery checks"

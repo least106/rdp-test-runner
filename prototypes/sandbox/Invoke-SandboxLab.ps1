@@ -12,11 +12,14 @@ param(
     [Parameter(ParameterSetName='Run')][switch]$Step,
     [Parameter(ParameterSetName='Run')][switch]$TraceQtShortcuts,
     [Parameter(ParameterSetName='Run')][switch]$QueueMember,
+    [Parameter(ParameterSetName='Run')][scriptblock]$OnPrepared,
     [Parameter(Mandatory,ParameterSetName='Recovery')][switch]$Recover,
+    [Parameter(ParameterSetName='Recovery')][switch]$ConfirmNoInstance,
     [Parameter(ParameterSetName='Run')][Parameter(Mandatory,ParameterSetName='Recovery')][guid]$LabId=[guid]::NewGuid(),
     [string]$InstallRoot="$env:LOCALAPPDATA\RdpTestRunner"
 )
 $ErrorActionPreference='Stop'
+if([bool]$QueueMember -ne [bool]$OnPrepared){throw 'A queued lab requires its original claim callback.'}
 . "$PSScriptRoot\Sandbox.ps1"
 . "$PSScriptRoot\Recovery.ps1"
 . "$InstallRoot\Common.ps1"
@@ -49,7 +52,7 @@ function Invoke-LabJobs {
             $state.state='running'
             $state.inFlight=@{id=$id;sentMs=Get-LabMs}
             Save-LabCheckpoint
-            [IO.File]::WriteAllText("$inputRoot\gate.txt",$id)
+            Write-LabSignal gate $id
         }
         $pending=$state.inFlight
         $start=Wait-LabFile "$id.started" ([math]::Max(0,20-[int](((Get-LabMs)-$pending.sentMs)/1000)))
@@ -100,12 +103,28 @@ function Open-LabDisplay {
     }while($true)
 }
 
+function Read-LabTerminal {
+    if(!(Test-Path -LiteralPath "$root\result.json")){return}
+    $record=Read-LabRecord result
+    if($record.phase -cne 'finished' -or $record.state -cnotin 'completed','failed','cancelled'){
+        throw 'Invalid terminal record.'
+    }
+    # Older builds could publish a failed result after losing the start reply.
+    # Such a result is not a release receipt, and must never advance the FIFO.
+    if($record.stagedMs -and ![object]::Equals($record.stopVerified,$true)){
+        if($ConfirmNoInstance -and $record.state -cne 'completed'){return}
+        throw 'Unverified previous sandbox release. Review the original ID before using -Recover -ConfirmNoInstance.'
+    }
+    $record
+}
+
 $base=[IO.Path]::GetFullPath("$PSScriptRoot\..\..\.deps\sandbox040")
 $root=Join-Path $base $LabId.ToString('N')
 if($Recover){
     foreach($dir in (Split-Path $base -Parent),$base,$root){Assert-LabDirectory $dir}
-    if(Test-Path -LiteralPath "$root\result.json"){
-        $done=Read-LabRecord result
+    $done=Read-LabTerminal
+    if($done){
+        Resume-LabQueue $done
         $done|ConvertTo-Json -Depth 10
         if($done.state -ne 'completed'){exit 1}
         return
@@ -139,30 +158,50 @@ try{
     catch [IO.IOException] {throw 'Another sandbox lab holds the lock. No action taken.'}
     if($Recover){
         # Repeat after taking the lock. A second client might have finished while Add-Type was running.
-        if(Test-Path -LiteralPath "$root\result.json"){
-            $done=Read-LabRecord result
+        $done=Read-LabTerminal
+        if($done){
+            $lock.Dispose()
+            $lock=$null
+            Resume-LabQueue $done
             $done|ConvertTo-Json -Depth 10
             if($done.state -ne 'completed'){exit 1}
             return
         }
         $state=Read-LabRecord checkpoint
         Confirm-LabProgress
-        if($state.version -ne $app.Version -or $state.phase -notin 'preparing','viewing','active','closing'){
-            throw 'Start was not fully confirmed. No automatic stop or restart.'
-        }
+        if($state.version -ne $app.Version){throw 'Sandbox version changed. No action taken.'}
         $state.recoveries++
-        $closing=$state.phase -eq 'closing'
-        $listed=@(Get-LabInstances)
-        if ($state.phase -eq 'preparing') {
+        if($ConfirmNoInstance){
+            Confirm-LabManualClose
+            if(Test-Path -LiteralPath "$root\result.json"){
+                $old=Read-LabRecord result
+                if($old.snapshot -cne $state.snapshot -or $old.started -cne $state.started -or
+                    ($old.jobs -join ',') -cne ($state.jobs -join ',')){throw 'Previous terminal record mismatch.'}
+                Write-LabRecord unresolved $old
+            }
+            $closing=$canFinalize=$true
+        }elseif ($state.phase -eq 'preparing') {
             # No create intent was ever committed.
             $canFinalize=$true
             throw 'Interrupted before sandbox creation.'
+        }elseif($state.phase -notin 'viewing','active','closing'){
+            throw 'Start not confirmed. No stop or restart. Review the original ID before using -Recover -ConfirmNoInstance.'
         }
+    }
+    if($Recover -and !$ConfirmNoInstance){
+        $closing=$state.phase -eq 'closing'
+        $listed=@(Get-LabInstances)
         if ($listed.Count -and !(Test-LabOwner $listed $LabId)) {throw 'Foreign sandbox. Left it untouched.'}
+        if($closing -and $listed.Count -and ![object]::Equals($state.stopIssued,$false)){
+            throw 'Previous stop may still be in flight. Will not send it again. Check the original ID.'
+        }
         $display=Open-LabDisplay
         if (!$listed.Count) {
+            Start-Sleep -Milliseconds 500
+            if(@(Get-LabInstances).Count -or (Test-LabProcess wsb)){throw 'Sandbox release uncertain. No action taken.'}
             if($display){$display.CloseAfterStop()}
             $state.stopVerified=$true
+            Save-LabRelease
             $canFinalize=$true
             if(!$closing){throw 'Sandbox disappeared. No automatic replay.'}
         }else{
@@ -185,13 +224,14 @@ try{
                 Save-LabCheckpoint
             }
         }
-    }else{
+    }elseif(!$Recover){
         if(@(Get-LabInstances).Count){throw 'Sandbox occupied. No action taken.'}
         if ((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory -lt ($MemoryMiB+1536)*1024) {
             throw 'Insufficient free memory for the requested sandbox and host reserve.'
         }
         Save-LabCheckpoint
         Start-LabWatch
+        if($QueueMember){& $OnPrepared}
         $null=[IO.Directory]::CreateDirectory($inputRoot)
         $null=[IO.Directory]::CreateDirectory($outputRoot)
         $state.runtime=Initialize-LabInput $bound $state.jobs $inputRoot $VcRuntime -Step:$Step -TraceQtShortcuts:$TraceQtShortcuts
@@ -199,15 +239,33 @@ try{
         [IO.File]::WriteAllText("$inputRoot\challenge.txt",'pending')
         $state.stamp=Get-LabInputStamp
         $xml=New-LabConfig $inputRoot $outputRoot $MemoryMiB
+        Wait-LabServerHandoff
         if(@(Get-LabInstances).Count){throw 'Another sandbox is now in use.'}
         $state.state='starting'
         $state.phase='creating'
-        $state.stagedMs=Get-LabMs
-        Save-LabCheckpoint
-        Write-LabRecord requested $state
-        $created=Invoke-Wsb @('start','--id',$LabId.ToString('D'),'--config',$xml)
-        if(!(Test-LabOwner @($created) $LabId)){throw 'Start did not confirm the requested ID. Check wsb list.'}
-        $owned=$true
+        $state.stagedMs=[math]::Max(1L,(Get-LabMs))
+        # Creating is the commit point. Even a crash between these two writes
+        # leaves a preparing checkpoint, which is provably before any RPC.
+        try {
+            Write-LabRecord requested $state
+            Save-LabCheckpoint
+        }catch{
+            $state.Remove('stagedMs')
+            throw
+        }
+        # An RPC timeout is not a negative acknowledgement. Keep the original
+        # checkpoint and its staged files; never turn it into a released ticket.
+        $canFinalize=$false
+        try {
+            $created=Invoke-Wsb @('start','--id',$LabId.ToString('D'),'--config',$xml)
+            if(!(Test-LabOwner @($created) $LabId)){throw 'Start did not confirm the requested ID.'}
+        }catch{
+            $state.state='needsReview'
+            $state.reason=$_.Exception.GetBaseException().Message
+            Save-LabCheckpoint
+            throw "Start uncertain for $($state.lab). Review before using -Recover -ConfirmNoInstance. $($state.reason)"
+        }
+        $owned=$canFinalize=$true
         if(!(Test-LabOwner @(Get-LabInstances) $LabId)){throw 'Sandbox not uniquely identifiable.'}
         $state.createdMs=Get-LabMs
         $display=[SandboxLab.PrivateDisplay]::new($viewer,$LabId)
@@ -244,13 +302,19 @@ try{
                 if(!$closing){
                     $state.beforeStopMs=Get-LabMs
                     $state.phase='closing'
+                    $state.stopIssued=$false
                     Save-LabCheckpoint
                 }
                 Stop-LabInstance $LabId $display -Verify {
                     if($state.guest){Confirm-LabProof}
                     elseif(!$display -or $display.Exited){throw 'Startup identity uncertain. No stop issued.'}
+                    # Commit before the stop RPC. A lost reply may only be
+                    # reconciled by observation, never by another stop.
+                    $state.stopIssued=$true
+                    Save-LabCheckpoint
                 }
                 $state.stopVerified=$true
+                Save-LabRelease
             }
             if ($state.stopVerified -or !$state.stagedMs) {
                 try {Remove-LabInput $base $LabId; $state.inputRemoved=$true}
@@ -268,8 +332,6 @@ try{
 }
 # Only a recovered queued lab may wake its original FIFO, after releasing the instance lock.
 # The pump verifies both the original claim and the terminal record before advancing.
-if($Recover -and [object]::Equals($state.queueMember,$true)){
-    $null=& "$PSScriptRoot\..\queue\Invoke-BackgroundTest.ps1" -Action Resume -RequestId $state.lab
-}
+if($Recover){Resume-LabQueue $state}
 $state|ConvertTo-Json -Depth 10
 if($state.state -ne 'completed'){exit 1}

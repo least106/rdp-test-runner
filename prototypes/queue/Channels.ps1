@@ -4,6 +4,7 @@ $InstallRoot="$env:LOCALAPPDATA\RdpTestRunner"
 $shell="$env:ProgramFiles\PowerShell\7\pwsh.exe"
 . "$InstallRoot\Common.ps1"
 . "$InstallRoot\Session.ps1"
+. "$InstallRoot\AutoDesktop.ps1"
 . "$InstallRoot\Queue.ps1"
 . "$PSScriptRoot\RdpLane.ps1"
 . "$PSScriptRoot\Routing.ps1"
@@ -22,8 +23,13 @@ $store=[SandboxLab.LaneStore]::new($labBase,$identity.UserSid)
 $config=Get-RdpConfiguration
 
 function Get-TicketIntent($Ticket) {
+    $format='channels-v2'
+    if($Ticket.TraceQtShortcuts){
+        if($Ticket.Requested -cne 'sandbox' -or $Ticket.Channel -cne 'sandbox'){throw 'Invalid guest diagnostic request.'}
+        $format='channels-v2-guest-trace'
+    }
     if($Ticket.Requested){
-        return Get-RdpIntent @('channels-v2',$Ticket.Requested,$Ticket.Channel,$Ticket.Project,$Ticket.Suite,
+        return Get-RdpIntent @($format,$Ticket.Requested,$Ticket.Channel,$Ticket.Project,$Ticket.Suite,
             $Ticket.Snapshot,$Ticket.SessionId,$Ticket.Repeat,$Ticket.VcRuntime,$Ticket.Origin,$Ticket.Portable,
             $Ticket.RequiresHost,$Ticket.Network,$Ticket.Load,$Ticket.PeakMiB,$Ticket.EffectiveLoad)
     }
@@ -70,6 +76,7 @@ function Get-SandboxTicketView($Ticket,$Position) {
         project=$Ticket.Project;suite=$Ticket.Suite;snapshot=$Ticket.Snapshot;repeat=$Ticket.Repeat
         queuedAt=$Ticket.QueuedAt;sequence=$Ticket.Sequence;reason=$Ticket.Reason}
     if($Ticket.ClaimedAt){$view.claimedAt=$Ticket.ClaimedAt}
+    if($Ticket.TraceQtShortcuts){$view.traceQtShortcuts=$true}
     if($Ticket.Requested){$view.routing=Get-RouteView $Ticket}
     if($Ticket.State -in 'completed','failed','cancelled'){
         $view.result="$labBase\$($Ticket.Id)\result.json"
@@ -77,8 +84,14 @@ function Get-SandboxTicketView($Ticket,$Position) {
     }
     [pscustomobject]$view
 }
-function Read-ChannelStatus([string]$Id) {
-    $gate=$store.Admission()
+function Read-ChannelStatus([string]$Id,[int]$TimeoutMs=0) {
+    if($TimeoutMs){
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        try{$gate=$store.Admission([Math]::Min(5000,$TimeoutMs))}
+        catch [TimeoutException]{
+            return [pscustomobject]@{id=$Id;state='waiting';reason='admissionBusy';queryTimedOut=$true}
+        }
+    }else{$gate=$store.Admission()}
     try{
         $ticket=$store.Find($Id)
         Assert-Ticket $ticket
@@ -87,24 +100,30 @@ function Read-ChannelStatus([string]$Id) {
             return Get-SandboxTicketView $ticket $position
         }
     }finally{$gate.Dispose()}
-    $reply=Read-RdpDispatch $ticket
+    if($TimeoutMs){$TimeoutMs=[int][Math]::Max(1L,$TimeoutMs-$clock.ElapsedMilliseconds)}
+    $reply=Read-RdpDispatch $ticket -TimeoutMs $TimeoutMs
     if($ticket.Requested){$reply|Add-Member NoteProperty routing (Get-RouteView $ticket) -Force}
     $reply
 }
-function Find-BoundReply($Ticket) {
+function Find-BoundReply($Ticket,[switch]$PlanOnly) {
     $gate=$store.Admission()
     try{$known=$store.Find($Ticket.Id)}finally{$gate.Dispose()}
     if(!$known){return}
     if(!(Test-SameRequest $Ticket $known)){throw 'ID already bound to another channel or test plan.'}
+    if($PlanOnly){
+        Assert-Ticket $known
+        return [pscustomobject]@{id=$known.Id;state='bound';channel=$known.Channel;routing=Get-RouteView $known
+            nextAction='Use Status with the original ID to read the current receipt.'}
+    }
     Read-ChannelStatus $Ticket.Id
 }
 function Submit-ChannelRequest($Ticket,[switch]$PlanOnly,[ValidateRange(0,600)][int]$BudgetWaitSeconds=0) {
     # Resolve retries before polling capacity, inspecting manifests or touching single-use decisions.
-    $existing=Find-BoundReply $Ticket
+    $existing=Find-BoundReply $Ticket -PlanOnly:$PlanOnly
     if($existing){return $existing}
-    $plan=Resolve-ChannelPlan $Ticket
+    $plan=Resolve-ChannelPlan $Ticket -PreviewOnly:$PlanOnly
     if($PlanOnly -or $plan.state -eq 'blocked'){
-        $existing=Find-BoundReply $Ticket
+        $existing=Find-BoundReply $Ticket -PlanOnly:$PlanOnly
         if($existing){return $existing}
         return $plan
     }
@@ -153,6 +172,11 @@ function Submit-ChannelRequest($Ticket,[switch]$PlanOnly,[ValidateRange(0,600)][
                 Start-Sleep -Milliseconds ([math]::Min(3000L,$left))
             }
         }
+        if($Ticket.Channel -ceq 'rdp' -and !$Ticket.SessionId){
+            # A numeric session ID can be recycled across logins. Failure to
+            # obtain a stamp disables later adoption of this reservation.
+            try{$Ticket.OriginLogon=Get-RdpLogonTime $Ticket.Origin}catch{$Ticket.OriginLogon=0}
+        }
         $gate=$store.Admission()
         try{
             $known=$store.Find($Ticket.Id)
@@ -162,13 +186,13 @@ function Submit-ChannelRequest($Ticket,[switch]$PlanOnly,[ValidateRange(0,600)][
                 Assert-AvailableId $Ticket
                 $Ticket.QueuedAt=[datetimeoffset]::UtcNow
                 $Ticket.Sequence=[RdpTest.QueueStore]::NextSequence($Ticket.QueuedAt, [long]($store.Pending()|Select-Object -Last 1).Sequence)
-                $Ticket.State='queued'
+                $Ticket.State=if($Ticket.Channel -eq 'rdp'){'reserved'}else{'queued'}
                 $store.Admit($Ticket)
                 if($Ticket.Channel -eq 'sandbox'){Start-QueuePump}
             }
         }finally{$gate.Dispose()}
         if(!$known -and $Ticket.Channel -eq 'rdp'){
-            $reply=Read-RdpDispatch $Ticket -Submit
+            $reply=Read-RdpDispatch $Ticket -Submit -RequiredMiB $plan.budget.requiredMiB
             $reply|Add-Member NoteProperty routing (Get-RouteView $Ticket) -Force
         }else{$reply=Read-ChannelStatus $Ticket.Id}
         $reply|Add-Member NoteProperty budget $plan.budget -Force

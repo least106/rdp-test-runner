@@ -1,6 +1,10 @@
 #requires -Version 7.6
 # Adapter for the installed runner. Only that runner owns RDP tickets and permissions.
-function Invoke-RdpLaneCli([string[]]$Tokens) {
+function Invoke-RdpLaneCli([string[]]$Tokens,[int]$TimeoutMs=0) {
+    if($TimeoutMs -le 0){
+        $TimeoutMs=if($Tokens[0] -in 'run','submitexternal'){120000}
+            elseif($Tokens[0] -in 'queue','status'){15000}else{60000}
+    }
     $info=[Diagnostics.ProcessStartInfo]::new($shell)
     $info.UseShellExecute=$false
     $info.CreateNoWindow=$true
@@ -9,11 +13,18 @@ function Invoke-RdpLaneCli([string[]]$Tokens) {
     foreach($token in @('-NoProfile','-NonInteractive','-File',"$InstallRoot\rdp-test.ps1")+$Tokens){
         $info.ArgumentList.Add($token)
     }
+    $clock=[Diagnostics.Stopwatch]::StartNew()
     $child=[Diagnostics.Process]::Start($info)
     try {
         $out=$child.StandardOutput.ReadToEndAsync()
         $err=$child.StandardError.ReadToEndAsync()
-        $child.WaitForExit()
+        # A descendant can keep the output pipe open after the CLI exits. Bound both
+        # waits on the same clock. Never kill a submitted process or its descendants.
+        if(!$child.WaitForExit([int][Math]::Max(0L,$TimeoutMs-$clock.ElapsedMilliseconds)) -or
+           ![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($out,$err),
+                [int][Math]::Max(0L,$TimeoutMs-$clock.ElapsedMilliseconds))){
+            throw [TimeoutException]::new("RDP $($Tokens[0]) exceeded ${TimeoutMs}ms.")
+        }
         if([string]::IsNullOrWhiteSpace($out.Result)){
             throw "RDP $($Tokens[0]) failed ($($child.ExitCode)). $($err.Result.Trim())"
         }
@@ -87,38 +98,136 @@ function Read-RdpLaneReply($Request,$Reply) {
     $Reply
 }
 
-function Submit-RdpLaneRequest($Request) {
+function Submit-RdpLaneRequest($Request,[int]$RequiredMiB) {
     $null=Assert-RdpLaneRequest $Request
     if($Request.sessionId -gt 0){
-        $reply=Invoke-RdpLaneCli @('submitexternal','--project',$Request.project,'--suite',$Request.suite,
+        $tokens=@('submitexternal','--project',$Request.project,'--suite',$Request.suite,
             '--session',[string]$Request.sessionId,'--snapshot',$Request.snapshot,'--request-id',$Request.id)
     }else{
         $manifest=Get-RdpLaneManifest $Request
-        $reply=Invoke-RdpLaneCli @('run','--project',$manifest,'--suite',$Request.suite,'--approval','auto',
+        $tokens=@('run','--project',$manifest,'--suite',$Request.suite,'--approval','auto',
             '--desktop','managed','--request-id',$Request.id,'--wait','0')
     }
-    Read-RdpLaneReply $Request $reply
+    $reserve=0
+    if($Request.EffectiveLoad -and (Get-Command Test-RdpStartCapacity -CommandType Function -ErrorAction SilentlyContinue)){
+        # Preserve the admitted peer allowance through native queueing.
+        $reserve=$RequiredMiB
+        if($reserve -lt 2561){throw 'Missing dispatch reserve.'}
+        $tokens+=@('--start-reserve-mib',[string]$reserve)
+    }
+    $gate=$store.Admission()
+    try{
+        Assert-AvailableId $Request
+        $store.MarkRdpDispatch($Request,$reserve)
+    }finally{$gate.Dispose()}
+    Read-RdpLaneReply $Request (Invoke-RdpLaneCli $tokens)
 }
 
-function Get-RdpLaneStatus($Request) {
+function Get-RdpLaneStatus($Request,[int]$TimeoutMs=0) {
     Assert-RdpLaneBinding $Request
-    Read-RdpLaneReply $Request (Invoke-RdpLaneCli @('status',$Request.id))
+    Read-RdpLaneReply $Request (Invoke-RdpLaneCli @('status',$Request.id) -TimeoutMs $TimeoutMs)
+}
+
+function Read-RdpReservation($Ticket,[string]$Reason='submissionInterrupted',[int]$TimeoutMs=0) {
+    # Only the caller owning the start lock can claim an unconsumed reservation.
+    $gate=if($TimeoutMs){$store.Admission([Math]::Min(5000,$TimeoutMs))}else{$store.Admission()}
+    try{$saved=$store.Find($Ticket.Id)}finally{$gate.Dispose()}
+    if(!$Ticket.Matches($saved) -or $saved.Sequence -ne $Ticket.Sequence){throw 'RDP binding changed.'}
+    if($saved.State -cne 'reserved' -or $saved.ClaimedAt){return}
+    Assert-AvailableId $saved
+    $managed=$saved.SessionId -eq 0
+    $canResume=$false
+    if($managed){
+        $age=[datetimeoffset]::UtcNow-$saved.QueuedAt
+        $logon=try{Get-RdpLogonTime $identity.Session}catch{0}
+        if($age -lt [timespan]::Zero -or $age -ge [RdpTest.QueueStore]::Timeout){$Reason='reservationExpired'}
+        elseif($saved.Origin -ne $identity.Session -or $saved.OriginLogon -le 0 -or
+            $saved.OriginLogon -ne $logon){$Reason='originLogonChanged'}
+        else{$canResume=$true}
+    }
+    [pscustomobject]@{id=$saved.Id;channel='rdp';state='notSubmitted';dispatched=$false;admitted=$false
+        reason=$Reason;canResubmit=$false;canResume=$canResume
+        nextAction=if($canResume){'Resume the original ID to complete admission.'}
+            elseif($managed){'Review the project and submit a new request if still needed.'}
+            else{'Obtain a fresh external decision with a new ID.'}}
 }
 
 # A bound request can outlive a caller that never received the native submit reply.
-# Query only by the original ID. A missing or ambiguous receipt never authorizes a replay.
-function Read-RdpDispatch($Ticket,[switch]$Submit) {
+# Only a durable, unconsumed reservation proves that submission never began.
+function Read-RdpDispatch($Ticket,[switch]$Submit,[int]$TimeoutMs=0,[int]$RequiredMiB=0) {
     try {
-        $answer=if($Submit){Submit-RdpLaneRequest $Ticket}else{Get-RdpLaneStatus $Ticket}
+        if(!$Submit -and $Ticket.State -ceq 'reserved'){
+            $start=$store.TryStart()
+            if(!$start){return [pscustomobject]@{id=$Ticket.Id;channel='rdp';state='preparing';canResubmit=$false}}
+            try{$reservation=Read-RdpReservation $Ticket -TimeoutMs $TimeoutMs}finally{$start.Dispose()}
+            if($reservation){return $reservation}
+        }
+        if($Submit){
+            try{$answer=Submit-RdpLaneRequest $Ticket -RequiredMiB $RequiredMiB}
+            catch{
+                if($Ticket.State -ceq 'reserved'){
+                    $reservation=Read-RdpReservation $Ticket $_.Exception.GetBaseException().Message
+                    if($reservation){return $reservation}
+                }
+                throw
+            }
+        }else{$answer=Get-RdpLaneStatus $Ticket -TimeoutMs $TimeoutMs}
         if($answer.state -eq 'unknown'){throw 'No authoritative RDP receipt for this request.'}
         $answer|Add-Member NoteProperty channel 'rdp' -Force
         $answer
     } catch {
-        [pscustomobject]@{id=$Ticket.Id;channel='rdp';state='dispatchUnknown';canResubmit=$false
+        $expired=!$Submit -and $_.Exception.GetBaseException() -is [TimeoutException]
+        [pscustomobject]@{id=$Ticket.Id;channel='rdp';state=$(if($expired){'waiting'}else{'dispatchUnknown'});canResubmit=$false
+            queryTimedOut=$expired
             reason=$_.Exception.GetBaseException().Message;nextAction='Check Status by original ID. Do not resubmit.'}
     }
 }
 
 function Get-RdpLaneQueue {
     Invoke-RdpLaneCli @('queue')
+}
+
+function Resume-RdpLaneCoordinator($Ticket,$Status) {
+    # Never call run to recover a queued job. Recheck the original native turn while
+    # holding its lifecycle gate so retirement cannot turn a retry into a new run.
+    $check=Assert-RdpLaneRequest $Ticket
+    $inbox=Join-Path $config.stateRoot "inbox\$($identity.UserSid)"
+    $gate=Enter-RdpLifecycle -Milliseconds 5000
+    try{
+        $turns=@(Get-RdpTurns $config $identity $inbox)
+        $current=@($turns | Where-Object id -CEQ $Ticket.Id)
+        if(!$current.Count -or !$current[0].queueTicket.RecoveryPending){return}
+        $turn=$current[0]
+        $run=$turn.request
+        if($current.Count -ne 1 -or $turn.sequence -ne $Status.sequence -or $turn.kind -cne 'run' -or
+           $turn.originSessionId -ne $identity.Session -or $turn.submitterSid -cne $identity.UserSid -or
+           $run.project -cne $Ticket.Project -or $run.suite -cne $Ticket.Suite -or $run.snapshot -cne $Ticket.Snapshot -or
+           $run.approvalId -cne $check.autoApproval.grantId -or $run.allowCurrent -or
+           [int]$run.startReserveMiB -ne $Ticket.StartReserveMiB -or @($run.overrides.psobject.Properties).Count -or
+           !(Test-RdpRecovery $turn $identity $config $inbox)){throw 'Cannot verify the original managed RDP turn.'}
+        $null=Resume-RdpCoordinator $config $identity $inbox $turns -Id $Ticket.Id
+    }finally{Exit-RdpLifecycle $gate}
+}
+
+function Resume-RdpLane($Ticket) {
+    $status=Read-RdpDispatch $Ticket
+    if($Ticket.SessionId){return $status}
+    $new=$status.state -ceq 'notSubmitted' -and $status.canResume -and $Ticket.State -ceq 'reserved'
+    if(!$new -and !($status.state -ceq 'queued' -and $status.mode -ceq 'run' -and
+        [object]::Equals($status.recoveryPending,$true) -and [object]::Equals($status.dispatched,$false) -and
+        $status.project -ceq $Ticket.Project -and $status.suite -ceq $Ticket.Suite -and
+        $status.snapshot -ceq $Ticket.Snapshot -and $status.sequence -gt 0)){return $status}
+
+    $start=$store.TryStart()
+    if(!$start){$status|Add-Member NoteProperty resumeDeferred 'startBusy';return $status}
+    try{
+        $budget=Get-LaneBudget $Ticket (Get-HostSample) (Get-SandboxPeer (Get-SandboxHead))
+        if(!$budget.allowed){$status|Add-Member NoteProperty resumeDeferred $budget.reason;return $status}
+        if($new){
+            $reservation=Read-RdpReservation $Ticket
+            if($reservation.canResume){return Read-RdpDispatch $Ticket -Submit -RequiredMiB $budget.requiredMiB}
+            if($reservation){return $reservation}
+        }else{Resume-RdpLaneCoordinator $Ticket $status}
+    }finally{$start.Dispose()}
+    Read-ChannelStatus $Ticket.Id
 }
