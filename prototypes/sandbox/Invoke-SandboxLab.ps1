@@ -14,6 +14,7 @@ param(
     [Parameter(ParameterSetName='Run')][switch]$QueueMember,
     [Parameter(ParameterSetName='Run')][ValidatePattern('\A[a-f0-9]{32}\z')][string]$SandboxApproval,
     [Parameter(ParameterSetName='Run')][scriptblock]$OnPrepared,
+    [Parameter(ParameterSetName='Run')][scriptblock]$BeforeCreate,
     [Parameter(Mandatory,ParameterSetName='Recovery')][switch]$Recover,
     [Parameter(ParameterSetName='Recovery')][switch]$ConfirmNoInstance,
     [Parameter(ParameterSetName='Run')][Parameter(Mandatory,ParameterSetName='Recovery')][guid]$LabId=[guid]::NewGuid(),
@@ -21,6 +22,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 if([bool]$QueueMember -ne [bool]$OnPrepared){throw 'A queued lab requires its original claim callback.'}
+if([bool]$QueueMember -ne [bool]$BeforeCreate){throw 'A queued lab requires a final capacity check.'}
 . "$PSScriptRoot\Sandbox.ps1"
 . "$PSScriptRoot\Recovery.ps1"
 . "$InstallRoot\Common.ps1"
@@ -147,10 +149,12 @@ $viewer="$($app.InstallLocation)\WindowsSandboxRemoteSession.exe"
 Add-Type -Path "$PSScriptRoot\PrivateDisplay.cs"
 [SandboxLab.PrivateDisplay]::RequireDefault()
 if(!$Recover){
+    $controller=[Diagnostics.Process]::GetCurrentProcess()
+    try{$createdAt=$controller.StartTime.ToUniversalTime().ToFileTimeUtc()}finally{$controller.Dispose()}
     $state=[ordered]@{schema=1;lab=$LabId.ToString('N');backend='sandbox';version=$app.Version;project=$Project;suite=$Suite
         logon=$logon;sandboxApproval=$SandboxApproval;vcRuntime=[string]$VcRuntime
         ownerSid=$caller.UserSid;console=$caller.Session;snapshot=$Snapshot;waitForStart=[bool]$WaitForStart;step=[bool]$Step;traceQtShortcuts=[bool]$TraceQtShortcuts
-        queueMember=[bool]$QueueMember;controllerPid=$PID;controllerCreated=[Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().ToFileTimeUtc()
+        queueMember=[bool]$QueueMember;controllerPid=$PID;controllerCreated=$createdAt
         started=[datetime]::UtcNow.ToString('o');epochMs=[Environment]::TickCount64;memoryMiB=$MemoryMiB
         state='preflight';phase='preparing';jobs=@(1..$Repeat|ForEach-Object{[guid]::NewGuid().ToString('N')})
         desktopChecks=0;proofs=0;recoveries=0;results=@();stopVerified=$false}
@@ -261,7 +265,7 @@ try{
         $state.stamp=Get-LabInputStamp
         $xml=New-LabConfig $inputRoot $outputRoot $MemoryMiB
         Wait-LabServerHandoff
-        Confirm-LabStartSlot
+        Confirm-LabStartSlot -CheckBudget $BeforeCreate
         Assert-LabApproval $state $bound $caller.UserSid
         # The final list RPC and the approval read can both block. Honor a
         # cancellation received there before committing any creation intent.

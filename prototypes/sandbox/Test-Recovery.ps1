@@ -157,6 +157,11 @@ function Remove-LabInput {$calls.removals++}
         if(!$calls.bound -or (Read-LabRecord checkpoint).phase -ne 'preparing'){throw 'Early claim.'}
         $calls.claimed=$true
     }
+    Refuse {& $entry @argsRun} 'final capacity check'
+    $argsRun.BeforeCreate={
+        if(!$calls.claimed){throw 'Rechecked capacity without a claim.'}
+        if($calls.block){return 'commitMemory'}
+    }
     Refuse {& $entry @argsRun} 'Start uncertain'
     $state=Read-LabRecord checkpoint
     Check ($state.state -ceq 'needsReview' -and $state.phase -ceq 'creating' -and $calls.starts -eq 1) 'No uncertain checkpoint.'
@@ -285,17 +290,19 @@ function Remove-LabInput {$calls.removals++}
         $calls.starts -eq $before -and !(Test-Path "$root\requested.json") -and !(Test-Path "$base\owner.json")) 'Late cancellation still issued a start.'
     function Start-Sleep($Seconds){
         $calls.seconds+=$Seconds
+        $state.epochMs-=1000*$Seconds
         if($calls.cancelDuringWait){[IO.File]::WriteAllText("$root\cancel",'')}
     }
-    foreach($fault in 'before','memory','outage','cancel','deadline'){
+    foreach($fault in 'before','memory','outage','cancel','deadline','budget','budgetCancel'){
         $argsRun.LabId=[guid]::NewGuid()
         $root=Join-Path $base $argsRun.LabId.ToString('N')
         $calls.claimed=$false
         $calls.seconds=0
         $calls.timeout=$fault -eq 'deadline'
         $calls.noMemory=$fault -eq 'memory'
-        $calls.cancelDuringWait=$fault -eq 'cancel'
-        $calls.faultAt=$calls.reads+2
+        $calls.cancelDuringWait=$fault -in 'cancel','budgetCancel'
+        $calls.block=$fault -in 'budget','budgetCancel'
+        $calls.faultAt=if($calls.block){0}else{$calls.reads+2}
         if($fault -eq 'before'){
             $calls.faultAt--
             Refuse {& $entry @argsRun} 'inventory unavailable'
@@ -308,8 +315,9 @@ function Remove-LabInput {$calls.removals++}
         switch($fault){
             memory {Check (!$calls.claimed -and $done.reason -eq 'No memory sample.') 'Memory check did not precede claim.'}
             outage {Check ($done.state -eq 'failed' -and $done.reason -eq 'sandboxServiceUnavailable' -and
-                $calls.claimed -and $calls.seconds -eq 14) 'Unbounded retry or false cancellation.'}
-            cancel {Check ($done.state -eq 'cancelled' -and $calls.seconds -eq 1) 'Ignored cancellation in backoff.'}
+                $calls.claimed -and $calls.seconds -eq 60) 'Unbounded retry or false cancellation.'}
+            budget {Check ($done.state -eq 'failed' -and $done.reason -eq 'commitMemory' -and $calls.seconds -eq 60) 'Budget exhaustion lost its cause or deadline.'}
+            {$_ -in 'cancel','budgetCancel'} {Check ($done.state -eq 'cancelled' -and $calls.seconds -eq 1) 'Ignored cancellation in backoff.'}
             deadline {Check ($done.reason -eq 'sandboxServiceUnavailable' -and !$calls.seconds) 'Ignored list deadline.'}
         }
     }

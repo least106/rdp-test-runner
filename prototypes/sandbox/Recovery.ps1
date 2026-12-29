@@ -136,36 +136,52 @@ function Save-LabCheckpoint { Write-LabRecord checkpoint $state }
 
 # Only the list operation is retryable. Before a queued claim the pump
 # still owns the wait. Afterwards this controller must retain the claim.
-function Confirm-LabStartSlot([switch]$BeforeClaim) {
+function Confirm-LabStartSlot([switch]$BeforeClaim,[scriptblock]$CheckBudget) {
     $deadline=[math]::Min(420000L,(Get-LabMs)+60000L)
-    for($attempt=0;;$attempt++){
+    $delay=2
+    $reason='sandboxServiceUnavailable'
+    while($true){
         if(!$BeforeClaim -and [IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
-        if((Get-LabMs) -ge $deadline){throw 'sandboxServiceUnavailable'}
-        try{$busy=@(Get-LabInstances).Count -gt 0}
+        if((Get-LabMs) -ge $deadline){throw $reason}
+        $available=$false
+        try{
+            $busy=@(Get-LabInstances).Count -gt 0
+            $available=$true
+        }
         catch{
             if($BeforeClaim){
                 $failure=[InvalidOperationException]::new('Sandbox inventory unavailable before claim.')
                 $failure.Data['sandboxWait']='sandboxServiceUnavailable'
                 throw $failure
             }
-            if([IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
-            if($attempt -ge 3){throw 'sandboxServiceUnavailable'}
-            $state.listRetries=$attempt+1
-            for($left=2 -shl $attempt;$left -gt 0;$left--){
-                if((Get-LabMs) -ge $deadline){throw 'sandboxServiceUnavailable'}
-                Start-Sleep -Seconds 1
-                if([IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
-            }
-            continue
         }
         if(!$BeforeClaim -and [IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
         if((Get-LabMs) -ge $deadline){throw 'sandboxServiceUnavailable'}
-        if($busy){
+        if($available -and $busy){
             $failure=[InvalidOperationException]::new('sandboxOccupied')
             if($BeforeClaim){$failure.Data['sandboxWait']='sandboxOccupied'}
             throw $failure
         }
-        return
+        if($available){
+            if(!$CheckBudget){return}
+            # Staging and the list RPC may outlive the original sample.
+            # Recheck both lanes, then release the start gate before sleeping.
+            $reason=& $CheckBudget
+            if([IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
+            if((Get-LabMs) -ge $deadline){throw 'sandboxPreparationTimeout'}
+            if(!$reason){return}
+            $state.lastBudgetBlock=$reason
+        }else{
+            $reason='sandboxServiceUnavailable'
+            if(!$CheckBudget -and $delay -gt 8){throw $reason}
+            $state.listRetries=1+[int]$state.listRetries
+        }
+        for($left=$delay;$left -gt 0;$left--){
+            if((Get-LabMs) -ge $deadline){throw $reason}
+            Start-Sleep -Seconds 1
+            if([IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
+        }
+        $delay=[math]::Min(20,$delay*2)
     }
 }
 
@@ -271,7 +287,6 @@ function Confirm-LabManualClose {
 }
 
 function Start-LabWatch {
-    $current=[Diagnostics.Process]::GetCurrentProcess()
     $exe="$root\LabWatch.exe"
     $compiler="$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
     $messages=& $compiler /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ /codepage:65001 "/out:$exe" "$PSScriptRoot\LabWatch.cs"
@@ -281,7 +296,7 @@ function Start-LabWatch {
     $p.CreateNoWindow=$true
     $p.WorkingDirectory=$root
     $mode=if($state.queueMember){'queue'}else{'lab'}
-    foreach ($arg in $current.Id,$current.StartTime.ToUniversalTime().ToFileTimeUtc(),"$PSScriptRoot\Invoke-SandboxLab.ps1",$state.lab,$mode) {
+    foreach ($arg in $state.controllerPid,$state.controllerCreated,"$PSScriptRoot\Invoke-SandboxLab.ps1",$state.lab,$mode) {
         $p.ArgumentList.Add([string]$arg)
     }
     $watch=[Diagnostics.Process]::Start($p)

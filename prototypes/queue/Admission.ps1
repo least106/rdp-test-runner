@@ -27,12 +27,16 @@ function Get-SandboxHead {
 function Get-RdpPeer($Native) {
     # Only a matching light request from this entry qualifies for concurrency.
     if($Native.handoffBlocked -or $Native.paused){return 'active'}
-    if($Native.count -eq 0){return 'idle'}
+    if($Native.count -isnot [int] -and $Native.count -isnot [long]){return 'unknown'}
+    if($Native.count -eq 0 -and !$Native.items){return 'idle'}
+    if($Native.count -lt 1 -or !$Native.items){return 'unknown'}
     $item=$Native.items[0]
     if(!$item.id -or ![RdpTest.QueueStore]::ValidId($item.id)){return 'unknown'}
     $gate=$store.Admission()
     try{$known=$store.Find($item.id)}finally{$gate.Dispose()}
     if(!$known -or $known.Channel -ne 'rdp' -or $known.Origin -ne $identity.Session -or
+       $known.State -cne 'dispatching' -or !$known.ClaimedAt -or $known.OriginLogon -le 0 -or
+       $known.OriginLogon -ne (Get-RdpLogonTime $identity.Session) -or
        $known.Project -cne $item.project -or $known.Suite -cne $item.suite -or
        $known.Intent -cne (Get-TicketIntent $known)){return 'unknown'}
     # A queued RDP turn may have sampled capacity before the other lane was
@@ -65,7 +69,10 @@ function Get-SandboxPeer($Head) {
             [IO.File]::Open("$labBase\instance.lock",'Open','Read','ReadWrite').Dispose()
         }
         $pkg=Get-LabPackage -Optional
-        if(!$pkg){return 'idle'}
+        if(!$pkg){
+            if($Head.ClaimedAt){return 'unknown'}
+            return 'idle'
+        }
         $cli=Join-Path $pkg.InstallLocation 'wsb.exe'
         $instances=@(Get-LabInstances)
         if(!$Head.ClaimedAt){

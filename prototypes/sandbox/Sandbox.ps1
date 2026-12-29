@@ -1,7 +1,13 @@
 #requires -Version 7.6
 # Local lab helpers. No installation, task registration, or automatic fallback to a host desktop.
 function Get-LabPackage([switch]$Optional) {
-    $apps=@(Get-AppxPackage -Name MicrosoftWindows.WindowsSandbox)
+    try{$apps=@(Get-AppxPackage -Name MicrosoftWindows.WindowsSandbox -ErrorAction Stop)}
+    catch{
+        # Treat an unreadable inventory differently from a verified missing
+        # or unsupported package. Only a pre-claim pump may defer this read.
+        $_.Exception.Data['sandboxWait']='sandboxServiceUnavailable'
+        throw
+    }
     if($Optional -and !$apps.Count){return}
     if ($apps.Count -ne 1 -or $apps[0].Version -ne '0.8.114.0' -or $apps[0].Status -ne 'Ok' -or $apps[0].PublisherId -ne 'cw5n1h2txyewy') {
         throw 'Prototype requires the tested Microsoft Windows Sandbox 0.8.114.0 viewer.'
@@ -16,12 +22,20 @@ function Invoke-Wsb([string[]]$Arguments,[int]$Timeout=40) {
     $info.RedirectStandardOutput=$info.RedirectStandardError=$true
     foreach($arg in $Arguments){$info.ArgumentList.Add($arg)}
     $info.ArgumentList.Add('--raw')
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $limit=$Timeout*1000L
     $p=[Diagnostics.Process]::Start($info)
+    $reads=[Threading.CancellationTokenSource]::new()
     try {
-        $stdout=$p.StandardOutput.ReadToEndAsync()
-        $stderr=$p.StandardError.ReadToEndAsync()
-        if (!$p.WaitForExit($Timeout*1000)) {
-            $p.Kill()
+        $stdout=$p.StandardOutput.ReadToEndAsync($reads.Token)
+        $stderr=$p.StandardError.ReadToEndAsync($reads.Token)
+        # A descendant can inherit either pipe after the CLI exits. Give
+        # both streams only the remainder of the original RPC deadline.
+        $exited=$p.WaitForExit([int][math]::Max(0L,$limit-$clock.ElapsedMilliseconds))
+        if (!$exited -or ![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout,$stderr),
+                [int][math]::Max(0L,$limit-$clock.ElapsedMilliseconds))) {
+            $reads.Cancel()
+            if(!$exited -and !$p.HasExited){$p.Kill()}
             throw [TimeoutException]::new("Timeout in wsb $($Arguments[0]). Check the sandbox ID before any further action.")
         }
         if ($p.ExitCode) {
@@ -33,7 +47,7 @@ function Invoke-Wsb([string[]]$Arguments,[int]$Timeout=40) {
             throw $message
         }
         if ($stdout.Result.Trim()) {ConvertFrom-Json -InputObject $stdout.Result}
-    }finally{$p.Dispose()}
+    }finally{$reads.Dispose();$p.Dispose()}
 }
 
 function Get-LabInstances {
@@ -50,9 +64,14 @@ function Get-LabInstances {
 # away, about ten seconds after a stop. This host-only hint grants no ownership.
 function Get-LabServer {
     $path=Join-Path (Split-Path -Parent $cli) 'WindowsSandboxServer.exe'
-    $servers=@(Get-Process -Name WindowsSandboxServer -ErrorAction SilentlyContinue |
-        Where-Object {$_.SessionId -eq $caller.Session -and $_.Path -ieq $path})
-    if($servers.Count -eq 1){return $servers[0]}
+    $servers=[Diagnostics.Process]::GetProcessesByName('WindowsSandboxServer')
+    $selected=$null
+    try{
+        $matches=@($servers | Where-Object {$_.SessionId -eq $caller.Session -and $_.Path -ieq $path})
+        if($matches.Count -eq 1){$selected=$matches[0];return $selected}
+    }finally{
+        foreach($server in $servers){if(![object]::ReferenceEquals($server,$selected)){$server.Dispose()}}
+    }
 }
 
 function Save-LabRelease {

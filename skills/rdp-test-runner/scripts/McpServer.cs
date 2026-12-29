@@ -145,7 +145,7 @@ public sealed class McpServer
             }
             version = requested is "2025-06-18" or "2025-03-26" or "2024-11-05" ? requested : "2025-11-25";
             Reply(new { protocolVersion = version, capabilities = new { tools = new { listChanged = false } },
-                        serverInfo = new { name = "rdp-test-runner", version = "0.4.0-preview.5" } });
+                        serverInfo = new { name = "rdp-test-runner", version = "0.4.0-preview.6" } });
             return;
         }
         if (!ready || method == "initialize") { Error(id, -32600, "Check initialization sequence."); return; }

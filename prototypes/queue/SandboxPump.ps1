@@ -135,7 +135,6 @@ function Invoke-SandboxPump($pump) {
                 if(Test-Path -LiteralPath $labPath){throw 'Lab ID already exists.'}
                 if($head.Channel -cne 'sandbox' -or $head.SessionId -or $head.Repeat -notin 1..10){throw 'Invalid sandbox ticket.'}
                 if($head.VcRuntime){$null=Get-RdpLocalPath $head.VcRuntime -Directory}
-                $cli=Join-Path (Get-LabPackage).InstallLocation 'wsb.exe'
                 if(Test-Path -LiteralPath "$labBase\owner.json"){
                     # A standalone lab can predate the first queued job.
                     $base=$labBase
@@ -160,6 +159,7 @@ function Invoke-SandboxPump($pump) {
                 }
                 $busy=Test-Path -LiteralPath "$labBase\owner.json"
                 if(!$busy){
+                    $cli=Join-Path (Get-LabPackage).InstallLocation 'wsb.exe'
                     try{$busy=@(Get-LabInstances).Count -gt 0}
                     catch{
                         # A cancelled list RPC is not a user cancellation. Retry
@@ -182,7 +182,8 @@ function Invoke-SandboxPump($pump) {
                     continue
                 }
                 $plan=@{Project=$head.Project;Suite=$head.Suite;Snapshot=$head.Snapshot;Repeat=$head.Repeat;LabId=$head.Id
-                    QueueMember=$true;OnPrepared={Confirm-SandboxClaim $head}}
+                    QueueMember=$true;OnPrepared={Confirm-SandboxClaim $head}
+                    BeforeCreate={Reserve-SandboxStart $head -Recheck}}
                 if($head.VcRuntime){$plan.VcRuntime=$head.VcRuntime}
                 if($head.SandboxApproval){$plan.SandboxApproval=$head.SandboxApproval}
                 if($head.TraceQtShortcuts){$plan.TraceQtShortcuts=$true}
@@ -192,7 +193,7 @@ function Invoke-SandboxPump($pump) {
                 if($head.State -cin 'completed','failed','cancelled'){throw}
                 $wait=$_.Exception.Data['sandboxWait']
                 if($wait -cin 'sandboxServiceUnavailable','sandboxOccupied' -and !$head.ClaimedAt -and
-                   $head.State -ceq 'preparing' -and !(Test-Path -LiteralPath $labPath)){
+                   $head.State -cin 'queued','preparing' -and !(Test-Path -LiteralPath $labPath)){
                     Wait-SandboxInventory $head $wait ([ref]$delay)
                     continue
                 }
@@ -213,7 +214,11 @@ function Invoke-SandboxPump($pump) {
     }finally{if($pump){$pump.Dispose()}}
 }
 
-function Reserve-SandboxStart($Ticket){
+function Reserve-SandboxStart($Ticket,[switch]$Recheck){
+    if($Recheck){
+        if($Ticket.State -cne 'running' -or !$Ticket.ClaimedAt){throw 'Missing original sandbox claim.'}
+        Assert-SandboxLogin $Ticket
+    }
     $start=$store.TryStart()
     if(!$start){return 'startBusy'}
     try{
@@ -222,7 +227,7 @@ function Reserve-SandboxStart($Ticket){
             $budget=Get-LaneBudget $Ticket (Get-HostSample) $peer
         }catch{return 'sampleUnavailable'}
         if(!$budget.allowed){return $budget.reason}
-        Save-Head $Ticket 'preparing' '' $false
+        if(!$Recheck){Save-Head $Ticket 'preparing' '' $false}
     }finally{$start.Dispose()}
 }
 

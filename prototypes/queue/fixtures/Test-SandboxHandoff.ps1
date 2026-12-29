@@ -180,6 +180,36 @@ try{
            $store.Find($requests[1].Id).State -cne 'cancelled'){throw "Controller retry failed in $phase."}
         "PASS $phase inventory failure preserves FIFO and one claim per admitted ticket"
     }
+    # A package query can fail before the list RPC is reached. Neither
+    # outage should debit the FIFO or hide a concurrent cancellation.
+    $requests=@(20..22|ForEach-Object {New-Head $_ queued})
+    $order.Clear()
+    $outage=@{queries=0;delays=@()}
+    . "$PSScriptRoot\..\..\sandbox\Sandbox.ps1"
+    function Get-AppxPackage {
+        $outage.queries++
+        if($outage.queries -le 12){throw 'Package inventory offline.'}
+        @{InstallLocation=$labBase;Version='0.8.114.0';Status='Ok';PublisherId='cw5n1h2txyewy'}
+    }
+    function Invoke-Wsb($Tokens){
+        if($Tokens[0] -cne 'list'){throw 'Unexpected mutation.'}
+        @{WindowsSandboxEnvironments=@()}
+    }
+    function Start-Sleep($Seconds){
+        $outage.delays+=$Seconds
+        $waiting=$store.Pending()
+        if($waiting.Length -ne 3 -or $waiting[0].Id -cne $requests[0].Id -or $waiting[0].ClaimedAt -or
+           $waiting[0].Reason -cne 'sandboxServiceUnavailable' -or $outage.delays.Count -gt 12){
+            throw 'Package outage consumed a ticket.'
+        }
+        if($outage.delays.Count -eq 6){$store.Cancel($requests[1])}
+    }
+    Invoke-SandboxPump ($store.TryPump())
+    if($store.Pending().Length -or $outage.delays -join ',' -cne '2,4,8,16,20,20,20,20,20,20,20,20' -or
+       $order -join ',' -cne ($requests[0].Id+','+$requests[2].Id) -or $store.Find($requests[1].Id).State -cne 'cancelled'){
+        throw 'Persistent package outage drained the FIFO.'
+    }
+    'PASS long package outage retains all queued tickets, cancellation and FIFO under capped backoff'
 }finally{
     if($sandbox.Parent.FullName -eq [IO.Path]::GetTempPath().TrimEnd('\') -and $sandbox.Name.StartsWith('sandbox-handoff-')){
         $sandbox.Delete($true)

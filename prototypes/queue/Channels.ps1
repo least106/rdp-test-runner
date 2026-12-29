@@ -308,12 +308,10 @@ function Submit-ChannelRequest($Ticket,[switch]$PlanOnly,[ValidateRange(0,600)][
                 Start-Sleep -Milliseconds ([math]::Min(3000L,$left))
             }
         }
-        if(!$Ticket.SessionId){
-            # A numeric session ID can be recycled across logins. Failure to
-            # obtain a stamp disables later adoption of this reservation.
-            try{$Ticket.OriginLogon=Get-RdpLogonTime $Ticket.Origin}catch{$Ticket.OriginLogon=0}
-            if($Ticket.Channel -ceq 'sandbox'){Assert-SandboxLogin $Ticket}
-        }
+        # Bind the submitter even for a specified external session. A recycled
+        # console number cannot qualify the older RDP turn for light overlap.
+        try{$Ticket.OriginLogon=Get-RdpLogonTime $Ticket.Origin}catch{$Ticket.OriginLogon=0}
+        if($Ticket.Channel -ceq 'sandbox'){Assert-SandboxLogin $Ticket}
         $gate=$store.Admission()
         try{
             $known=$store.Find($Ticket.Id)
