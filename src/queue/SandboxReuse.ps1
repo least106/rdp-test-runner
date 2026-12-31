@@ -11,6 +11,17 @@ function Get-ReuseCandidate($Leader,$Previous,[long]$Deadline) {
             if(!$queue.Count -or $queue[0].Id -cne $Leader.Id -or $queue[0].CancelRequested){
                 $state.reuse.end='ownerChanged';return
             }
+            # Completed slots keep a running ticket until the physical sandbox
+            # is released. Observe late cancellation even with no next ticket.
+            for($i=0;$i -lt $Previous.Count;$i++){
+                $member=$queue[$i+1]
+                if(!$member -or $member.Id -cne $Previous[$i] -or $member.ReuseOwner -cne $Leader.Id -or
+                   $member.ReuseJob -cne $state.reuse.slots[$i] -or $member.Intent -cne $state.reuse.members[$i].intent -or
+                   !$Leader.CompatibleWith($member) -or $member.State -cne 'running' -or !$member.ClaimedAt -or $member.EndReuse){
+                    $state.reuse.end='queueChanged';return
+                }
+                if($member.CancelRequested){$state.reuse.end='memberCancelled';return}
+            }
             $next=$queue[$Previous.Count+1]
         }finally{$gate.Dispose()}
         if($next){
@@ -145,10 +156,18 @@ function Complete-SandboxMember($Ticket) {
        ![object]::Equals($receipt.stopVerified,$true) -or $receipt.memoryMiB -ne 2048){
         throw 'Unverified sandbox owner release.'
     }
-    $member=@($receipt.reuse.members|Where-Object id -CEQ $Ticket.Id)
-    if($member.Count -gt 1 -or ($member.Count -and ($member[0].intent -cne $Ticket.Intent -or
-        $member[0].jobs.Count -ne 1 -or $member[0].jobs[0] -cne $Ticket.ReuseJob))){throw 'Invalid slot binding.'}
-    $part=$member[0]
+    # Bind the claimed slot to its position as well as the request. A crash
+    # between claim and first checkpoint can leave only the final slot absent.
+    $slots=$receipt.reuse.slots
+    $members=$receipt.reuse.members
+    $index=[array]::IndexOf([string[]]$slots,$Ticket.ReuseJob)
+    $prior=if($index -eq 0){$receipt.jobs[0]}else{$slots[0]}
+    $part=$members[$index]
+    if($slots.Count -ne 2 -or $slots[0] -ceq $slots[1] -or $slots -ccontains $receipt.jobs[0] -or
+       $index -lt 0 -or $members.Count -gt 2 -or $index -gt $members.Count -or
+       ($index -lt $members.Count -and (!$part -or $part.id -cne $Ticket.Id -or $part.intent -cne $Ticket.Intent -or
+        $part.previous -cne $prior -or $part.jobs.Count -ne 1 -or $part.jobs[0] -cne $Ticket.ReuseJob)) -or
+       @($members|Where-Object id -CEQ $Ticket.Id).Count -ne [int][bool]$part){throw 'Invalid slot binding.'}
     $outcome='failed'
     $why='reuseInterrupted'
     $results=@()
@@ -160,20 +179,42 @@ function Complete-SandboxMember($Ticket) {
         $null=Get-SandboxItems $part ($outcome -ceq 'completed')
         if($outcome -ceq 'completed' -and $results.Count -ne 1){throw 'Incomplete member receipt.'}
     }
-    if(![object]::Equals($receipt.inputRemoved,$true)){$outcome='failed';$why='cleanupFailed'}
+    if($outcome -ceq 'completed' -and ![object]::Equals($receipt.inputRemoved,$true)){
+        $outcome='failed';$why='cleanupFailed'
+    }
     $record=[ordered]@{schema=1;backend='sandbox';lab=$Ticket.Id;reuseOwner=$leader.Id
         phase='finished';state=$outcome;reason=$why;project=$Ticket.Project;suite=$Ticket.Suite
         snapshot=$Ticket.Snapshot;ownerSid=$identity.UserSid;console=$Ticket.Origin;logon=$Ticket.OriginLogon
         queueMember=$true;sandboxApproval=$Ticket.SandboxApproval;memoryMiB=2048;guest=$receipt.guest
         started=$Ticket.ClaimedAt.ToString('o');finished=$receipt.finished;elapsedMs=if($part.endMs){$part.endMs-$part.startMs}
         jobs=@($Ticket.ReuseJob);results=$results;stopVerified=$true;inputRemoved=$receipt.inputRemoved}
+    if($part.collectionError){$record.collectionError=$part.collectionError}
+    if($why -ceq 'sandboxLost'){
+        if($index -ne $members.Count-1 -or $receipt.archivedAt -or !$receipt.stagedMs -or
+           $receipt.inFlight -or $receipt.results.Count -ne 1 -or $results.Count -ne 0){
+            throw 'Unexpected interrupted member.'
+        }
+        $record.epochMs=$receipt.epochMs
+        $record.stopIssued=$receipt.stopIssued
+        $record.releaseEvidence=$receipt.releaseEvidence
+        $record.inFlight=$part.inFlight
+        Assert-InterruptedItem $record
+    }
     $dir=Join-Path $labBase $Ticket.Id
     if(![IO.Directory]::Exists($dir)){$null=Initialize-LabRoot $labBase $Ticket.Id}
     Assert-LabDirectory $dir
     if([IO.File]::Exists("$dir\result.json")){
         $old=Read-RdpJson (Get-RdpLocalPath "$dir\result.json")
         if($old.lab -cne $Ticket.Id -or $old.reuseOwner -cne $leader.Id -or $old.jobs[0] -cne $Ticket.ReuseJob -or
-           $old.state -cne $outcome -or $old.snapshot -cne $Ticket.Snapshot){throw 'Unexpected member result.'}
+           $old.state -cne $outcome -or $old.reason -cne $why -or $old.snapshot -cne $Ticket.Snapshot){
+            throw 'Unexpected member result.'
+        }
+        if($why -ceq 'sandboxLost'){
+            Assert-InterruptedItem $old
+            foreach($key in 'id','pid','started','firstReceiptMs','sentMs'){
+                if($old.inFlight.$key -cne $record.inFlight.$key){throw 'Changed interruption evidence.'}
+            }
+        }
     }else{Write-LabRecord result $record -Directory $dir -CreateOnly}
     Save-Head $Ticket $outcome $why $true
 }

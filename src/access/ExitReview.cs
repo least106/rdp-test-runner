@@ -627,15 +627,26 @@ namespace RdpTest {
                 if (File.Exists(ready)) return true;
                 if (!File.Exists(Path.Combine(dir,"started.json"))) { Thread.Sleep(100); continue; }
                 dir=DirectoryFor(id);
-                var initial=Run.Read(dir,"started.json");
-                int here=ReviewSession.Id;
-                DateTime ignored;
-                if (initial.id!=id || !Catalog.ValidKey(initial.reviewOf) ||
-                    !ValidRoute(initial,here,TestSessionApi.ConsoleSessionId(),ReviewSession.Sid,TestSessionApi.LogonTime(here)) ||
-                    Choice(initial,inbox,out ignored)==null) return false;
-                return WaitForPublication(dir,wait);
+                return WarmAndWaitForPublication(dir,wait,delegate(Run initial) {
+                    int here=ReviewSession.Id;
+                    DateTime ignored;
+                    return initial.id==id && Catalog.ValidKey(initial.reviewOf) &&
+                        ValidRoute(initial,here,TestSessionApi.ConsoleSessionId(),ReviewSession.Sid,TestSessionApi.LogonTime(here)) &&
+                        Choice(initial,inbox,out ignored)!=null;
+                });
             }
             return false;
+        }
+
+        internal static bool WarmAndWaitForPublication(string dir,Stopwatch wait,Func<Run,bool> bind) {
+            try {
+                if (!bind(Run.Read(dir,"started.json"))) return false;
+            } catch (IOException e) {
+                // Only the speculative read can lose a sharing or byte-range race.
+                // Keep the original deadline. Request reopens and validates every record.
+                if (e.HResult!=unchecked((int)0x80070020) && e.HResult!=unchecked((int)0x80070021)) throw;
+            }
+            return WaitForPublication(dir,wait);
         }
 
         // File.Move publishes console.ready. Notifications are optional

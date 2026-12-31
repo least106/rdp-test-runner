@@ -22,8 +22,9 @@ try{
         '99C5E2930A094145CDEB63739E3C2B62F28EE83E083C9B822B7813014BDE7BC2' # v0.4.1
         '471ED488D94F7FB1210601834C61889D6120F0CE6DB8B2E8ACC4CEE15787EDE1' # v0.4.2
         '2E5951FC733D1CEA597747E895B7E4EF75C88C7B04FB042CFBBCB59707DE38E9' # v0.4.3
+        'C8EF52F60F6CB6AC895B50AF425C5134467851840609F62C40F7727B4EA7E934' # v0.4.4
     )
-    Require ((Get-FileHash -InputStream $zip).Hash -cin $releases) 'Expected a published v0.3.22, v0.4.0, v0.4.1, v0.4.2 or v0.4.3 ZIP.'
+    Require ((Get-FileHash -InputStream $zip).Hash -cin $releases) 'Expected a published v0.3.22, v0.4.0, v0.4.1, v0.4.2, v0.4.3 or v0.4.4 ZIP.'
     $zip.Position=0
     [IO.Compression.ZipFile]::ExtractToDirectory($zip,"$lab\stable")
 }finally{$zip.Dispose()}

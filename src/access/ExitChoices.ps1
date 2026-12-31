@@ -520,19 +520,25 @@ function Add-RdpReviewDelivery($Config,$Inbox,$Status,$OriginalOffer=$Status.exi
 }
 
 # The original task may still be idle after publishing a protected result.
-# A different task, a second instance, a stale PID or an unguarded head
+# A different task, a second instance, a stale PID or an unreserved head
 # never qualifies. The caller holds the same queue gate as lease retirement.
 function Get-RdpReviewHost($Task,$Inbox,$Job,$Head) {
-    if (!$Head -or $Head.id -cne $Job.id -or !$Head.handoffBlocked -or
+    # A paused queue also returns Reserved. Only an actual reservation on
+    # our own head can exclude the one live standby from the busy count.
+    if (!$Head -or $Head.id -cne $Job.id -or !$Head.queueTicket.Reserved -or
         !$Job.exitReview.trackDelivery -or !$Job.exitReview.initialId -or
         $Job.exitReview.reminded -or !$Job.workerPid -or !$Job.jobDirectory -or
         $Task.State -ne 4 -or !('RdpTest.ReviewStandby' -as [type])) { return }
     if (![RdpTest.ReviewStandby]::Active($Job.jobDirectory,$Job.workerPid,$Job.session)) { return }
     $running=@(foreach ($instance in $Task.GetInstances(0)) { [guid]$instance.InstanceGuid })
     if ($running.Count -ne 1 -or $running[0] -eq [guid]::Empty) { return }
-    $dispatch=Read-RdpJson "$Inbox\$($Job.id).dispatch.json"
-    if ($dispatch.error -or [guid]$dispatch.instance -ne $running[0]) { return }
-    [pscustomobject]@{id=$Job.id;pid=$Job.workerPid;instance=$dispatch.instance}
+    # Recheck under the gate. Missing, unreadable or ambiguous evidence
+    # cannot identify our standby. Count the scheduler as usual (busy).
+    try { $dispatch=Read-RdpJson "$Inbox\$($Job.id).dispatch.json" } catch { return }
+    $bound=[guid]::Empty
+    if ($dispatch.error -or $dispatch.instance -isnot [string] -or
+        ![guid]::TryParse($dispatch.instance,[ref]$bound) -or $bound -ne $running[0]) { return }
+    [pscustomobject]@{id=$Job.id;pid=$Job.workerPid;instance=$dispatch.instance;canContinue=$Head.queueTicket.Blocked}
 }
 
 function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[string]$BatchId,[switch]$RetryAfterApprovalTimeout) {
@@ -562,6 +568,13 @@ function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[s
         }
         $consoleLogon=[string](Get-RdpLogonTime $Identity.Session)
         $Choice='showUac'
+    }
+    # Wait for transient sharing conflicts before taking the lifecycle
+    # lock or consuming the choice. This probe grants no routing authority.
+    if ($Choice -ceq 'showUac' -and [IO.File]::Exists("$($Config.stateRoot)\jobs\$Id\review.idle")) {
+        try { Invoke-RdpReceiptIO { [void][IO.File]::ReadAllText("$Inbox\$Id.dispatch.json") } }
+        catch [IO.IOException] { } # Fresh verification below decides availability.
+        catch [UnauthorizedAccessException] { }
     }
     $gate=Enter-RdpLifecycle
     try {
@@ -618,7 +631,8 @@ function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[s
         if ($reserved) { $turn.sequence=[long]$turns[0].sequence - 1 }
         # Never persist a routing hint in a turn or accept one from a caller.
         # An RDP-local prompt always gets its own RunEx invocation.
-        $continuation=if ($consoleLogon) { $idle }
+        # A grace-only reservation permits a new dispatch, never a continuation.
+        $continuation=if ($consoleLogon -and $idle.canContinue) { $idle }
         $cost=[ordered]@{receiptMs=$saveMs;taskMs=$taskMs;turnsMs=$scanMs;availabilityMs=$checkMs}
         Write-RdpSubmission $Config $Identity $Inbox $request $task $turn $true 1 -Continuation $continuation -ReviewTiming $cost
     } finally { Exit-RdpLifecycle $gate }

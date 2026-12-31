@@ -205,6 +205,16 @@ try {
     [IO.File]::WriteAllText("$inputRoot\suite\resources\label.txt",'before')
     [IO.Directory]::Delete("$inputRoot\suite\resources\empty",$false)
     Assert-Refused { Get-LabInputStamp $suite.Snapshot } 'snapshot changed'
+    # The actual cleanup must surface a locked input. Release the handle
+    # before the fixture's final cleanup of this private temporary tree.
+    $gatePath="$root\input\gate.txt"
+    [IO.File]::WriteAllText($gatePath,'pending')
+    $reader=[IO.File]::OpenRead($gatePath)
+    try{
+        $refused=$false
+        try{Remove-LabInput $base $id}catch{$refused=$true}
+        Assert-Lab ($refused -and [IO.File]::Exists($gatePath)) 'locked gate prevented removal'
+    }finally{$reader.Dispose()}
 } finally {
     Remove-LabInput $base $id
     [IO.Directory]::Delete($root,$false)

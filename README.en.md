@@ -4,7 +4,7 @@ Run Windows GUI tests in the background. Routine tests run on a separate desktop
 
 [Download and checksum](https://github.com/least106/windows-background-ui-runner/releases/latest) · [Upgrade](docs/installation.en.md#upgrade) · [中文](README.md) · [MIT](LICENSE)
 
-**v0.4.4** · Faster exit checks for interactive tests. The runner reuses an eligible worker and verifies each selected instance again before requesting Windows consent. [Check interactive exits](docs/usage.en.md#check-interactive-exits)
+**v0.4.5** · If a shared sandbox disappears, the runner preserves completed results and identifies the interrupted job. Interactive exits tolerate brief file locks and still require your consent. [Check interactive exits](docs/usage.en.md#check-interactive-exits)
 
 ## Use with Codex
 

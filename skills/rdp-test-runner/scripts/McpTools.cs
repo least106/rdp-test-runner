@@ -922,7 +922,7 @@ internal sealed class McpTools(string shell, string entry, string root) : IDispo
         if (obj["beforeCreation"]?.GetValueKind()==JsonValueKind.True) result["beforeCreation"]=true;
         if (Text(obj["reason"]) is "peerBusy" or "physicalMemory" or "commitMemory" or "cpuBusy" or "sampleUnavailable" or "sandboxPreparationTimeout"
             or "startBusy" or "sandboxOccupied" or "sandboxServiceUnavailable" or "queueTimeout" or "interruptedBeforeClaim"
-            or "controllerInterrupted" or "reuseInterrupted" or "reuseUnverified" or "cleanupFailed"
+            or "controllerInterrupted" or "reuseInterrupted" or "reuseUnverified" or "cleanupFailed" or "receiptCollectionFailed"
             or "previousLogin" or "previousBoot" or "staleBeforeStart" or "loginUnverified" or "originalLoginPresent"
             or "controllerActive" or "ownerMissing" or "ownerMismatch" or "instancePresent" or "otherInstance"
             or "clientActive" or "serverBusy" or "changedDuringCheck" or "evidenceUnverified") result["reason"]=Text(obj["reason"]);

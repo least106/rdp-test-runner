@@ -961,8 +961,9 @@ function Get-RdpContinuation($Config,$Standby) {
     if ($source.id -cne $id -or $job.workerPid -ne $PID -or !$decision.consoleLogon -or
         $decision.choice -cne 'showUac' -or $job.exitReview.initialId -cne $Standby.originalOffer -or
         !(Test-RdpExitBinding $job $source $Standby.sid $Standby.origin $key)) { return }
-    $receipt=Read-RdpJson "$box\$key.dispatch.json"
-    $first=Read-RdpJson "$box\$id.dispatch.json"
+    $receipt=Invoke-RdpReceiptIO { Read-RdpJson "$box\$key.dispatch.json" }
+    $first=Invoke-RdpReceiptIO { Read-RdpJson "$box\$id.dispatch.json" }
+    if ([IO.File]::Exists("$box\$id.cancel") -or [IO.File]::Exists("$box\$id.allow.json")) { return }
     if ($receipt.error -or $first.error -or !$first.instance -or $receipt.instance -cne $first.instance -or
         $receipt.continuedFrom -cne $id -or $receipt.workerPid -ne $PID) { return }
     return $key

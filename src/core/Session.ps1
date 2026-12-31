@@ -1,5 +1,5 @@
 # Shared WTS bindings. Only the installer builds and deploys the core library.
-function Get-RdpRunnerVersion { [version]'0.4.4.0' }
+function Get-RdpRunnerVersion { [version]'0.4.5.0' }
 
 function Get-IsolatedTestSessionSource {
     [IO.File]::ReadAllText("$PSScriptRoot\Session.cs")

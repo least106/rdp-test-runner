@@ -17,7 +17,7 @@ $config = Read-RdpJson "$root\runner.json"
 if ($config.version -ne 1 -or $config.stateRoot -ine "$root\state") { throw 'Unexpected installation.' }
 . "$PSScriptRoot\UpgradeHistory.ps1"
 $currentVersion=Get-RdpRunnerVersion
-$coreVersions=@($currentVersion,[version]'0.4.3.0',[version]'0.4.2.0',[version]'0.4.1.0',[version]'0.4.0.0') + @(0..22 | ForEach-Object { [version]"0.3.$_.0" })
+$coreVersions=@($currentVersion,[version]'0.4.4.0',[version]'0.4.3.0',[version]'0.4.2.0',[version]'0.4.1.0',[version]'0.4.0.0') + @(0..22 | ForEach-Object { [version]"0.3.$_.0" })
 $history=Read-RdpUpgradeHistory "$PSScriptRoot\UpgradeHistory.json"
 $old=$history.sources
 function Get-NormalizedHash([string]$Path) {

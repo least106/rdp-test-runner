@@ -446,6 +446,54 @@ $loaded=[AppDomain]::CurrentDomain.GetAssemblies().GetName().Name -like 'Microso
     $broken=Call $one rdp_status @{jobId=$lost.Id} -Reject
     Check (!$broken.interruptedItemId -and $broken.reason -ne 'sandboxLost') 'Mismatched interrupted ID accepted'
     'PASS sandbox loss preserves the completed prefix and rejects a duplicate interrupted ID'
+    # Independent requests from one sandbox have one-item receipts. Status
+    # and wait must both surface host failures as errors, including when
+    # the guest returned success and cleanup or receipt collection failed.
+    foreach($why in 'sandboxLost','receiptCollectionFailed','cleanupFailed'){
+        $row=[SandboxLab.Ticket]@{Id=[guid]::NewGuid().ToString('N');Project=$lost.Project;Suite=$lost.Suite
+            Snapshot=$reg.snapshot;Origin=$identity.Session;OriginLogon=123;Repeat=1;Channel='sandbox'
+            Requested='sandbox';Network='offline';Load='light';EffectiveLoad='light'
+            Sequence=($head.Sequence+1);QueuedAt=[datetimeoffset]::UtcNow;ClaimedAt=[datetimeoffset]::UtcNow
+            ReuseGroup=[guid]::NewGuid().ToString('N');State='failed';Reason=$why}
+        $slot=[guid]::NewGuid().ToString('N')
+        if($why -ne 'cleanupFailed'){$row.ReuseOwner=$key;$row.ReuseJob=$slot}
+        $head.Sequence++
+        $row.Intent=Get-TicketIntent $row
+        $store.Admit($row)
+        $store.SetHead($row,$true)
+        $record=$partial.Clone()
+        $record.lab=$row.Id
+        $record.reason=$why
+        $record.reuseOwner=$row.ReuseOwner
+        $record.jobs=@($slot)
+        $record.stagedMs=3
+        if($why -eq 'sandboxLost'){
+            $record.inFlight=@{id=$slot;pid=42;started='started';firstReceiptMs=8}
+            $record.results=@()
+        }else{
+            $record.Remove('inFlight')
+            $record.Remove('releaseEvidence')
+            $record.inputRemoved=$why -ne 'cleanupFailed'
+            $record.results=@(@{id=$slot;guest=@{id=$slot;exitCode=0;elapsedMs=12}})
+        }
+        $folder=[IO.Directory]::CreateDirectory("$labBase\$($row.Id)").FullName
+        [IO.File]::WriteAllText("$folder\result.json",($record|ConvertTo-Json -Depth 8))
+        foreach($receipt in @((Call $one rdp_status @{jobId=$row.Id} -Reject),
+                              (Call $two rdp_wait @{jobId=$row.Id;waitSeconds=1} -Reject))){
+            Check ($receipt.id -ceq $row.Id -and $receipt.state -ceq 'environmentFailed' -and
+                $receipt.reason -ceq $why -and $receipt.stopVerified -and !$receipt.waitExpired -and
+                $receipt.reused -eq [bool]$row.ReuseOwner) "Incorrect environment status for $why"
+            if($why -eq 'sandboxLost'){
+                Check ($receipt.interruptedItemId -ceq $slot -and $receipt.notStarted -eq 0 -and
+                    $receipt.instanceRequestId -ceq $key -and $receipt.releaseEvidence -ceq 'verifiedVacant' -and
+                    $receipt.items.Count -eq 0) 'Wrong lost slot'
+            }else{
+                Check ($receipt.items.Count -eq 1 -and $receipt.items[0].exitCode -eq 0 -and
+                    $receipt.inputRemoved -eq $record.inputRemoved) 'Host error lost guest outcome'
+            }
+        }
+        "PASS status and wait distinguish $why from assertion failure"
+    }
     $head.Origin=$identity.Session
     $head.Id=[guid]::NewGuid().ToString('N')
     $head.Sequence++

@@ -174,6 +174,8 @@ try {
     New-RdpFrameworkImage $exe @('class Fixture { static void Main() { System.Threading.Thread.Sleep(60000); } }')
     $fixture=@'
 using System;
+using System.Diagnostics;
+using System.IO;
 using System.Security.Principal;
 using System.Threading;
 namespace RdpTest {
@@ -195,6 +197,50 @@ namespace RdpTest {
                 System.IO.File.WriteAllText(result,"");
                 Check(!ConsoleConsent.WaitForPublication(dir,System.Diagnostics.Stopwatch.StartNew()),"Terminal job accepted.");
             } finally { thread.Join(); }
+        }
+        public static void VerifyWarmup(string dir) {
+            Directory.CreateDirectory(dir);
+            const string choice="test.choice.json";
+            var ready=Path.Combine(dir,"console.ready");
+            File.WriteAllText(Path.Combine(dir,"started.json"),"{\"id\":\"test\",\"session\":2,\"workerPid\":12,\"interactive\":true}");
+            File.WriteAllText(Path.Combine(dir,choice),"{\"choice\":\"showUac\"}");
+            int attempts=0;
+            Func<Run,bool> bind=delegate(Run start) {
+                attempts++;
+                return start.id=="test" && Run.ReadRecord<ExitChoice>(dir,choice).choice=="showUac";
+            };
+            foreach (var name in new[]{"started.json",choice}) {
+                attempts=0;
+                using (var held=File.Open(Path.Combine(dir,name),FileMode.Open,FileAccess.Read,FileShare.None)) {
+                    var thread=new Thread(new ThreadStart(delegate {
+                        Thread.Sleep(250);
+                        held.Dispose();
+                        Thread.Sleep(150);
+                        File.WriteAllText(ready,"");
+                    }));
+                    thread.Start();
+                    try {
+                        Check(ConsoleConsent.WarmAndWaitForPublication(dir,Stopwatch.StartNew(),bind) &&
+                            File.Exists(ready),"Transient conflict lost the publication: "+name);
+                    } finally { thread.Join(); }
+                }
+                Check(attempts==(name==choice ? 1 : 0),"Repeated warmup or missed contention.");
+                Check(bind(Run.Read(dir,"started.json")),"Fresh read failed.");
+                File.Delete(ready);
+            }
+            File.WriteAllText(ready,"");
+            Check(!ConsoleConsent.WarmAndWaitForPublication(dir,Stopwatch.StartNew(),delegate { return false; }),
+                "Invalid route accepted.");
+            using (var held=File.Open(Path.Combine(dir,choice),FileMode.Open,FileAccess.ReadWrite,FileShare.ReadWrite)) {
+                held.Lock(0,1);
+                Check(ConsoleConsent.WarmAndWaitForPublication(dir,Stopwatch.StartNew(),bind),"Byte-range conflict aborted wait.");
+                File.WriteAllText(Path.Combine(dir,"result.json"),"");
+                Check(!ConsoleConsent.WarmAndWaitForPublication(dir,Stopwatch.StartNew(),bind),"Terminal job accepted after conflict.");
+            }
+            File.Delete(Path.Combine(dir,choice));
+            try { ConsoleConsent.WarmAndWaitForPublication(dir,Stopwatch.StartNew(),bind); }
+            catch (FileNotFoundException) { return; }
+            throw new Exception("Missing consent was mistaken for a sharing conflict.");
         }
         public static void VerifyProfile() {
             var clock=new ReviewClock(System.Diagnostics.Stopwatch.GetTimestamp());
@@ -364,6 +410,8 @@ namespace RdpTest {
     [void][IO.Directory]::CreateDirectory("$lab\signal")
     [RdpTest.GuardFixture]::VerifyWakeup("$lab\signal")
     'PASS console rename wakes the reader, original file remains authoritative and terminal jobs win'
+    [RdpTest.GuardFixture]::VerifyWarmup("$lab\prefetch")
+    'PASS console warmup tolerates temporary sharing and byte locks, invalid or terminal records still fail closed'
     [RdpTest.GuardFixture]::CheckRecordLimit("$lab\signal")
     'PASS bounded reads accept the exact limit and reject the next byte'
     [RdpTest.GuardFixture]::VerifyProfile()

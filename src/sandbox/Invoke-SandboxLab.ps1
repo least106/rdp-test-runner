@@ -40,6 +40,30 @@ if (!$IsWindows -or ![Environment]::Is64BitProcess -or $caller.Elevated -or $cal
     throw 'Use PowerShell 7 x64 as the normal local console user.'
 }
 
+# Only retry the current rename. A sharing conflict cannot restart the job
+# or repeat an earlier move. Never overwrite or adopt an existing destination.
+function Move-LabExchangeItem([string]$Name,[string]$Destination,[string]$CancelRoot,[switch]$Directory) {
+    $from="$outputRoot\$Name"
+    $to="$Destination\$Name"
+    for($attempt=0;;$attempt++){
+        $attrs=[IO.File]::GetAttributes($from)
+        if(($attrs -band [IO.FileAttributes]::ReparsePoint) -or
+           [bool]($attrs -band [IO.FileAttributes]::Directory) -ne $Directory.IsPresent -or
+           [IO.Path]::Exists($to)){throw 'Invalid exchange entry.'}
+        try{
+            if($Directory){[IO.Directory]::Move($from,$to)}else{[IO.File]::Move($from,$to)}
+            break
+        }catch [IO.IOException]{
+            $code=$_.Exception.GetBaseException().HResult -band 0xffff
+            if($code -notin 32,33 -or $attempt -ge 12 -or [IO.File]::Exists("$CancelRoot\cancel")){throw}
+            Start-Sleep -Milliseconds ([math]::Min(80,10*($attempt+1)))
+        }
+    }
+    if([IO.Path]::Exists($from) -or [IO.File]::GetAttributes($to) -band [IO.FileAttributes]::ReparsePoint){
+        throw 'Unexpected exchange move.'
+    }
+}
+
 function Invoke-LabJobs($Work=$state,[string]$WorkRoot=$root) {
     if ($state.waitForStart -and !$state.startReleased) {
         $left=[math]::Ceiling(($state.readyMs+75000-(Get-LabMs))/1000)
@@ -88,21 +112,42 @@ function Invoke-LabJobs($Work=$state,[string]$WorkRoot=$root) {
         $Work.results+=@([ordered]@{id=$id;sentMs=$pending.sentMs;firstReceiptMs=$pending.firstReceiptMs
             lastReceiptMs=Get-LabMs;guest=$result})
         $Work.inFlight=$null
+        $guestFailed=($result.exitCode -isnot [long] -and $result.exitCode -isnot [int]) -or $result.exitCode -ne 0 -or
+            ![object]::Equals($result.active,$true) -or ![object]::Equals($result.offline,$true) -or
+            ![object]::Equals($result.timedOut,$false)
         $artifacts=$outputRoot
         if($state.reuse){
-            # Preserve diagnostics even on test failure. No completed output
-            # may stay in the guest-writable exchange across submissions.
-            $artifacts=[IO.Directory]::CreateDirectory("$WorkRoot\output").FullName
-            Assert-LabDirectory $artifacts
-            Assert-LabDirectory "$outputRoot\$id"
-            [IO.Directory]::Move("$outputRoot\$id","$artifacts\$id")
-            foreach($suffix in 'accepted','started','result'){
-                [IO.File]::Move("$outputRoot\$id.$suffix.json","$artifacts\$id.$suffix.json")
+            # The guest has finished but the artifacts have not been verified.
+            # If the controller dies during collection, retain the exit code and
+            # a conservative outcome in the checkpoint, never a pending gate.
+            $failure=if($guestFailed){"Guest test failed ($($result.exitCode))."}else{'receiptCollectionFailed'}
+            $Work.state='failed'
+            $Work.reason=$failure
+            if($null -ne $Work.startMs){$Work.endMs=Get-LabMs}
+            try{Save-LabCheckpoint}finally{
+                $Work.state='running'
+                $Work.Remove('reason')
+                $Work.Remove('endMs')
+            }
+            $name=$id
+            try{
+                $artifacts=[IO.Directory]::CreateDirectory("$WorkRoot\output").FullName
+                Assert-LabDirectory $artifacts
+                Move-LabExchangeItem $name $artifacts $WorkRoot -Directory
+                foreach($suffix in 'accepted','started','result'){
+                    $name="$id.$suffix.json"
+                    Move-LabExchangeItem $name $artifacts $WorkRoot
+                }
+            }catch{
+                $Work.collectionError=@{name=$name;hresult=$_.Exception.GetBaseException().HResult}
+                $Work.reason=if(!$guestFailed -and [IO.File]::Exists("$WorkRoot\cancel")){'Cancelled by caller.'}else{$failure}
+                $Work.state=if($Work.reason -ceq 'Cancelled by caller.'){'cancelled'}else{'failed'}
+                if($null -ne $Work.startMs){$Work.endMs=Get-LabMs}
+                Save-LabCheckpoint
+                throw $Work.reason
             }
         }
-        if (($result.exitCode -isnot [long] -and $result.exitCode -isnot [int]) -or $result.exitCode -ne 0 -or
-            ![object]::Equals($result.active,$true) -or ![object]::Equals($result.offline,$true) -or
-            ![object]::Equals($result.timedOut,$false)) {throw "Guest test failed ($($result.exitCode))."}
+        if($guestFailed){throw "Guest test failed ($($result.exitCode))."}
         foreach($artifact in $bound.Artifacts){
             $itemPath=$artifacts
             foreach ($part in @($id)+@($artifact -split '[/\\]')) {
@@ -112,7 +157,7 @@ function Invoke-LabJobs($Work=$state,[string]$WorkRoot=$root) {
             $file=Get-Item -LiteralPath $itemPath -Force
             if($file.PSIsContainer -or !$file.Length) {throw 'Missing guest artifact.'}
         }
-        Save-LabCheckpoint
+        if(!$state.reuse){Save-LabCheckpoint}
     }
     $Work.state='completed'
 }
@@ -243,7 +288,11 @@ try{
             $state.stopVerified=$true
             Save-LabRelease
             $canFinalize=$true
-            if(!$closing -and $state.reason -cne 'sandboxLost'){throw 'Sandbox disappeared. No automatic replay.'}
+            # A verified terminal outcome belongs to that request, even
+            # when a later reuse member was active at the time of loss.
+            if(!$closing -and $state.state -cnotin 'completed','failed','cancelled'){
+                throw 'Sandbox disappeared. No automatic replay.'
+            }
             $closing=$true
         }else{
             if(!$display){throw 'Original viewer missing. Left sandbox untouched.'}
@@ -261,7 +310,7 @@ try{
                 # Only the original pump can admit a new member. Recover the
                 # proven instance by closing it, never by reissuing any gate.
                 $state.reuse.end='controllerInterrupted'
-                if($state.state -ne 'completed'){$state.state='failed';$state.reason='controllerInterrupted'}
+                if($state.state -cnotin 'completed','failed','cancelled'){$state.state='failed';$state.reason='controllerInterrupted'}
             }elseif(!$closing){
                 $bound=Resolve-RdpSuite (Get-RdpConfiguration) $state.project $state.suite $caller.UserSid
                 if($bound.Snapshot -cne $state.snapshot -or (Get-LabInputStamp $bound.Snapshot) -cne $state.stamp){throw 'Snapshot or staged files changed.'}
@@ -395,7 +444,11 @@ try{
             }
             if ($state.stopVerified -or !$state.stagedMs) {
                 try {Remove-LabInput $base $LabId; $state.inputRemoved=$true}
-                catch { $state.inputRemoved=$false; $state.cleanupError=$_.Exception.Message; $state.state='failed' }
+                catch {
+                    $state.inputRemoved=$false
+                    $state.cleanupError=$_.Exception.Message
+                    if($state.state -ceq 'completed'){$state.state='failed';$state.reason='cleanupFailed'}
+                }
             }
             $state.elapsedMs=Get-LabMs
             $state.finished=[datetime]::UtcNow.ToString('o')

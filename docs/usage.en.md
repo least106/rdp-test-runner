@@ -117,7 +117,9 @@ From v0.3.16, restricted queries trigger a second check of the PID, session and 
 
 `exitReceipt.allOfferedExited=true` confirms all original instances on the exit offer are gone. Additional observations can keep `allExited=false`. An empty offer, missing target or incomplete observation cannot give a positive result. This field changes neither consent nor handoff rules.
 
-An interactive external RDP job with tracked exit offers and a handoff guard can keep its limited worker idle for up to 120 seconds after releasing its locks. Only the first console consent request for that same job can reuse it. Later requests use normal dispatch. The choice deadline and Windows confirmation requirements stay the same.
+An interactive external RDP job with tracked exit offers and a handoff guard can keep its limited worker idle for up to 120 seconds after releasing its locks. Only the first console consent request for that same job can reuse it. If the guard clears during the exit grace period, the queue head can start a separate review once the runner verifies its sole standby instance. The choice deadline and Windows confirmation requirements stay the same.
+
+If the dispatch record is locked, the runner briefly waits outside the queue lock. When the standby cannot be verified and the scheduler remains busy, the first choice records `busy` and keeps one idle reminder. Wait for a new question. Do not resend the original choice. The console helper retains the original deadline on a pre-read conflict and repeats all checks after the ready signal.
 
 Check `workerTiming.reused` on the review job. `exitReview.dispatchMs` covers both choice-to-request and request-to-claim time. For cold starts, `requestToShellMs`, `shellBootMs` and `scriptToClaimMs` measure successive intervals ending at PowerShell process creation, worker script entry and the job claim.
 

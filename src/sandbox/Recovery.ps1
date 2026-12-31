@@ -236,11 +236,42 @@ function Confirm-LabDisappearance($Display) {
     Confirm-LabOwner $state
     if($Display){$Display.CloseAfterStop()}
     $state.releaseEvidence='verifiedVacant'
-    # A missing response to our own stop is not an interrupted test.
-    if($state.inFlight.firstReceiptMs -and $state.state -cne 'cancelled' -and
-       ($state.phase -ceq 'active' -or [object]::Equals($state.stopIssued,$false))){
-        $state.state='failed'
-        $state.reason='sandboxLost'
+    Set-LabInterruptedOutcome
+}
+
+# Both a live shutdown and -Recover reach this point only after the same
+# vacancy proof. A reused sandbox has at most one unfinished slot. Its
+# request is distinct from the physical owner, even on the same desktop.
+function Set-LabInterruptedOutcome {
+    if($state.stopIssued -or ($state.phase -cne 'active' -and
+        ![object]::Equals($state.stopIssued,$false))){return}
+    $work=$state
+    $directory=$root
+    if($state.reuse.members.Count){
+        $index=$state.reuse.members.Count-1
+        $work=$state.reuse.members[$index]
+        $prior=if($index){$state.reuse.slots[$index-1]}else{$state.jobs[0]}
+        if($state.state -cne 'completed' -or $state.inFlight -or $index -gt 1 -or
+           $work.id -cnotmatch '\A[0-9a-f]{32}\z' -or $work.id -ceq $state.lab -or
+           $work.jobs.Count -ne 1 -or $work.jobs[0] -cne $state.reuse.slots[$index] -or
+           $work.previous -cne $prior -or $work.results.Count){return}
+        $directory=Join-Path $base $work.id
+    }
+    $pending=$work.inFlight
+    if(!$pending -or $work.state -cnotin 'running','failed' -or
+       $pending.id -cne $work.jobs[$work.results.Count]){return}
+    if([IO.File]::Exists("$directory\cancel")){
+        $work.state='cancelled'
+        $work.reason='Cancelled by caller.'
+    }elseif(($pending.firstReceiptMs -is [int] -or $pending.firstReceiptMs -is [long]) -and
+             $pending.firstReceiptMs -gt 0 -and ($pending.pid -is [int] -or $pending.pid -is [long]) -and
+             $pending.pid -gt 0 -and $pending.started){
+        $work.state='failed'
+        $work.reason='sandboxLost'
+    }else{return}
+    if($state.reuse.members.Count){
+        if(!$work.Contains('endMs')){$work.endMs=Get-LabMs}
+        $state.reuse.end='memberFailed'
     }
 }
 

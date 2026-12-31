@@ -238,7 +238,7 @@ function Stop-LabInstance($Id,$Display,$Verify){
     if($calls.closeNormally){$calls.instances=@();return}
     throw 'Lost stop reply.'
 }
-function Remove-LabInput {$calls.removals++}
+function Remove-LabInput {$calls.removals++;if($calls.lockInput){throw 'Input in use.'}}
 '@)
     $calls=@{starts=0;stops=0;removals=0;reads=0;instances=@();resumes=[Collections.Generic.List[string]]::new()}
     $caller=@{UserSid='test';Session=1}
@@ -396,6 +396,72 @@ function Remove-LabInput {$calls.removals++}
         $calls.stops -eq 2 -and $calls.starts -eq 1) 'Interrupted reuse must close the original VM without replay.'
     $null=& $entry @argsRecovery
     Check ($calls.stops -eq 2 -and $calls.starts -eq 1) 'Repeated recovery stopped the reusable VM twice.'
+    # Recover an active group after losing its VM. Only the last slot was
+    # still running. Reopening the terminal must not stop, dispatch or edit.
+    $calls.instances=@()
+    foreach($fault in 'second','third','cancel','stopped','cleanup','testFailed','collection'){
+        [IO.File]::Delete("$root\result.json")
+        $batch=Read-LabRecord checkpoint
+        $batch.Remove('stopIssued')
+        $batch.Remove('reason')
+        $batch.phase='active'
+        $batch.state='completed'
+        $batch.guest=@{boot='c'*32;session=1}
+        $batch.viewerPid=23
+        $batch.results=@(@{id=$batch.jobs[0];guest=@{id=$batch.jobs[0];exitCode=0}})
+        $batch.reuse=@{group='a'*32;slots=@(('1'*32),('2'*32));members=@()}
+        $previous=$batch.jobs[0]
+        $last=if($fault -eq 'third'){1}else{0}
+        for($index=0;$index -le $last;$index++){
+            $job=$batch.reuse.slots[$index]
+            $member=@{id=[guid]::NewGuid().ToString('N');jobs=@($job);state='running';results=@()
+                intent='e'*64;previous=$previous;startMs=1}
+            if($index -lt $last -or $fault -in 'cleanup','testFailed','collection'){
+                $member.state='completed'
+                $member.results=@(@{id=$job;guest=@{id=$job;exitCode=0}})
+                $member.endMs=3
+            }else{
+                $member.inFlight=@{id=$job;sentMs=2;firstReceiptMs=4;pid=97;started=$batch.started}
+            }
+            $batch.reuse.members+=@($member)
+            $previous=$job
+        }
+        if($fault -eq 'cancel'){
+            $null=[IO.Directory]::CreateDirectory("$base\$($member.id)")
+            [IO.File]::WriteAllText("$base\$($member.id)\cancel",'')
+        }
+        if($fault -eq 'stopped'){$batch.phase='closing';$batch.stopIssued=$true}
+        $calls.lockInput=$fault -in 'cleanup','testFailed','collection'
+        if($fault -in 'testFailed','collection'){
+            $batch.reuse.members=@()
+            $batch.state='failed'
+            $batch.reason='receiptCollectionFailed'
+            if($fault -eq 'testFailed'){$batch.reason='Guest test failed (3).';$batch.results[0].guest.exitCode=3}
+        }
+        Save-LabOwner $batch
+        Write-LabRecord checkpoint $batch
+        $done=& $entry @argsRecovery|ConvertFrom-Json
+        $actual=$done.reuse.members[$last]
+        if($calls.lockInput){
+            $expected=if($fault -eq 'cleanup'){'cleanupFailed'}else{$batch.reason}
+            Check (!$done.inputRemoved -and $done.reason -ceq $expected -and $done.state -ceq 'failed' -and
+                $done.cleanupError -and $done.results[0].guest.exitCode -eq $batch.results[0].guest.exitCode) "Cleanup classification $fault"
+        }else{
+            Check ($done.state -ceq 'completed' -and $done.results[0].guest.exitCode -eq 0 -and
+                $done.stopVerified -and $done.inputRemoved -and $done.releaseEvidence -ceq 'verifiedVacant') "Lost owner outcome on $fault"
+            if($fault -in 'second','third'){
+                Check ($actual.state -ceq 'failed' -and $actual.reason -ceq 'sandboxLost' -and
+                    $actual.endMs -ge $actual.startMs -and $actual.inFlight.id -ceq $job -and
+                    (!$last -or $done.reuse.members[0].state -ceq 'completed')) "Wrong interrupted slot on $fault"
+            }elseif($fault -eq 'cancel'){
+                Check ($actual.state -ceq 'cancelled' -and $actual.reason -cne 'sandboxLost') 'Lost cancellation during recovery.'
+            }else{Check ($actual.reason -cne 'sandboxLost') 'Stop reply mistaken for loss.'}
+        }
+        $hash=(Get-FileHash "$root\result.json").Hash
+        $null=& $entry @argsRecovery
+        Check ($calls.stops -eq 2 -and $calls.starts -eq 1 -and (Get-FileHash "$root\result.json").Hash -ceq $hash) "Replay after $fault"
+    }
+    $calls.lockInput=$false
     # Cancellation arriving during the last instance enumeration must not
     # create a VM or leave an ambiguous ownership record for the next ticket.
     $argsRun.LabId=[guid]::NewGuid()

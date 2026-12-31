@@ -19,7 +19,7 @@ $catalog=@(
     'startup\StartupDiagnostics','startup\StartupManagerUI','startup\StartupObservation','startup\StartupPolicy',
     'startup\StartupStore','core\StatusRecovery','desktop\WindowCapture','mcp\Background',
     'install\RunnerLayout','queue\LaneStore','queue\Routing','queue\RdpLaneRecovery','queue\SandboxFairness','queue\SandboxReuse',
-    'sandbox\SandboxLab','sandbox\SandboxRecovery','sandbox\SandboxRotation','sandbox\SandboxCommandTimeout',
+    'sandbox\SandboxLab','sandbox\SandboxCollection','sandbox\SandboxRecovery','sandbox\SandboxRotation','sandbox\SandboxCommandTimeout',
     'live\DesktopLoss','live\InputIsolation','live\Recovery'
 )
 if (Test-Path -LiteralPath "$PSScriptRoot\desktop\Test-DesktopResult.ps1" -PathType Leaf) { $catalog+='desktop\DesktopResult' }

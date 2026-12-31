@@ -28,7 +28,8 @@ if ($version.FileMajorPart -ne 7 -or $version.FileMinorPart -lt 6) { throw 'Inst
 - 复用组可等 `until=tested` 后提交下一项。`tested=true` 只表示执行检查通过，仍须按原 ID 分别等 `finished` 并核对释放和断言。用 `reused`、`instanceRequestId` 核实复用，勿因未复用或中断而重复提交。
 - 旧登录留下的沙盒先用 `checkSandbox` 核查，按[本机恢复说明](references/setup.md#断网沙盒)处理。`archived=true` 表示中断已归档，保留原 ID，不重发、不自动清理。`sandboxServiceUnavailable` 时先看状态。`queued` 保留排位，`environmentFailed` 表示本次未能启动测试。`queryTimedOut=true` 时按原 ID 再查。
 - 已归档的 `staleBeforeStart` 或已核实的 `beforeCreation=true` 表示测试未启动，按环境失败报告。`previousLogin`、`previousBoot` 不能单独证明未派发。`cancellationRequested` 只说明有人请求取消，以原 ID 的最终结果为准。
-- 同一登录期内若返回 `environmentFailed` / `sandboxLost`，按原 ID 报告 `items` 已完成项、`interruptedItemId` 中断项和 `notStarted` 未启动数。已核实释放，队列自行交接。不要自动补跑或把中断项算作断言失败。
+- 同一登录期内若返回 `environmentFailed` / `sandboxLost`，按原 ID 报告 `items` 已完成项、`interruptedItemId` 中断项和 `notStarted` 未启动数。已核实释放，队列自行交接。不要自动补跑或把中断项算作断言失败。复用时按每个请求分别核对。
+- `receiptCollectionFailed` 表示宿主未收齐产物或回执，`cleanupFailed` 表示暂存输入清理失败。按环境失败报告，保留来宾退出码和原任务 ID，不自动重提。
 - 从 v0.4.1 起，RDP 队列中的 `rdp-test-runner / sandbox`（`mode=refresh`）给等待中的沙盒临时排位。仍用原沙盒 ID 查询、等待或按用户指令取消。不要把临时位置当作另一项测试，也不要为它申请会话或授权。
 - `rdp_queue` 顶层是 RDP，`sandbox` 单独排位。`deferred` 且 `admitted=false` 表示尚未入队。查询和等待用原 ID。双通道重复提交仅返回原状态。确需恢复时先查原 ID，再按本机 `-Action resumeBackground -JobId` 核对，遇到 `dispatchUnknown` 或 `needsReview` 停止派发。沙盒成功须核对各项退出码、`stopVerified`、`inputRemoved` 和项目断言。
 

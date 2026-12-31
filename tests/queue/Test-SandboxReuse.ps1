@@ -201,6 +201,133 @@ function Get-RdpLogonTime {123}
     }finally{$lock.Dispose();$worker.Dispose()}
     Check (!$store.Pending().Count -and $store.Find($a.Id).State -eq 'cancelled' -and
         $store.Find($b.Id).State -eq 'cancelled') 'transient read lock does not strand the next ticket'
+
+    # Use the real FIFO and a physical owner with one or two claimed
+    # followers. Simulate the live controller discovering an empty inventory.
+    foreach($fault in 'second','third','exit3','cancel','stop','noStart','binding','cleanup','lossAndCleanup'){
+        $g=New-Key
+        $a=Add-Request $g
+        $b=Add-Request $g -Last:($fault -ne 'third')
+        $target=if($fault -eq 'third'){Add-Request $g -Last}else{$b}
+        Start-Leader $a
+        $sim.clock=20
+        $sim.fail=$false
+        $sent=$sim.dispatch
+        & {
+            function Invoke-LabJobs($Work,$WorkRoot){
+                $sim.dispatch++
+                $sim.clock+=50
+                $job=$Work.jobs[0]
+                if($Work.id -cne $target.Id -or $fault -in 'cleanup','exit3'){
+                    $rc=if($fault -eq 'exit3'){3}else{0}
+                    $Work.results=@(@{id=$job;guest=@{id=$job;active=$true;offline=$true;timedOut=$false;exitCode=$rc}})
+                    if($rc){throw 'Guest test failed (3).'}
+                    $Work.state='completed'
+                    return
+                }
+                $Work.inFlight=@{id=$job;pid=97;sentMs=22;firstReceiptMs=29;started='t'}
+                if($fault -eq 'noStart'){$Work.inFlight.Remove('firstReceiptMs')}
+                if($fault -eq 'cancel'){throw 'Cancelled by caller.'}
+                throw 'Lost the private viewer.'
+            }
+            Invoke-SandboxReuse $a @{}
+        }
+        $state.stagedMs=1
+        $state.phase='closing'
+        $state.stopIssued=($fault -eq 'stop')
+        $caller=$identity
+        function Test-LabProcess {return $false}
+        function Get-LabInstances {}
+        Confirm-LabDisappearance $null
+        $state.phase='finished'
+        $state.finished=[datetime]::UtcNow.ToString('o')
+        $state.stopVerified=$true
+        $state.inputRemoved=($fault -notin 'cleanup','lossAndCleanup')
+        if(!$state.inputRemoved){$state.reason='cleanupFailed';$state.state='failed'}
+        Write-LabRecord result $state
+        if(!(Confirm-Final $a)){throw 'Missing live release'}
+        if($fault -eq 'binding'){
+            $corrupt=Read-RdpJson "$root\result.json"
+            $corrupt.reuse.members[0].previous=New-Key
+            Write-LabRecord result $corrupt
+            $refused=$false
+            try{Complete-SandboxMember ($store.Find($target.Id))}catch{$refused=$_.Exception.Message -eq 'Invalid slot binding.'}
+            Check ($refused -and !(Test-Path "$base\$($target.Id)\result.json")) 'refuse invalid member predecessor before publishing'
+            Write-LabRecord result $state
+        }
+        $memberHash=$null
+        if($fault -eq 'second'){
+            # Crash after the immutable receipt is written, before retirement.
+            $path="$base\$($target.Id)\result.json"
+            & {
+                function Save-Head {throw 'Injected retirement interruption.'}
+                try{Complete-SandboxMember ($store.Find($target.Id))}
+                catch{if($_.Exception.Message -cne 'Injected retirement interruption.'){throw}}
+            }
+            $memberHash=(Get-FileHash $path).Hash
+            $saved=[IO.File]::ReadAllText($path)
+            $wrong=Read-RdpJson $path
+            $wrong.inFlight.pid++
+            [IO.File]::WriteAllText($path,($wrong|ConvertTo-Json -Depth 8))
+            $refused=$false
+            try{Complete-SandboxMember ($store.Find($target.Id))}
+            catch{$refused=$_.Exception.Message -ceq 'Changed interruption evidence.'}
+            Check ($refused -and $store.Find($target.Id).State -ceq 'running') 'conflicting member receipt cannot advance the queue'
+            [IO.File]::WriteAllText($path,$saved)
+        }
+        $hash=(Get-FileHash "$root\result.json").Hash
+        Invoke-SandboxPump ($store.TryPump())
+        if($memberHash){Check ((Get-FileHash $path).Hash -ceq $memberHash) 'retire a recovered member without rewriting the receipt'}
+        $owner=Read-ChannelStatus $a.Id
+        $reply=Read-ChannelStatus $target.Id
+        $expected=if($state.inputRemoved){'completed'}else{'failed'}
+        Check ($owner.state -ceq $expected -and $owner.items[0].exitCode -eq 0 -and
+            $reply.reused -and $reply.stopVerified -and $reply.instanceRequestId -ceq $a.Id -and !$store.Pending().Count -and
+            $sim.dispatch-$sent -eq $state.reuse.members.Count -and (Get-FileHash "$root\result.json").Hash -ceq $hash) "preserve original outcome without replay on $fault"
+        if($fault -in 'second','third','binding','lossAndCleanup'){
+            Check ($reply.state -ceq 'failed' -and $reply.reason -ceq 'sandboxLost' -and !$reply.items.Count -and
+                $reply.interruptedItemId -ceq $store.Find($target.Id).ReuseJob -and $reply.notStarted -eq 0 -and
+                $reply.releaseEvidence -ceq 'verifiedVacant' -and
+                ($fault -ne 'third' -or (Read-ChannelStatus $b.Id).state -ceq 'completed')) "verified loss only for the interrupted member on $fault"
+        }elseif($fault -eq 'exit3'){
+            Check ($reply.state -ceq 'failed' -and $reply.items[0].exitCode -eq 3 -and !$reply.interruptedItemId) 'real guest failure retained'
+        }elseif($fault -eq 'cancel'){
+            Check ($reply.state -ceq 'cancelled' -and !$reply.interruptedItemId) 'cancelled member retained'
+        }elseif($fault -eq 'cleanup'){
+            Check ($owner.reason -ceq 'cleanupFailed' -and $reply.reason -ceq 'cleanupFailed' -and
+                $reply.items[0].exitCode -eq 0 -and !$reply.inputRemoved) 'consistent cleanup error on all successful requests'
+        }else{
+            Check (!$reply.interruptedItemId -and $reply.reason -cne 'sandboxLost') "missing interruption proof on $fault"
+        }
+    }
+
+    # Cancel the already tested second item while the lease waits for a third.
+    $idleGroup=New-Key
+    $first=Add-Request $idleGroup
+    $second=Add-Request $idleGroup
+    Start-Leader $first
+    $sim.clock=0
+    $sim.fail=$false
+    $dispatched=$sim.dispatch
+    & {
+        function Start-Sleep([int]$Milliseconds){
+            $sim.clock+=$Milliseconds
+            if(!$sim.idleCancel){
+                $sim.idleCancel=Request-ChannelCancellation $second.Id
+                $sim.cancelledAt=$sim.clock
+            }
+        }
+        Invoke-SandboxReuse $first @{}
+    }
+    Check ($sim.idleCancel.tested -and $sim.idleCancel.cancellationRequested -and
+        [IO.File]::Exists("$base\$($second.Id)\cancel") -and $sim.clock-$sim.cancelledAt -le 350 -and
+        $state.reuse.end -ceq 'memberCancelled') 'cancelling a tested member releases the idle lease on the next poll'
+    Finish-Leader $first
+    Invoke-SandboxPump ($store.TryPump())
+    $answer=Read-ChannelStatus $second.Id
+    Check ($store.Find($first.Id).State -ceq 'completed' -and $answer.state -ceq 'completed' -and
+        $answer.items[0].exitCode -eq 0 -and $answer.cancellationRequested -and !$store.Pending().Count -and
+        $sim.dispatch -eq $dispatched+1) 'late member cancellation preserves both results without another dispatch'
 }finally{
     $dir=Get-Item -LiteralPath $lab -Force
     if($dir.Parent.FullName -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -and
