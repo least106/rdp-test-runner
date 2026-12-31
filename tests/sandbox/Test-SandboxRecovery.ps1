@@ -95,6 +95,33 @@ function Test-WatchBinding {
     }
 }
 
+function Test-InventoryBudget {
+    $root=$temp
+    $clock=@{now=10L;tries=0}
+    $trace=[Collections.Generic.List[string]]::new()
+    function Get-LabMs { $clock.now }
+    function Start-Sleep($Seconds){$clock.now+=$Seconds*1000}
+    function Get-LabInstances { $trace.Add('inventory');$clock.now+=260L }
+    $state=@{startupMs=@{budgetMs=0L;backoffMs=0L}}
+    $begin={
+        $clock.tries++
+        $trace.Add("begin$($clock.tries)")
+        if($clock.tries -eq 3){throw 'Sampler unavailable'}
+        $clock.tries
+    }
+    $check={
+        param($sample)
+        $trace.Add("check$sample")
+        if($clock.tries -lt 3){return 'cpuBusy'}
+    }
+    Confirm-LabStartSlot -BeforeClaim -BeginBudget $begin
+    Check (($trace -join ',') -ceq 'inventory') 'Preclaim must not take the final CPU sample.'
+    $trace.Clear()
+    Confirm-LabStartSlot -BeginBudget $begin -CheckBudget $check
+    Check (($trace -join ',') -ceq 'begin1,inventory,check1,begin2,inventory,check2,begin3,inventory,check') 'CPU window was stale, sampled late or skipped a capacity check.'
+    Check ($state.startupMs.backoffMs -eq 6000 -and $state.lastBudgetBlock -ceq 'cpuBusy') 'Overlap changed backoff under pressure.'
+}
+
 function Test-InventoryDeadline {
     . "$sandboxSource\Sandbox.ps1"
     function Get-LabMs { $clock.now }
@@ -127,6 +154,7 @@ $temp=[IO.Directory]::CreateTempSubdirectory('sandbox-recovery-').FullName
 try{
     Test-RecordContention
     Test-InventoryDeadline
+    Test-InventoryBudget
     Test-WatchAck
     Test-WatchBinding
     $lab=[IO.Directory]::CreateDirectory("$temp\src\sandbox").FullName

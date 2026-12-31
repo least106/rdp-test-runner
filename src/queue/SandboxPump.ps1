@@ -134,6 +134,38 @@ function Exit-SandboxTurn($Turn) {
         $Turn.joined=$false
     }finally{Exit-RdpLifecycle $gate}
 }
+# Only a negative hint. The scheduler cannot acquire our slot while a
+# different, active ticket is first. Never reuse a view that can start work.
+# Reconcile on queue changes, owner exit, result publication or at least
+# every five seconds, even when directory notifications are lost.
+function Test-SandboxTurnBusy($Turn) {
+    $busy=$Turn.busy
+    if(!$busy -or [Environment]::TickCount64 -ge $busy.until -or
+       [IO.Directory]::GetLastWriteTimeUtc($Turn.inbox) -ne $busy.stamp -or
+       ![IO.File]::Exists("$($Turn.inbox)\$($Turn.id).turn.json")){return $false}
+    $first=$busy.tickets[0]
+    if($first.Id -ceq $Turn.id -or ![IO.File]::Exists("$($busy.prefix).turn.json")){return $false}
+    if($first.Local -and $first.Synchronous){
+        return [IO.File]::Exists("$($busy.prefix).local") -and [RdpTest.QueueStore]::Alive($first.Owner,$first.Started)
+    }
+    $first.Published -and !$first.Completed -and $first.WorkerState -ceq 'running' -and
+        [IO.File]::Exists("$($busy.prefix).json") -and ![IO.File]::Exists($busy.result)
+}
+function Update-SandboxWaitMemory($Wait) {
+    # Only this transient pwsh process. Never compact under the admission,
+    # start or lifecycle gates. Skip short waits and stable heaps.
+    $now=[Environment]::TickCount64
+    if(!$Wait.checkAt){$Wait.checkAt=$now+5000;return}
+    if($now -lt $Wait.checkAt){return}
+    $Wait.checkAt=$now+60000
+    # A young collection can leave few occupied bytes but most of the
+    # expanded segments still committed after processing an exit receipt.
+    if([GC]::GetTotalMemory($false) -lt ($Wait.live+16MB) -and
+       (!$Wait.committed -or [GC]::GetGCMemoryInfo().TotalCommittedBytes -lt ($Wait.committed+16MB))){return}
+    [GC]::Collect(2,[GCCollectionMode]::Aggressive,$true,$true)
+    $Wait.live=[GC]::GetTotalMemory($false)
+    $Wait.committed=[GC]::GetGCMemoryInfo().TotalCommittedBytes
+}
 function Enter-SandboxTurn($Ticket,$Turn,[scriptblock]$Pending) {
     if($identity.Elevated -or $config.submitterSids -notcontains $identity.UserSid -or
        $Ticket.Origin -ne $identity.Session -or $Ticket.State -cne 'queued' -or $Ticket.ClaimedAt){
@@ -144,16 +176,26 @@ function Enter-SandboxTurn($Ticket,$Turn,[scriptblock]$Pending) {
     $Turn.inbox=$inbox
     $Turn.id=[guid]::NewGuid().ToString('N')
     $Turn.sandbox=$Ticket.Id
+    $Turn.busy=$null
+    if(!$Turn.memory){$Turn.memory=@{live=0L}}
     # Use the native event-driven wait. Check the original cancellation and
     # deadline outside the lifecycle gate, never under the lane start lock.
     [RdpTest.Scheduler]::Pump($inbox,$identity.Session,$Turn.id,
         {
             if(!(& $Pending)){throw [OperationCanceledException]::new('Sandbox wait ended.')}
             Assert-SandboxLogin $Ticket
-            $Turn.gate=Enter-RdpLifecycle
+            # Pauses and handoff guards also allocate during reconciliation
+            # even though they never qualify for the busy shortcut.
+            if($Turn.joined){Update-SandboxWaitMemory $Turn.memory}
+            $Turn.skip=Test-SandboxTurnBusy $Turn
+            if(!$Turn.skip){$Turn.gate=Enter-RdpLifecycle}
         },
-        {Exit-RdpLifecycle $Turn.gate},
+        {if(!$Turn.skip){Exit-RdpLifecycle $Turn.gate}},
         {
+            # This two-ticket view always fails Scheduler.CanStart. Only a
+            # full scan under the lifecycle gate can produce a positive result.
+            if($Turn.skip){return ,$Turn.busy.tickets}
+            $Turn.busy=$null
             $rows=@(Get-RdpTurns $config $identity $inbox)
             if(!$Turn.joined){
                 $row=New-RdpTurn $identity $Turn.id refresh rdp-test-runner sandbox $rows
@@ -169,7 +211,14 @@ function Enter-SandboxTurn($Ticket,$Turn,[scriptblock]$Pending) {
             }
             $own=$rows | Where-Object id -CEQ $Turn.id
             if(!(Test-SandboxTurnOwner $own $Turn)){throw 'Sandbox turn changed.'}
-            return ,([RdpTest.Ticket[]]@($rows | ForEach-Object {$_.queueTicket}))
+            $first=$rows[0].queueTicket
+            if($first.Id -cne $Turn.id -and (($first.Local -and $first.Synchronous) -or
+               ($first.Published -and !$first.Completed -and $first.WorkerState -ceq 'running'))){
+                $Turn.busy=@{tickets=[RdpTest.Ticket[]]@($first,$own.queueTicket);until=[Environment]::TickCount64+5000
+                    stamp=[IO.Directory]::GetLastWriteTimeUtc($inbox);prefix="$inbox\$($first.Id)"
+                    result="$($config.stateRoot)\jobs\$($first.Id)\result.json"}
+            }
+            return ,([RdpTest.Ticket[]]$rows.queueTicket)
         },
         {Test-RdpDispatchAvailable $config $task},
         {throw 'A sandbox turn cannot dispatch to RDP.'},(Join-Path $config.stateRoot 'jobs'))
@@ -191,11 +240,14 @@ function Test-SandboxTurnActive($Native,$Ticket,$Turn) {
 function Request-SandboxStart($Ticket,$Turn,[scriptblock]$Pending) {
     if(Test-Path -LiteralPath "$labBase\owner.json"){return 'sandboxOccupied'}
     $cli=Join-Path (Get-LabPackage).InstallLocation 'wsb.exe'
+    # Start only the CPU clock here. Inspect the peer and current memory
+    # under the start lock after the list RPC, as on the final recheck.
+    try{$window=Get-HostSample -Begin}catch{return 'sampleUnavailable'}
     # A cancelled list RPC is not a user cancellation. Retry only this
     # read, without consuming a claim or keeping the RDP slot.
     try{if(@(Get-LabInstances -CanRetry $Pending).Count){return 'sandboxOccupied'}}
     catch{return 'sandboxServiceUnavailable'}
-    Reserve-SandboxStart $Ticket -Turn $Turn
+    Reserve-SandboxStart $Ticket -Turn $Turn -Window $window
 }
 
 function Invoke-SandboxPump($pump) {
@@ -204,6 +256,7 @@ function Invoke-SandboxPump($pump) {
     $attempts=0
     $delay=2
     $waitingId=$null
+    $memory=@{live=0L}
     try{
         while($true){
             $gate=$store.Admission()
@@ -247,7 +300,7 @@ function Invoke-SandboxPump($pump) {
                 }
                 return
             }
-            $fair=@{}
+            $fair=@{memory=$memory}
             try{
                 if($head.State -ceq 'preparing' -and !$head.ClaimedAt){
                     # The pump is exclusive. A previous owner could not issue a
@@ -313,6 +366,7 @@ function Invoke-SandboxPump($pump) {
                 }
                 if($why){
                     Exit-SandboxTurn $fair
+                    Update-SandboxWaitMemory $memory
                     if($why -ceq 'sandboxServiceUnavailable'){
                         Wait-SandboxInventory $head $why ([ref]$delay)
                         continue
@@ -323,7 +377,8 @@ function Invoke-SandboxPump($pump) {
                 }
                 $plan=@{Project=$head.Project;Suite=$head.Suite;Snapshot=$head.Snapshot;Repeat=$head.Repeat;LabId=$head.Id
                     QueueMember=$true;OnPrepared={Confirm-SandboxClaim $head};Pending=$pendingCheck
-                    BeforeCreate={Reserve-SandboxStart $head -Recheck -Turn $fair}}
+                    BeginBudget={Get-HostSample -Begin}
+                    BeforeCreate={param($window) Reserve-SandboxStart $head -Recheck -Turn $fair -Window $window}}
                 if($head.VcRuntime){$plan.VcRuntime=$head.VcRuntime}
                 if($head.SandboxApproval){$plan.SandboxApproval=$head.SandboxApproval}
                 if($head.TraceQtShortcuts){$plan.TraceQtShortcuts=$true}
@@ -344,6 +399,7 @@ function Invoke-SandboxPump($pump) {
                 $wait=$_.Exception.Data['sandboxWait']
                 if($wait -cin 'sandboxServiceUnavailable','sandboxOccupied' -and !$head.ClaimedAt -and
                    $head.State -cin 'queued','preparing' -and !(Test-Path -LiteralPath $labPath)){
+                    Update-SandboxWaitMemory $memory
                     Wait-SandboxInventory $head $wait ([ref]$delay)
                     continue
                 }
@@ -364,7 +420,7 @@ function Invoke-SandboxPump($pump) {
     }finally{if($pump){$pump.Dispose()}}
 }
 
-function Reserve-SandboxStart($Ticket,[switch]$Recheck,$Turn){
+function Reserve-SandboxStart($Ticket,[switch]$Recheck,$Turn,$Window){
     if($Recheck){
         if($Ticket.State -cne 'running' -or !$Ticket.ClaimedAt){throw 'Missing original sandbox claim.'}
         Assert-SandboxLogin $Ticket
@@ -378,7 +434,7 @@ function Reserve-SandboxStart($Ticket,[switch]$Recheck,$Turn){
                 if(!(Test-SandboxTurnActive $native $Ticket $Turn)){return 'peerBusy'}
                 $peer='idle'
             }else{$peer=Get-RdpPeer $native -HoldingSandbox:$Recheck}
-            $sample=Get-HostSample
+            $sample=Get-HostSample -Window $Window
             $budget=Get-LaneBudget $Ticket $sample $peer
             if($Turn -and !$Recheck -and !$Turn.joined -and $budget.reason -ceq 'peerBusy' -and
                (Test-SandboxTurnCandidate $native) -and (Get-LaneBudget $Ticket $sample 'idle').allowed){

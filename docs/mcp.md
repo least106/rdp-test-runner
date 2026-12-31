@@ -97,6 +97,8 @@ PowerShell 可能根据先前的非交互启动记录，在进入 MCP 前预加�
 
 调用 `rdp_wait` 并指定 `until="started"`。单项任务进入 `running` 后，核对执行端报告的 `session`、`project`、`suite`、`snapshot`、`interactive`、`managed` 和可用的 `workerPowerShell`。排队中不能根据申请的会话号认定任务已启动。若已结束，直接核对终态。
 
+前一项正在交接时，RDP 队列或后续排队任务可返回 `waitingClientAction=waitForHandoff`。等待方只需静默等待自己的 ID。即使 `waitExpired=true`，也不要催用户手动关程序。交接保护与退出请求可能先后出现，Windows 请求和实际退出结果由原任务的处理方核对。该提示不影响独立运行的沙盒。
+
 **同一快照连续测试**　先用 `rdp_inspect` 核对各用例的快照与自动授权。向 `rdp_group` 提交 2 至 8 个已登记名称组成的 JSON 数组，可重复。首项可用 `@probe`，计入总数。示例中两个负载用例都需要事先授权。
 
 ~~~json

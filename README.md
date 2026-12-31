@@ -4,7 +4,7 @@
 
 [下载安装包和校验文件](https://github.com/least106/windows-background-ui-runner/releases/latest) · [升级](docs/installation.md#升级) · [English](README.en.md) · [MIT](LICENSE)
 
-**v0.4.2** · 同一可信套件可按需短时复用断网沙盒，最多连续运行三项。默认仍为每项新建沙盒。MCP 减少了反复提交和空闲释放时的内存开销。[使用方法](docs/channels.md)
+**v0.4.3** · 前一项正在处理退出时，其他项目静默排队。断网沙盒减少了冷启动时的串行等待和长队列中的内存占用。[使用方法](docs/channels.md)
 
 ## 在 Codex 里使用
 

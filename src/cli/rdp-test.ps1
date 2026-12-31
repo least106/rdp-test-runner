@@ -471,6 +471,7 @@ try {
                     if ($item.state -ceq 'queued' -and $item.mode -ceq 'group') {
                         $summary | Add-Member NoteProperty position $item.position
                         $summary | Add-Member NoteProperty prioritized $item.prioritized
+                        if ($item.waitingClientAction) { $summary | Add-Member NoteProperty waitingClientAction $item.waitingClientAction }
                     }
                 } finally { Exit-RdpLifecycle $gate }
             }

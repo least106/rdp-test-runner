@@ -179,6 +179,22 @@ try {
     Assert-Lab ($timing.Contains('copied') -and $timing.runtime -ge $timing.copied) 'copy and runtime milestones'
     $plan=Get-Content "$inputRoot\plan.json" -Raw|ConvertFrom-Json
     Assert-Lab ($plan.timeout -eq 180 -and $plan.executable -ceq 'C:\LabInput\suite\ManualCheck.exe') 'staged plan'
+    # Exercise just the file copier from the actual guest build in this fixture.
+    # Never invoke Main, the token helper or the suite on the host.
+    $assembly=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes("$inputRoot\SandboxGuest.exe"))
+    $files=$assembly.GetType('GuestFiles',$true)
+    $parent=Join-Path $src 'guest'
+    $initial=$files::Prepare($inputRoot,$parent,$false)
+    Assert-Lab ((Get-RdpSnapshotId "$($initial)suite") -ceq $suite.Snapshot) 'initial tree includes empty directories'
+    Assert-Refused {$files::Prepare($inputRoot,$parent,$false)} 'Reused work directory'
+    [IO.File]::WriteAllText("$($initial)suite\resources\label.txt",'changed by first job')
+    $second=$files::Prepare($inputRoot,$parent,$true)
+    $third=$files::Prepare($inputRoot,$parent,$true)
+    Assert-Lab ($second -ine $third -and $initial -ine $second -and $initial -ine $third) 'independent work paths'
+    foreach($next in $second,$third){
+        Assert-Lab ([IO.Directory]::GetParent($next.TrimEnd('\')).FullName -ieq $parent -and
+            (Get-RdpSnapshotId "$($next)suite") -ceq $suite.Snapshot) 'untouched siblings on reuse'
+    }
     foreach($signal in 'gate','challenge'){[IO.File]::WriteAllText("$inputRoot\$signal.txt",'pending')}
     $stamp=Get-LabInputStamp $suite.Snapshot
     Assert-Lab ($stamp -ceq (@($suite.Snapshot,(Get-RdpFileDigest "$inputRoot\SandboxGuest.exe"),

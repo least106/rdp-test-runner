@@ -142,6 +142,7 @@ function Write-Group($Key, $Budget) {
     }
     switch ($case) {
         { $_ -in '00','06' } { $g.state='queued';$g.managed=$false;$g.session=$g.exitCode=$null
+            $g.waitingClientAction='waitForHandoff'
             foreach ($item in $items) {
                 $item.state='pending';$item.dispatched=$item.autoApproved=$false
                 foreach ($name in 'id','exitCode','processExitCode','session','workerPowerShell') { $item[$name]=$null }
@@ -244,9 +245,10 @@ function Write-Managed($Key) {
     $receipt=@{id=$Key;state='passed';mode='run';exitCode=0;session=4;project='demo';suite='smoke'
         snapshot='a'*64;managed=$true;interactive=$false;autoApproved=$true;grantId='private-grant'}
     switch ($Key.Substring(2,2)) {
+        '00' { $receipt.handoffBlocked=$true; $receipt.waitingClientAction='waitForHandoff' }
         '01' { $receipt.state='testFailed'; $receipt.exitCode=19 }
         # No worker report exists at this point. Do not synthesize any binding.
-        '02' { $receipt=@{id=$Key;state='queued';exitCode=$null} }
+        '02' { $receipt=@{id=$Key;state='queued';exitCode=$null;handoffBlocked=$true;blockedByJob='private-owner'} }
         '03' { $receipt.state='running'; $receipt.exitCode=$null }
         '10' { $receipt.Remove('project') }
         '11' { $receipt.Remove('suite') }
@@ -435,7 +437,7 @@ switch ($action) {
             ConvertTo-Json -Compress -InputObject @{id=$key;state='passed';exitCode=0;autoApproved=$false;managed=$false}
             exit 0
         }
-        ConvertTo-Json -Compress -InputObject @{id=$key;state='queued';project='demo';suite='smoke'}
+        ConvertTo-Json -Compress -InputObject @{id=$key;state='queued';project='demo';suite='smoke';waitingClientAction='private-command'}
         exit 0
     }
     submitgroup {
@@ -550,7 +552,7 @@ switch ($action) {
     $reply = Read-McpTestReply $server
     Assert-Mcp ($reply.result.protocolVersion -ceq '2025-11-25') 'Failed version negotiation.'
     Assert-Mcp ($reply.result.serverInfo.name -ceq 'rdp-test-runner' -and
-        $reply.result.serverInfo.version -ceq '0.4.2') 'Stale MCP package version.'
+        $reply.result.serverInfo.version -ceq '0.4.3') 'Stale MCP package version.'
     Assert-ProtocolError '{"jsonrpc":"2.0","method":"tools/list","id":1}' -32600
     Send-McpTestMessage $server @{jsonrpc='2.0';method='notifications/initialized'}
     Send-McpTestMessage $server @{jsonrpc='2.0';method='tools/list';id=2}
@@ -737,10 +739,17 @@ switch ($action) {
             Assert-Mcp (!$r.isError -and $v.id -ceq $guarded.requestId -and
                 $v.state -ceq ('passed','testFailed','queued','running')[$num]) "Managed receipt lost its state $num."
             if ($num -eq 2) { Assert-Mcp (!$v.project -and !$v.managed -and !$v.session) 'A queued job acquired synthetic evidence.' }
+            Assert-Mcp (($v.waitingClientAction -ceq 'waitForHandoff') -eq ($num -eq 2)) 'Wait advice should apply to the waiting job only.'
         } else {
             Assert-Mcp ($r.isError -and $v.reason -ceq 'invalidReceipt') "Invalid managed receipt $num accepted."
         }
     }
+    foreach ($r in @((Invoke-McpTestTool $server rdp_status @{jobId=(Get-ManagedId '02')}),
+                      (Invoke-McpTestTool $server rdp_wait @{jobId=(Get-ManagedId '02');waitSeconds=1}))) {
+        Assert-Mcp (!$r.isError -and $r.structuredContent.waitingClientAction -ceq 'waitForHandoff' -and
+            ($r|ConvertTo-Json -Depth 10) -notmatch 'private-') 'Status or wait lost the guard or exposed the owner.'
+    }
+    Assert-Mcp $r.structuredContent.waitExpired 'Expiring a client wait must not clear handoff advice.'
     [IO.File]::WriteAllText("$lab\bad-snapshot",'yes')
     foreach ($r in @((Invoke-McpTestTool $server rdp_projects),
         (Invoke-McpTestTool $server rdp_inspect @{project='demo';suite='smoke'}),
@@ -872,12 +881,15 @@ switch ($action) {
     Assert-Mcp ($result.structuredContent.projects -is [array] -and !$result.structuredContent.projects.Count) 'Empty projects changed shape.'
     $queued = Invoke-McpTestTool $server rdp_submit ($submit+@{impact='blocking';neededBy='2030-01-02T12:00:00Z'})
     Assert-Mcp (!$queued.isError -and $queued.structuredContent.id -ceq $id) 'Submission mapping or guard changed.'
+    Assert-Mcp (!$queued.structuredContent.waitingClientAction) 'Arbitrary action passed through the queue projection.'
     $submit.requestId = 'c'*32
     $unsafe = Invoke-McpTestTool $server rdp_submit ($submit+@{impact='blocking';neededBy='2030-01-02T12:00:00Z'})
     Assert-Mcp ($unsafe.isError -and $unsafe.structuredContent.reason -ceq 'invalidReceipt') 'Unguarded replay returned as success.'
     $large = Invoke-McpTestTool $server rdp_status @{jobId=('d'*32)}
     Assert-Mcp ($large.isError -and $large.structuredContent.reason -ceq 'receiptTooLarge') 'Output size limit lost.'
     $queue = Invoke-McpTestTool $server rdp_queue
+    Assert-Mcp ($queue.structuredContent.waitingClientAction -ceq 'waitForHandoff' -and
+        !$queue.structuredContent.items[0].waitingClientAction) 'Review task should advise only waiting clients.'
     Assert-Mcp ($queue.structuredContent.items[0].mode -ceq 'review' -and ($queue|ConvertTo-Json -Depth 10) -notmatch 'private-') 'Leaked review or app data.'
     $failure = Invoke-McpTestTool $server rdp_status @{jobId=$id}
     $content = $failure.content[0].text | ConvertFrom-Json
@@ -894,6 +906,7 @@ switch ($action) {
         $r=Invoke-McpTestTool $server rdp_group $group
         $g=$r.structuredContent
         Assert-Mcp (!$r.isError -and $g.id -ceq $group.requestId -and $g.state -ceq 'queued' -and
+            $g.waitingClientAction -ceq 'waitForHandoff' -and
             $g.items.Count -eq 3 -and !$g.items[0].id -and $g.budgetSeconds -eq $budget -and $g.sequence -eq 2 -and
             ($r|ConvertTo-Json -Depth 12) -notmatch 'private-|originSessionId|owner') 'Queued group mapping or redaction changed.'
     }

@@ -140,7 +140,7 @@ function Save-LabCheckpoint { Write-LabRecord checkpoint $state }
 
 # Only the list operation is retryable. Before a queued claim the pump
 # still owns the wait. Afterwards this controller must retain the claim.
-function Confirm-LabStartSlot([switch]$BeforeClaim,[scriptblock]$CheckBudget,[scriptblock]$Pending) {
+function Confirm-LabStartSlot([switch]$BeforeClaim,[scriptblock]$CheckBudget,[scriptblock]$Pending,[scriptblock]$BeginBudget) {
     $deadline=[math]::Min(420000L,(Get-LabMs)+60000L)
     $delay=2
     $reason='sandboxServiceUnavailable'
@@ -148,6 +148,12 @@ function Confirm-LabStartSlot([switch]$BeforeClaim,[scriptblock]$CheckBudget,[sc
         if(!$BeforeClaim -and [IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
         if((Get-LabMs) -ge $deadline){throw $reason}
         $available=$false
+        # No capacity decision survives staging or a backoff. If the optional
+        # early read fails, CheckBudget still takes a full, fresh sample.
+        $window=$null
+        if($CheckBudget -and $BeginBudget){
+            try{$window=& $BeginBudget}catch{$window=$null}
+        }
         try{
             $busy=@(Get-LabInstances -CanRetry {
                 (!$Pending -or (& $Pending)) -and ($BeforeClaim -or ![IO.File]::Exists("$root\cancel")) -and
@@ -177,7 +183,7 @@ function Confirm-LabStartSlot([switch]$BeforeClaim,[scriptblock]$CheckBudget,[sc
             # Staging and the list RPC may outlive the original sample.
             # Recheck both lanes, then release the start gate before sleeping.
             $budgetStart=Get-LabMs
-            try{$reason=& $CheckBudget}
+            try{$reason=& $CheckBudget $window}
             finally{
                 if($state.startupMs){$state.startupMs.budgetMs+=(Get-LabMs)-$budgetStart}
             }

@@ -497,6 +497,8 @@ finally { Exit-RdpLocalTurn $slot }
         !(Test-Path "$inbox\$($p.id).json")) 'Priority bypassed a pause or guard.'
     $v=Invoke-TestCli @('resumeQueue')
     Require (!$v.paused -and $v.items[0].state -eq 'blockedByApps' -and $v.items[1].id -eq $p.id) 'Resume ignored the active guard.'
+    Require (!$v.items[0].waitingClientAction -and $v.items[1].waitingClientAction -ceq 'waitForHandoff' -and
+        (Invoke-TestCli @('status',$p.id)).waitingClientAction -ceq 'waitForHandoff') 'Only followers should receive handoff advice.'
     $v=Invoke-TestCli @('review',$heavy.id,'--offer',$heavy.exitReview.offerId,'--choice','keep')
     Require ($v.handoffBlocked -and $v.exitReview.state -eq 'kept') 'Keep overrode a guard.'
     [IO.File]::WriteAllText("$lab\900111.observed",'exited')
@@ -604,6 +606,8 @@ finally { Exit-RdpLocalTurn $slot }
     $until=$pending.exitReview.handoffUntil
     Require ($pending.reviewPending -and $until -and $view.count -eq 3 -and
         $view.items[0].state -ceq 'awaitingExitChoice' -and $view.items[0].handoffUntil -ceq $until -and
+        !$view.items[0].waitingClientAction -and $view.items[1].waitingClientAction -ceq 'waitForHandoff' -and
+        $view.items[2].waitingClientAction -ceq 'waitForHandoff' -and
         $view.items[1].id -ceq $partner -and $view.items[2].id -ceq $p.id -and
         ([datetimeoffset]::Parse($until)-[datetimeoffset]::Parse($heldJob.exitReview.offeredAt)).TotalSeconds -eq 60) 'Lost the failed test handoff.'
     $null=Invoke-TestCli @('review',$heldId,'--offer',$partner,'--choice','showUac') 1 '*mismatched*'
@@ -614,6 +618,8 @@ finally { Exit-RdpLocalTurn $slot }
     $view=Invoke-TestCli @('queue')
     Require ($chosen.exitReview.state -ceq 'requested' -and $chosen.exitCode -eq 19 -and
         $view.items[0].id -ceq $offerKey -and $view.items[0].mode -ceq 'review' -and
+        !$view.items[0].waitingClientAction -and $view.items[1].waitingClientAction -ceq 'waitForHandoff' -and
+        $view.items[2].waitingClientAction -ceq 'waitForHandoff' -and
         !$child.HasExited -and !(Test-Path "$inbox\$partner.local") -and !(Test-Path "$inbox\$($p.id).json")) 'Review lost the original slot.'
     $folder="$lab\state\jobs\$offerKey"
     [void][IO.Directory]::CreateDirectory($folder)

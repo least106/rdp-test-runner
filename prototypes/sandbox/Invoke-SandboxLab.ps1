@@ -15,6 +15,7 @@ param(
     [Parameter(ParameterSetName='Run')][ValidatePattern('\A[a-f0-9]{32}\z')][string]$SandboxApproval,
     [Parameter(ParameterSetName='Run')][scriptblock]$OnPrepared,
     [Parameter(ParameterSetName='Run')][scriptblock]$Pending,
+    [Parameter(ParameterSetName='Run')][scriptblock]$BeginBudget,
     [Parameter(ParameterSetName='Run')][scriptblock]$BeforeCreate,
     [Parameter(ParameterSetName='Run')][string]$ReuseGroup,
     [Parameter(ParameterSetName='Run')][scriptblock]$OnReuse,

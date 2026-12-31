@@ -94,6 +94,8 @@ Generate and save a new `requestId` for each new test. Use `[guid]::NewGuid().To
 
 Call `rdp_wait` with `until="started"`. For a single `running` job, verify the worker's `session`, `project`, `suite`, `snapshot`, `interactive`, `managed` and, when available, `workerPowerShell`. A requested session ID on a queued job does not prove that it started. If the job has already finished, check the final result.
 
+When the RDP queue or a queued job returns `waitingClientAction=waitForHandoff`, wait silently on your own ID, even after `waitExpired=true`. The previous job may still be preparing its Windows consent request. Leave cleanup to the client handling that job. Independent sandbox tests can continue.
+
 **One snapshot, multiple workloads.** Check each suite's snapshot and approval with `rdp_inspect`. Pass `rdp_group` a JSON array of 2–8 registered names. Repeats are allowed. An optional first `@probe` counts toward the limit. Both workloads in this example need prior approval.
 
 ~~~json

@@ -8,14 +8,17 @@ using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 // This file is compiled into an ephemeral executable for the sandbox only.
 internal static class SandboxGuest {
     const string Input=@"C:\LabInput\", Output=@"C:\LabOutput\";
-    static readonly JavaScriptSerializer Json=new JavaScriptSerializer();
-    static readonly int Session=Process.GetCurrentProcess().SessionId;
+    // The initial login process only drops privileges. Leave the serializer
+    // cold until the restricted child actually needs the plan.
+    static readonly Lazy<JavaScriptSerializer> Json=new Lazy<JavaScriptSerializer>();
+    static int Session;
     sealed class Plan {
         public string[] ids {get;set;}
         public string executable {get;set;}
@@ -39,7 +42,7 @@ internal static class SandboxGuest {
 
     static void Write(string name,object value) {
         using(var f=new FileStream(Output+name+".json",FileMode.CreateNew,FileAccess.Write,FileShare.None))
-        using(var writer=new StreamWriter(f,new UTF8Encoding(false))) writer.WriteLine(Json.Serialize(value));
+        using(var writer=new StreamWriter(f,new UTF8Encoding(false))) writer.WriteLine(Json.Value.Serialize(value));
     }
     // Constructed only inside the verified, restricted guest. Keep watching while the
     // main thread copies files or waits for the next gate, including between tests.
@@ -188,25 +191,8 @@ internal static class SandboxGuest {
             return GetUserObjectInformation(desktop,2,name,512,out size) && name.ToString()=="Default";
         } finally { CloseDesktop(desktop); }
     }
-    // The redirected drive is a transport, not the test working directory.
-    // Native DLL loading and current-directory semantics differ on redirected drives.
-    static void CopyTree(string source,string target) {
-        Directory.CreateDirectory(target);
-        // One directory listing per mapped folder, including empty directories.
-        foreach(var entry in new DirectoryInfo(source).GetFileSystemInfos()) {
-            var path=Path.Combine(target,entry.Name);
-            if(entry is DirectoryInfo) CopyTree(entry.FullName,path);
-            else File.Copy(entry.FullName,path);
-        }
-    }
-    static readonly string Local=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SandboxLab") + @"\";
-    static string Prepare(bool isolate) {
-        // Never run the next submission from a tree writable by its predecessor.
-        string dir=isolate ? Local+Guid.NewGuid().ToString("N")+@"\" : Local;
-        if(isolate && (Directory.Exists(dir) || File.Exists(dir))) throw new IOException("Reused work directory.");
-        CopyTree(Input+"suite",dir+"suite");
-        if(Directory.Exists(Input+"runtime")) CopyTree(Input+"runtime",dir+"runtime");
-        return dir;
+    static string Prepare(bool subsequent) {
+        return GuestFiles.Prepare(Input,Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),subsequent);
     }
     // A fresh challenge in the read-only mapping proves that this guest still sees the
     // original host input. An old ready.json or a reused sandbox GUID cannot answer it.
@@ -238,6 +224,8 @@ internal static class SandboxGuest {
     }
     static int Main(string[] args) {
         var startup=Stopwatch.StartNew();
+        var entered=DateTime.UtcNow.ToString("o");
+        using(var self=Process.GetCurrentProcess()) Session=self.SessionId;
         if(!String.Equals(Application.ExecutablePath,Input+"SandboxGuest.exe",StringComparison.OrdinalIgnoreCase)
            || !String.Equals(Environment.UserName,"WDAGUtilityAccount",StringComparison.OrdinalIgnoreCase)
            || !Environment.UserInteractive || Session<=0) return 2;
@@ -257,14 +245,27 @@ internal static class SandboxGuest {
                 }
                 if(admin || integrity!="S-1-16-8192" || !OnDefault() || !Offline())
                     throw new InvalidOperationException("Expected a medium-integrity offline interactive desktop.");
-                plan=Json.Deserialize<Plan>(File.ReadAllText(Input+"plan.json"));
-                if(plan.trace) trace=new ForegroundTrace();
-                long preflightMs=startup.ElapsedMilliseconds;
-                work=Prepare(plan.isolate);
-                long copyMs=startup.ElapsedMilliseconds-preflightMs;
+                // Both inputs are read-only. Only fixed paths are copied, never
+                // a path from the plan. Join even on an invalid plan. No job or
+                // ready receipt may escape before both operations succeed.
+                long checkedMs=startup.ElapsedMilliseconds,copyStart=0,copyEnd=0;
+                var copy=Task.Run(() => {
+                    copyStart=startup.ElapsedMilliseconds;
+                    string dir=Prepare(false);
+                    copyEnd=startup.ElapsedMilliseconds;
+                    return dir;
+                });
+                long preflightMs;
+                try {
+                    plan=Json.Value.Deserialize<Plan>(File.ReadAllText(Input+"plan.json"));
+                    if(plan.trace) trace=new ForegroundTrace();
+                    preflightMs=startup.ElapsedMilliseconds;
+                } finally { work=copy.GetAwaiter().GetResult(); }
+                long copyMs=copyEnd-copyStart;
+                long overlapMs=Math.Max(0,Math.Min(copyEnd,preflightMs)-copyStart);
                 var size=Screen.PrimaryScreen.Bounds;
                 Write("ready",new { boot=Boot,session=Session,admin,integrity,offline=true,desktop="Default",
-                    preflightMs,copyMs,
+                    entered,checkedMs,preflightMs,copyMs,overlapMs,preparedMs=startup.ElapsedMilliseconds,
                     restricted=args.Length==1, width=size.Width,height=size.Height });
                 published=true;
             }
@@ -337,5 +338,28 @@ internal static class SandboxGuest {
                 elapsedMs=clock.ElapsedMilliseconds,exitCode,observations,foreground,timedOut,active,offline});
             return exitCode==0 && active && offline;
         }
+    }
+}
+
+// Stage redirected files locally for native DLL loading and cwd semantics.
+internal static class GuestFiles {
+    static void CopyTree(string source,string target) {
+        Directory.CreateDirectory(target);
+        foreach(var entry in new DirectoryInfo(source).GetFileSystemInfos()) {
+            var path=Path.Combine(target,entry.Name);
+            if(entry is DirectoryInfo) CopyTree(entry.FullName,path);
+            else File.Copy(entry.FullName,path);
+        }
+    }
+    public static string Prepare(string source,string parent,bool subsequent) {
+        // The first tree is fresh regardless of the plan. Later submissions
+        // use unpredictable siblings, never a child of the previous tree.
+        string leaf=subsequent ? "SandboxLab-"+Guid.NewGuid().ToString("N") : "SandboxLab";
+        string dir=Path.Combine(parent,leaf);
+        if(Directory.Exists(dir) || File.Exists(dir)) throw new IOException("Reused work directory.");
+        CopyTree(Path.Combine(source,"suite"),Path.Combine(dir,"suite"));
+        string runtime=Path.Combine(source,"runtime");
+        if(Directory.Exists(runtime)) CopyTree(runtime,Path.Combine(dir,"runtime"));
+        return dir+@"\";
     }
 }

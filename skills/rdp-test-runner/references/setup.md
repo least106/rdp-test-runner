@@ -144,6 +144,7 @@ foreach ($name in 'RdpCore.dll','RdpDesktop.exe','RdpCleanup.exe','StartupManage
 交互测试结束时，执行器检查本轮在专用 RDP 新观察到的外部窗口进程。覆盖显示器的非最小化窗口自动受保护。对退出全屏后仍可能占用资源的程序，可在 `requiresInteraction: true` 的套件里配置 `"highLoadApps": ["Render.exe"]`，或在本轮 `run -Mode interactive -SessionId $session`、`resume -SessionId $session` 加 `-HighLoadApps 'Render.exe|Viewer.exe'`。两份名单合并，每份最多 16 个不同的 EXE 文件名，不接受路径和通配符。名称仅用于暂停交接，不能用于授权退出。
 
 - 用 `-Action queue` 查看 `paused`、`handoffBlocked` 和 `blockingApps`。出现 `blockedByApps` 时原结果已经可读。即使选择保留、无人回答、UAC 被拒绝或已过期，后续测试仍排队。按原会话、PID 和创建时间确认所有阻塞实例已退出或被替换，才自动交接。核对失败保持等待。
+- 按任务 ID 分工。`waitingClientAction=waitForHandoff` 表示后续任务静默等待原 ID 或原命令。旧版没有该字段时同样处理。不能从交接保护、排位、`review` 或等待超时推断 UAC 结果，不能因此请用户关程序或另发请求。只有原任务处理方或独立领取到有效提醒的客户端跟进退出。原任务的自动流程和补问都结束后，复查仍需处理的实例再决定是否说明人工操作。
 - `-Action pause` 暂停本安装下同一提交账号的后续派发，运行中的测试继续。已接入的旧入口也等待，暂停期间不会创建新桌面。`-Action resumeQueue` 只撤销手动暂停。暂停跨对话保留，排队任务仍有原来的两小时上限。恢复无需重新提交。
 - `-Action resources` 按需查询阻塞实例的工作集、最忙 GPU 引擎百分比和独立显存字节。无计数器或身份无法核实时指标可能为空。不会根据读数自动关闭、挂起、最小化或切换窗口，暂停队列也不会释放现有显存。
 - 在原测试桌面正常退出应用，或按已核实的本轮清单亲自确认一次 Windows UAC。经用户明确同意保留程序并接受干扰时，才可从原提交会话执行 `-Action allowHandoff -JobId $originalId`。仅放行这一项并记入回执，不清除手动暂停，不终止进程。普通小窗口仍按原交接等待规则处理。

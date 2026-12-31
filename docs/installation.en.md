@@ -2,11 +2,11 @@
 
 [Home](../README.en.md) · [中文](installation.md) · [Download ZIP and SHA-256](https://github.com/least106/windows-background-ui-runner/releases/latest)
 
-## v0.4.2
+## v0.4.3
 
-From v0.4.1, v0.4.0, a v0.4 preview or v0.3.22, [queue the upgrade](#upgrade) directly. Update the runner first. Once its self-check passes, install the Skill from the same ZIP. The upgrade waits for an active sandbox to release and keeps manual RDP sessions connected. Check the original job ID after an interruption. Upgrades never replay tests.
+From v0.4.2, v0.4.1, v0.4.0, a v0.4 preview or v0.3.22, [queue the upgrade](#upgrade) directly. Update the runner first. Once its self-check passes, install the Skill from the same ZIP. The upgrade waits for an active sandbox to release and keeps manual RDP sessions connected. Check the original job ID after an interruption. Upgrades never replay tests.
 
-Existing RDP entry points work unchanged. Windows Sandbox remains optional. [Two-lane execution](mcp.en.md#two-lane-execution) requires 64-bit PowerShell 7.6+. For offline tests, enable Windows Sandbox, check for Microsoft package version 0.8.114.0 and grant access to each reviewed snapshot separately. A fresh sandbox is the default. Use `reuseGroup` only when sharing guest state is acceptable. Reconnect MCP and check for server version `0.4.2`, tool `rdp_plan` and the `reuseGroup` parameter on `rdp_submit`. The host assemblies use version `0.4.2.0`.
+Existing RDP entry points work unchanged. Windows Sandbox remains optional. [Two-lane execution](mcp.en.md#two-lane-execution) requires 64-bit PowerShell 7.6+. For offline tests, enable Windows Sandbox, check for Microsoft package version 0.8.114.0 and grant access to each reviewed snapshot separately. A fresh sandbox is the default. Use `reuseGroup` only when sharing guest state is acceptable. Reconnect MCP and check for server version `0.4.3` and the `waitForHandoff` guidance on `rdp_wait`. Waiting clients keep their original job IDs and leave exit prompts to the previous job. The host assemblies use version `0.4.3.0`.
 
 ## Requirements
 

@@ -150,6 +150,7 @@ v0.3.16 起，查询受限时按会话和创建时间复核原 PID。`exited` �
 - `paused` 表示手动暂停。暂停不会中断运行中的测试。
 - `awaitingExitChoice` 表示等待本次退出选择。没有保护项时，默认 60 秒后让出队列位置。
 - `blockedByApps` 表示还有全屏或指定的高负载程序，或无法确认它们已退出。恢复队列不会解除这项保护。
+- 后续任务看到 `waitingClientAction=waitForHandoff` 时静默等待自己的 ID 或原命令。前一项可能还在准备退出确认，请勿据此催用户手动关闭。
 - 交互测试结束时，如果高负载程序同时列入本轮退出清单，即使窗口还没出现，执行器也会按测试会话、完整路径和启动时间检查它。仅凭这项检查只能暂缓交接，不能授权退出。
 
 [暂停、恢复与交接保护](../skills/rdp-test-runner/references/setup.md#测试桌面交接保护) · [多项目排队](../skills/rdp-test-runner/references/setup.md#多项目排队) · [接收完成通知](../skills/rdp-test-runner/references/setup.md#把结果送回当前对话) · [接入已有调度器](../skills/rdp-test-runner/references/setup.md#接入已有调度器)

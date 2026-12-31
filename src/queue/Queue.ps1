@@ -275,6 +275,7 @@ function Test-RdpGroupReceipt($Inbox,[string]$Id) {
 
 function Get-RdpQueueView($Inbox,$Turns) {
     $index=0
+    $handoffAhead=$false
     foreach ($turn in $Turns) {
         $id=$turn.id
         $index++
@@ -284,9 +285,13 @@ function Get-RdpQueueView($Inbox,$Turns) {
         $mode=if (Test-RdpUpdateTurn $turn) { 'update' }
             elseif ($turn.kind -cin 'refresh','legacy' -and $turn.suite -ceq 'group' -and [IO.File]::Exists("$Inbox\$id.group.json")) { 'group' }
             else { $turn.kind }
-        [pscustomobject]@{id=$id;position=$index;sequence=$turn.sequence;state=$state;mode=$mode;prioritized=($turn.priorityOrder -gt 0)
+        $row=[ordered]@{id=$id;position=$index;sequence=$turn.sequence;state=$state;mode=$mode;prioritized=($turn.priorityOrder -gt 0)
             recoveryPending=$turn.queueTicket.RecoveryPending;coordinatorRecovered=($turn.recovery.attempts -eq 1)
             project=$turn.project;suite=$turn.suite;queuedAt=$turn.queuedAt;ageSeconds=$wait;handoffUntil=$turn.handoffUntil}
+        # Only advise followers. An exit choice or review says nothing about UAC delivery.
+        if ($mode -ceq 'review' -or $state -cin 'blockedByApps','awaitingExitChoice') { $handoffAhead=$true }
+        elseif ($handoffAhead -and $state -ceq 'queued') { $row.waitingClientAction='waitForHandoff' }
+        [pscustomobject]$row
     }
 }
 
