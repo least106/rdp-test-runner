@@ -8,7 +8,7 @@ function Get-RdpRunnerFiles {
     'Set-PicPickStartup.ps1','PicPickStartup.cs','Restore-PicPickStartup.cmd','Get-StartupDiagnostics.ps1',
     'Worker.ps1','WorkerSupport.ps1','JobProcess.cs','Observation.cs','JobView.cs','ViewClient.cs','Group.ps1','LegacyGroup.ps1',
     'ProcessActivity.cs','Launch.cs','ExitReview.cs',
-    'Admission.ps1','Channels.ps1','Invoke-BackgroundTest.ps1','Invoke-NativeHandoff.ps1','LaneStore.cs','RdpLane.ps1','Routing.ps1','SandboxPump.ps1',
+    'Admission.ps1','Channels.ps1','Invoke-BackgroundTest.ps1','Invoke-NativeHandoff.ps1','LaneStore.cs','RdpLane.ps1','Routing.ps1','SandboxPump.ps1','SandboxReuse.ps1',
     'Archive.ps1','GuestToken.cs','Invoke-SandboxLab.ps1','LabWatch.cs','PrivateDisplay.cs','Recovery.ps1','Sandbox.ps1','SandboxGuest.cs','Set-SandboxApproval.ps1',
     'Queue.ps1','External.ps1','ExitChoices.ps1','rdp-test.ps1','Invoke-ConsoleTest.ps1','Register-Project.ps1','Remove-RunnerTask.ps1','probe\Test-Desktop.ps1'
 }
@@ -104,17 +104,29 @@ function Get-RdpSnapshotId([string]$Root, [string]$RebuiltExe) {
     [string[]]$files = @(Get-RdpSnapshotFiles $Root -IncludeDirectories)
     [Array]::Sort($files, [StringComparer]::Ordinal)
     $index = [Text.StringBuilder]::new()
-    foreach ($file in $files) {
-        $hash = if ($file.EndsWith('\')) { 'directory' }
-            elseif ($RebuiltExe -and [string]::Equals($file,$RebuiltExe,[StringComparison]::Ordinal)) { 'rebuilt-exe' }
+    # One read buffer per verification. A large FileStream buffer per member
+    # causes repeated full collections on deployments with many small files.
+    # Never reuse file digests across files, calls or approval checks.
+    $buffer = [byte[]]::new(131072)
+    $sha = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+    try {
+        foreach ($file in $files) {
+            if ($file.EndsWith('\')) { $hash = 'directory' }
+            elseif ($RebuiltExe -and [string]::Equals($file,$RebuiltExe,[StringComparison]::Ordinal)) { $hash = 'rebuilt-exe' }
             else {
-            Get-RdpFileDigest ([IO.Path]::Combine($Root,$file))
+                $stream = [IO.FileStream]::new([IO.Path]::Combine($Root,$file),'Open','Read','Read',1,'SequentialScan')
+                try {
+                    while (($n = $stream.Read($buffer,0,$buffer.Length)) -gt 0) {
+                        $sha.AppendData($buffer,0,$n)
+                    }
+                } finally { $stream.Dispose() }
+                $hash = [BitConverter]::ToString($sha.GetHashAndReset()).Replace('-','')
+            }
+            $null = $index.Append($hash).Append(' ').Append($file).Append([char]10)
         }
-        $null = $index.Append($hash).Append(' ').Append($file).Append([char]10)
-    }
-    $algorithm = [Security.Cryptography.SHA256]::Create()
-    try { [BitConverter]::ToString($algorithm.ComputeHash([Text.Encoding]::UTF8.GetBytes($index.ToString()))).Replace('-','').ToLowerInvariant() }
-    finally { $algorithm.Dispose() }
+        $sha.AppendData([Text.Encoding]::UTF8.GetBytes($index.ToString()))
+        [BitConverter]::ToString($sha.GetHashAndReset()).Replace('-','').ToLowerInvariant()
+    } finally { $sha.Dispose() }
 }
 
 function ConvertTo-RdpSuite {

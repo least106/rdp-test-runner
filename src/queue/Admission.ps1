@@ -1,10 +1,18 @@
 #requires -Version 7.6
 # Observe native state outside the admission lock. Never open, release or choose a manual session here.
-function Get-HostSample {
+function Measure-AdmissionStep($Timing,[string]$Name) {
+    if(!$Timing){return}
+    $now=$Timing.clock.ElapsedMilliseconds
+    $Timing.parts[$Name]=$now-$Timing.last
+    $Timing.last=$now
+}
+function Get-HostSample([switch]$Begin,$Window) {
     if(!('SandboxLab.HostBudget' -as [type])){
         $source=if($installed){"$PSScriptRoot\HostBudget.cs"}else{"$PSScriptRoot\..\core\HostBudget.cs"}
         Add-Type -LiteralPath $source
     }
+    if($Begin){return [SandboxLab.HostBudget]::BeginSample()}
+    if($Window){return $Window.Finish()}
     [SandboxLab.HostBudget]::Sample()
 }
 function Get-RouteView($Ticket) {
@@ -122,9 +130,10 @@ function Get-NativeQueuePreview {
             handoffBlocked=$false;items=@();preview=$true}
     }finally{Exit-RdpLifecycle $gate}
 }
-function Resolve-ChannelPlan($Ticket,[switch]$PreviewOnly) {
+function Resolve-ChannelPlan($Ticket,[switch]$PreviewOnly,[hashtable]$Evidence,[hashtable]$Timing) {
     $bound=Resolve-RdpSuite $config $Ticket.Project $Ticket.Suite $identity.UserSid
     if($bound.Snapshot -cne $Ticket.Snapshot){throw 'Registered snapshot changed.'}
+    Measure-AdmissionStep $Timing snapshot
     $requirements=Get-RdpRequirements $bound
     $eligible=Test-LabSuite $bound $requirements
     $Ticket.EffectiveLoad=Get-EffectiveLoad $Ticket $bound $requirements
@@ -140,15 +149,24 @@ function Resolve-ChannelPlan($Ticket,[switch]$PreviewOnly) {
         }
     }
 
+    Measure-AdmissionStep $Timing eligibility
     $head=Get-SandboxHead
+    Measure-AdmissionStep $Timing queueRead
+    $window=$null
     $context=[pscustomobject]@{Eligible=$eligible;SandboxAvailable=$false;SandboxBusy=($null -ne $head)
         RdpAvailable=$false;RdpBusy=$false;Warm=$false;PreferRdp=$false;managedState='unchecked';externalSession=$null}
     $rdpOnly=$Ticket.SessionId -or $Ticket.RequiresHost -or $Ticket.Network -eq 'required'
     if(!$rdpOnly -and $eligible -and ($Ticket.Requested -eq 'sandbox' -or
         ($Ticket.Requested -eq 'auto' -and $Ticket.Portable))){
+        # Count package/inventory time toward the CPU sample, including when
+        # a known pending owner already proves that the sandbox lane is busy.
+        $window=Get-HostSample -Begin
+        Measure-AdmissionStep $Timing sampleInit
         try{
             $cli=Join-Path (Get-LabPackage).InstallLocation 'wsb.exe'
+            Measure-AdmissionStep $Timing package
             $context.SandboxBusy=$context.SandboxBusy -or @(Get-LabInstances).Count -gt 0
+            Measure-AdmissionStep $Timing inventory
             $context.SandboxAvailable=$true
         }catch{
             # Only expose a fixed diagnostic. The local exception can contain
@@ -163,9 +181,11 @@ function Resolve-ChannelPlan($Ticket,[switch]$PreviewOnly) {
             }
         }
     }
-    $native=if($PreviewOnly){Get-NativeQueuePreview}else{Get-RdpLaneQueue}
+    $native=if($PreviewOnly){Get-NativeQueuePreview}else{Get-RdpLaneQueue -ForBudget}
     $context.RdpBusy=[bool]($native.count -or $native.paused -or $native.handoffBlocked)
-    $sample=Get-HostSample
+    Measure-AdmissionStep $Timing native
+    $sample=Get-HostSample -Window $window
+    Measure-AdmissionStep $Timing sample
     if($Ticket.Requested -in 'rdp','auto' -and !$Ticket.SessionId -and $Ticket.Network -ne 'offline' -and $Ticket.Repeat -eq 1){
         $inspect=Invoke-RdpLaneCli @('inspect','--project',$Ticket.Project,'--suite',$Ticket.Suite)
         $desktop=Invoke-RdpLaneCli @('desktop')
@@ -209,6 +229,7 @@ function Resolve-ChannelPlan($Ticket,[switch]$PreviewOnly) {
         return [pscustomobject]@{id=$Ticket.Id;state='blocked';channel='none';reason=$route.reason;context=$context;admitted=$false}
     }
     $Ticket.Channel=$route.channel
+    if($Ticket.Channel -eq 'sandbox' -and $null -ne $Evidence){$Evidence.suite=$bound}
     if($ApprovedOnly -and $Ticket.Channel -eq 'sandbox'){
         if(!$grant){throw 'Sandbox approval missing or changed.'}
         $Ticket.SandboxApproval=$grant.grantId
@@ -219,9 +240,14 @@ function Resolve-ChannelPlan($Ticket,[switch]$PreviewOnly) {
     $peer=if($Ticket.Channel -eq 'rdp'){Get-SandboxPeer $head}
         elseif($PreviewOnly -and $context.RdpBusy){'active'}else{Get-RdpPeer $native}
     $budget=Get-LaneBudget $Ticket $sample $peer
-    [pscustomobject]@{id=$Ticket.Id;state='planned';admitted=$false;channel=$Ticket.Channel;reason=$route.reason
+    Measure-AdmissionStep $Timing routing
+    $answer=[pscustomobject]@{id=$Ticket.Id;state='planned';admitted=$false;channel=$Ticket.Channel;reason=$route.reason
         routing=(Get-RouteView $Ticket);context=$context;budget=$budget;requiresExternalDecision=($Ticket.SessionId -gt 0)
         scriptReviewRequired=$reviewRequired}
+    if($Ticket.PSObject.Properties['ReuseGroup'] -and $Ticket.ReuseGroup){
+        $answer|Add-Member NoteProperty reuseGroup $Ticket.ReuseGroup
+    }
+    $answer
 }
 
 function Test-SameRequest($Ticket,$Known) {

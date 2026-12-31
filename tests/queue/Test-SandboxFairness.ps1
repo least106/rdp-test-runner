@@ -6,6 +6,7 @@ $src=& "$PSScriptRoot\..\Get-TestRunner.ps1"
 . "$src\Common.ps1"
 . "$src\Session.ps1"
 . "$src\Queue.ps1"
+. "$src\RdpLane.ps1"
 . "$src\Routing.ps1"
 . "$src\Admission.ps1"
 Add-Type -Path "$src\LaneStore.cs"
@@ -28,9 +29,19 @@ function Get-RdpTask { 'fake' }
 function Assert-SandboxLogin($Ticket) { if($Ticket.OriginLogon -ne $sim.logon){throw 'Session changed'} }
 function Test-RdpTaskBusy { $false }
 function Get-HostSample { @{FreeMiB=$sim.free;CommitFreeMiB=$sim.commit;CpuPercent=$sim.cpu} }
-function Get-RdpLaneQueue { Get-RdpQueueControl $inbox @(Get-RdpTurns $config $identity $inbox) }
+function Get-RdpConfiguration {
+    if($sim.changedConfig){return $sim.changedConfig}
+    $config
+}
+function Invoke-RdpLaneCli($Tokens) {
+    if($Tokens[0] -ne 'queue'){throw 'Unexpected native command'}
+    $sim.cliReads++
+    Get-RdpQueueControl $inbox @(Get-RdpTurns $config $identity $inbox)
+}
 function Enter-RdpLifecycle {
+    param([switch]$QueueOnly,[int]$Milliseconds)
     if($sim.gates){throw 'Nested lifecycle lock'}
+    if($QueueOnly){$sim.budgetReads++}
     $sim.gates++
 }
 function Exit-RdpLifecycle { $sim.gates-- }
@@ -52,11 +63,27 @@ try{
     Copy-Item -LiteralPath "$src\SandboxPump.ps1" -Destination $root
     [IO.File]::WriteAllText("$root\Channels.ps1",'# Use the private state and test doubles above.')
     . "$root\SandboxPump.ps1"
+    $sim.cliReads=$sim.budgetReads=0
+    Expect ((Get-RdpLaneQueue -ForBudget).count -eq 0 -and !$sim.gates) 'empty admission reads the native queue under a short gate'
+    [IO.File]::WriteAllText("$inbox\queue.pause.json",'{}')
+    Expect ((Get-RdpLaneQueue -ForBudget).paused -and !$sim.gates) 'new pause is visible without an estimate query'
+    [IO.File]::Delete("$inbox\queue.pause.json")
     $head=New-Head
     $first=New-LegacyTurn first
     [IO.File]::WriteAllText("$inbox\$first.local",'')
     $fair=@{}
     Expect ((Reserve-SandboxStart $head -Turn $fair) -ceq 'peerBusy' -and $fair.wait) 'a busy legacy turn requests a FIFO position'
+    Expect ($sim.cliReads -eq 0 -and $sim.budgetReads -eq 3 -and !$sim.gates) 'budget checks do not launch the CLI'
+    foreach($changed in @(@{stateRoot="$root\other";submitterSids=$config.submitterSids},
+                         @{stateRoot=$config.stateRoot;submitterSids=@()})){
+        $sim.changedConfig=$changed
+        Expect ((Reserve-SandboxStart $head -Turn @{}) -ceq 'sampleUnavailable' -and !$sim.gates) 'admission refuses an inbox change or a revoked submitter'
+    }
+    $sim.changedConfig=$null
+    $brief=Get-RdpLaneQueue -ForBudget
+    $full=Get-RdpLaneQueue
+    Expect ($sim.cliReads -eq 1 -and $brief.items[0].id -ceq $full.items[0].id -and
+        $brief.items[0].state -ceq $full.items[0].state) 'user queries keep the full queue entry point'
     foreach($field in 'paused','handoffBlocked'){
         $view=Get-RdpLaneQueue
         $view.$field=$true

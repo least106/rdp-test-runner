@@ -210,8 +210,20 @@ function Read-RdpDispatch($Ticket,[switch]$Submit,[int]$TimeoutMs=0,[int]$Requir
     }
 }
 
-function Get-RdpLaneQueue {
-    Invoke-RdpLaneCli @('queue')
+function Get-RdpLaneQueue([switch]$ForBudget) {
+    if(!$ForBudget){return Invoke-RdpLaneCli @('queue')}
+    # Admission only consumes the live control view. Use the native reader
+    # already loaded by Channels, never estimates or a cached preflight.
+    $current=Get-RdpConfiguration
+    if($current.stateRoot -ine $config.stateRoot -or $current.submitterSids -notcontains $identity.UserSid){
+        throw 'Runner inbox changed.'
+    }
+    $inbox=Join-Path $current.stateRoot "inbox\$($identity.UserSid)"
+    $gate=Enter-RdpLifecycle -QueueOnly -Milliseconds 3000
+    try{
+        $turns=@(Get-RdpTurns $current $identity $inbox)
+        Get-RdpQueueControl $inbox $turns
+    }finally{Exit-RdpLifecycle $gate}
 }
 
 function Resume-RdpLaneCoordinator($Ticket,$Status) {

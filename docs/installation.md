@@ -2,11 +2,11 @@
 
 [首页](../README.md) · [English](installation.en.md) · [下载 ZIP 和 SHA-256](https://github.com/least106/windows-background-ui-runner/releases/latest)
 
-## v0.4.1
+## v0.4.2
 
-已有安装可从 v0.4.0、v0.4 预览版或 v0.3.22 直接[排队升级](#升级)。先更新执行器，自检成功后再用同一份 ZIP 更新 Skill。升级等待在用的沙盒释放，保留手动 RDP 连接。中断的测试请先查原任务 ID，升级不会重放。
+已有安装可从 v0.4.1、v0.4.0、v0.4 预览版或 v0.3.22 直接[排队升级](#升级)。先更新执行器，自检成功后再用同一份 ZIP 更新 Skill。升级等待在用的沙盒释放，保留手动 RDP 连接。中断的测试请先查原任务 ID，升级不会重放。
 
-旧入口无需改动。更新后等待的沙盒可以在 RDP 队列中[临时排位](channels.md#旧入口连续提交时的顺序)。要使用[双通道执行](mcp.md#双通道执行)，请安装 64 位 PowerShell 7.6+。断网沙盒还需要启用 Windows Sandbox，核对微软沙盒包版本 0.8.114.0，并为审核过的快照[单独授权](../skills/rdp-test-runner/references/setup.md#断网沙盒)。使用 MCP 时重新连接客户端，核对服务版本 `0.4.1` 和工具 `rdp_plan`。宿主程序集版本为 `0.4.1.0`。
+旧入口无需改动。使用[双通道执行](mcp.md#双通道执行)需要 64 位 PowerShell 7.6+。断网沙盒还需要启用 Windows Sandbox，核对微软沙盒包版本 0.8.114.0，并为审核过的快照[单独授权](../skills/rdp-test-runner/references/setup.md#断网沙盒)。默认每项新建沙盒。只有允许同组共享来宾状态时才传 `reuseGroup`。升级后重新连接 MCP，核对服务版本 `0.4.2`、工具 `rdp_plan` 和 `rdp_submit` 的 `reuseGroup` 参数。宿主程序集版本为 `0.4.2.0`。
 
 ## 运行环境
 

@@ -76,19 +76,49 @@ if($args[0] -ne 'queue'){throw 'Unexpected native dispatch.'}
     [IO.File]::AppendAllText("$lab\Session.ps1",[Environment]::NewLine + @'
 function Get-RdpLogonTime {123}
 function Get-IsolatedConsoleSessionId {[Diagnostics.Process]::GetCurrentProcess().SessionId}
+if($Action -in 'plan','submit'){
+    $space=[runspace]::DefaultRunspace.InstanceId
+    if($global:McpTestTouched){throw 'Previous request scope survived.'}
+    $global:McpTestTouched=$true
+    [IO.File]::AppendAllText("$PSScriptRoot\clients.log","$PID $space $Action $RequestId"+[Environment]::NewLine)
+}
 '@)
     [IO.File]::AppendAllText("$lab\Sandbox.ps1",[Environment]::NewLine + @'
 function Get-LabPackage {
+    [IO.File]::AppendAllText("$PSScriptRoot\calls.log","P")
+    if([IO.File]::Exists("$PSScriptRoot\hold.$RequestId")){
+        [IO.File]::WriteAllText("$PSScriptRoot\entered",$PID)
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        while([IO.File]::Exists("$PSScriptRoot\hold.$RequestId")){
+            if($clock.Elapsed.TotalSeconds -gt 15){throw 'Unreleased test hold.'}
+            Start-Sleep -Milliseconds 30
+        }
+    }
     if([IO.File]::Exists("$PSScriptRoot\package.error")){throw [IO.File]::ReadAllText("$PSScriptRoot\package.error")}
     @{InstallLocation=$PSScriptRoot}
 }
 function Get-LabInstances {
     if([IO.File]::Exists("$PSScriptRoot\list.error")){throw "Private inventory path $PSScriptRoot"}
+    if([IO.File]::Exists("$PSScriptRoot\delay")){Start-Sleep -Milliseconds 550}
 }
 '@)
     . "$lab\Channels.ps1"
     $pump=$store.TryPump()
-    $one=Start-McpTestClient -InstallRoot $lab
+    # pwsh may preload Roslyn from its non-interactive JIT profile even for
+    # an empty script. Capture the baseline before entering the real server
+    # and independently verify which process compiled the kit.
+    $kit="$lab\kit"
+    Copy-Item -LiteralPath "$PSScriptRoot\..\..\skills\rdp-test-runner\scripts" -Destination $kit -Recurse
+    [IO.File]::WriteAllText("$kit\Observed.ps1",@'
+param([string]$InstallRoot)
+$loaded=[AppDomain]::CurrentDomain.GetAssemblies().GetName().Name -like 'Microsoft.CodeAnalysis*'
+[IO.File]::WriteAllLines("$InstallRoot\preloaded.txt",[string[]]@($loaded))
+& "$PSScriptRoot\Start-RdpMcp.ps1" -InstallRoot $InstallRoot
+'@)
+    [IO.File]::AppendAllText("$kit\Build-Mcp.ps1",[Environment]::NewLine+'[IO.File]::WriteAllText("$InstallRoot\compiler.pid",[string]$PID)')
+    $one=Start-McpTestClient -InstallRoot $lab -Entry "$kit\Observed.ps1"
+    $compilerId=[int][IO.File]::ReadAllText("$lab\compiler.pid")
+    Check ($compilerId -gt 0 -and $compilerId -ne $one.Process.Id -and !(Get-Process -Id $compilerId -ErrorAction SilentlyContinue)) 'Compiler did not exit before handshake.'
     $two=Start-McpTestClient -InstallRoot $lab
     $id=[guid]::NewGuid().ToString('N')
     $request=@{project='sample';suite='first';channel='auto';portable=$true;network='offline';snapshot=$reg.snapshot;requestId=$id;load='light'}
@@ -99,9 +129,76 @@ function Get-LabInstances {
     }
     $decision=Call $one rdp_submit $request -Reject
     Check ($decision.reason -ceq 'sandboxApprovalRequired' -and !$store.Find($id)) 'Unapproved sandbox entered the queue.'
+    $preview=Call $one rdp_plan $request -Reject
+    Check ($decision.mcpTiming.mode -ceq 'new' -and $preview.mcpTiming.mode -ceq 'reused') "Unexpected admission modes: $($decision.mcpTiming.mode), $($preview.mcpTiming.mode)."
+    $baseline=[IO.File]::ReadAllLines("$lab\preloaded.txt")
+    $one.Process.Refresh()
+    $added=@($one.Process.Modules | Where-Object {
+        $_.ModuleName -like 'Microsoft.CodeAnalysis*.dll' -and [IO.Path]::GetFileNameWithoutExtension($_.ModuleName) -notin $baseline
+    })
+    Check (!$added.Count) "MCP loaded compiler assemblies: $($added.ModuleName -join ', ')."
+    $recorded=@(Get-Content "$lab\clients.log")
+    Check ($preview.reason -ceq 'sandboxApprovalRequired' -and $recorded.Count -eq 2 -and
+        $recorded[0].StartsWith("$($one.Process.Id) ") -and
+        ($recorded[0] -replace ' Submit ',' Plan ') -ieq $recorded[1]) 'Expected one server and runspace, with a fresh script scope.'
+    $bad=$request.Clone()
+    $bad.McpInProcess=$true
+    Check ((Call $one rdp_submit $bad -Reject).reason -eq 'invalidArguments') 'Transport switch exposed to a tool.'
+    'PASS repeated submissions and plans share the server runspace without retaining request variables'
+    # No request has run on this client yet. An update in that gap must not
+    # pair the cached types with a digest first taken after the update.
+    $stale=Start-McpTestClient -InstallRoot $lab
+    $originalSource=[IO.File]::ReadAllBytes("$lab\LaneStore.cs")
+    try{
+        [IO.File]::AppendAllText("$lab\LaneStore.cs",[Environment]::NewLine+'// Before first use.')
+        $stalePlan=Call $stale rdp_plan $request -Reject
+        Check ($stalePlan.reason -ceq 'sandboxApprovalRequired' -and $stalePlan.mcpTiming.mode -ceq 'cli' -and
+            !(Get-Content "$lab\clients.log" -Tail 1).StartsWith("$($stale.Process.Id) ")) 'Precompiled code survived a startup upgrade.'
+    }finally{
+        [IO.File]::WriteAllBytes("$lab\LaneStore.cs",$originalSource)
+        Stop-McpTestClient $stale
+    }
+    'PASS compiler exits before service and a changed helper before first use forces the CLI'
+    $warm=$request.Clone()
+    $warm.channel='sandbox'
+    $warm.reuseGroup=[guid]::NewGuid().ToString('N')
+    $warm.requestId=[guid]::NewGuid().ToString('N')
+    $warm.endReuse=$true
+    Check ((Call $one rdp_submit $warm -Reject).reason -ceq 'sandboxApprovalRequired') 'Reuse weakened approval.'
+    foreach($delta in @(@{channel='auto'},@{load='normal'},@{repeat=2},@{network='any'},@{reuseGroup='0'*32})){
+        $bad=$warm.Clone()
+        foreach($k in $delta.Keys){$bad[$k]=$delta[$k]}
+        Check ((Call $one rdp_submit $bad -Reject).reason -ceq 'invalidArguments') 'Ambiguous reuse parameters accepted.'
+    }
     $grant=& "$lab\Set-SandboxApproval.ps1" -Action Grant -Project sample -Suite first -Snapshot $reg.snapshot
     $explicit=$request.Clone()
     $explicit.channel='sandbox'
+    # Close the transport request while the installed CLI is inside admission.
+    # An overlapping read must still finish. The admission must complete only once.
+    $overlap=$explicit.Clone()
+    $overlap.requestId=[guid]::NewGuid().ToString('N')
+    $hold="$lab\hold.$($overlap.requestId)"
+    [IO.File]::WriteAllText($hold,'')
+    $one.Sequence++
+    $rpc=$one.Sequence
+    Send-McpTestMessage $one @{jsonrpc='2.0';id=$rpc;method='tools/call';params=@{name='rdp_submit';arguments=$overlap}}
+    try{
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        while(![IO.File]::Exists("$lab\entered") -and $clock.Elapsed.TotalSeconds -lt 8){Start-Sleep -Milliseconds 40}
+        Check ([IO.File]::ReadAllText("$lab\entered") -eq $one.Process.Id) 'Admission ran in an unexpected process.'
+        Send-McpTestMessage $one @{jsonrpc='2.0';method='notifications/cancelled';params=@{requestId=$rpc}}
+        $concurrent=Call $one rdp_plan $explicit
+        Check ($concurrent.channel -eq 'sandbox' -and $concurrent.mcpTiming.mode -ceq 'cli' -and !$store.Find($overlap.requestId)) 'Overlapping plan stalled behind admission.'
+    }finally{[IO.File]::Delete($hold)}
+    $clock.Restart()
+    while(!$store.Find($overlap.requestId) -and $clock.Elapsed.TotalSeconds -lt 8){Start-Sleep -Milliseconds 40}
+    $original=$store.Find($overlap.requestId)
+    $replay=Call $one rdp_submit $overlap
+    Check ($original -and $replay.sequence -eq $original.Sequence -and $store.Pending().Length -eq 1 -and
+        [IO.File]::ReadAllText("$lab\calls.log") -ceq 'PP') 'Cancelled transport lost or replayed the original job.'
+    $original.State='cancelled'
+    $store.SetHead($original,$true)
+    'PASS overlapped planning, transport interruption and admission replay with one ticket'
     foreach($reason in 'sandboxPackageMissing','sandboxPackageUnsupported','sandboxServiceUnavailable'){
         $fault=if($reason -eq 'sandboxServiceUnavailable'){"$lab\list.error"}else{"$lab\package.error"}
         [IO.File]::WriteAllText($fault,$reason)
@@ -116,6 +213,42 @@ function Get-LabInstances {
         }finally{[IO.File]::Delete($fault)}
     }
     'PASS sandbox preflight distinguishes missing packages, unsupported versions and unavailable inventory before admission'
+    [IO.File]::WriteAllText("$lab\calls.log",'')
+    [IO.File]::WriteAllText("$lab\delay",'')
+    try{$admitted=Call $one rdp_submit $warm}finally{[IO.File]::Delete("$lab\delay")}
+    $same=Call $two rdp_submit $warm
+    $current=$store.Find($warm.requestId)
+    $times=$admitted.submissionMs
+    $sum=($times.PSObject.Properties|Where-Object Name -notin 'toQueue','process'|Measure-Object Value -Sum).Sum
+    Check ($times.inventory -ge 500 -and $times.sample -ge 180 -and $times.toQueue -eq $sum -and
+        $current.SubmissionMs['toQueue'] -eq $times.toQueue -and $same.submissionMs.toQueue -eq $times.toQueue -and
+        $null -ne $admitted.ticketWriteMs -and $null -eq $same.ticketWriteMs -and
+        [IO.File]::ReadAllText("$lab\calls.log") -ceq 'P') 'Lost pre-admission delay, stale sample or repeated preflight.'
+    'PASS explicit sandbox latency, slow RPC resampling, single package lookup and durable replay metrics'
+    $mt=$admitted.mcpTiming
+    Check ($mt.mode -ceq 'reused' -and $mt.elapsedMs -ge $times.toQueue -and $mt.elapsedMs -ge $mt.prepareMs -and
+        $mt.maxTimerDelayMs -le $mt.elapsedMs -and $same.mcpTiming.mode -ceq 'reused') 'Transport timing was stale or omitted.'
+    foreach($part in 'dispatchMs','prepareMs','elapsedMs','processCpuMs','gcPauseMs','maxTimerDelayMs'){
+        Check ($mt.$part -is [long] -and $mt.$part -ge 0) "Missing or invalid $part."
+    }
+    Check (!(Call $two rdp_status @{jobId=$warm.requestId}).mcpTiming) 'Per-call timing leaked into ticket status.'
+    'PASS per-call latency and process counters remain separate from stored ticket timings'
+    Check ($current.ReuseGroup -ceq $warm.reuseGroup -and $current.EndReuse -and $admitted.endReuse -and
+        $admitted.instanceRequestId -ceq $warm.requestId -and !$admitted.reused -and
+        !$admitted.reuseGroup -and $admitted.sequence -eq $same.sequence) 'Reuse intent or public projection changed.'
+    $bad=$warm.Clone()
+    $bad.endReuse=$false
+    Check ((Call $two rdp_submit $bad -Reject).reason -eq 'requestConflict') 'End marker was not bound.'
+    $current.State='running'
+    $current.ClaimedAt=[datetimeoffset]::UtcNow
+    $store.SetHead($current,$false)
+    $interim=[IO.Directory]::CreateDirectory("$labBase\$($current.Id)").FullName
+    [IO.File]::WriteAllText("$interim\tested.json",'{}')
+    $tested=Call $two rdp_wait @{jobId=$current.Id;until='tested';waitSeconds=5}
+    Check ($tested.tested -and $tested.state -ceq 'running' -and !$tested.waitExpired -and !$tested.stopVerified) 'Interim state mistaken for a release.'
+    $current.State='cancelled'
+    $store.SetHead($current,$true)
+    'PASS sandbox reuse requires a grant, validates the group, binds retries and separates testing from release'
     $plan=Call $two rdp_plan $request
     Check ($plan.channel -ceq 'sandbox' -and $plan.budget.requiredMiB -eq 4352 -and !$store.Find($id)) 'Plan reserved or misrouted.'
     $first=Call $one rdp_submit $request
@@ -126,16 +259,44 @@ function Get-LabInstances {
     $changed=$request.Clone()
     $changed.repeat=2
     Check ((Call $two rdp_submit $changed -Reject).reason -eq 'requestConflict') 'Different request reused an ID.'
+    $quiet=[Diagnostics.Stopwatch]::StartNew()
+    $lastSpace=((Get-Content "$lab\clients.log" -Tail 1) -split ' ')[1]
     $hinted=Call $one rdp_status @{jobId=$id;impact='background'}
     Check ($hinted.channel -ceq 'sandbox' -and $hinted.id -ceq $id) 'RDP hints misrouted a sandbox query.'
     $pending=Call $two rdp_wait @{jobId=$id;waitSeconds=1;userUrgency='normal'}
     Check ($pending.waitExpired -and $pending.state -eq 'queued') 'Lost waiting job.'
     $head=$store.Find($id)
     Assert-SandboxRequest $head
+    $verified=Resolve-RdpSuite $cfg sample first $sid
+    $previous=Read-RdpJson "$lab\registry\sample.json"
+    $moved=Read-RdpJson "$lab\registry\sample.json"
+    $moved.manifest='other.json'
+    Write-RdpJson "$lab\registry\sample.json" $moved -Replace
+    $refused=$false
+    try{Assert-SandboxRequest $head $verified}catch{$refused=$_.Exception.Message -match 'registration changed'}
+    finally{Write-RdpJson "$lab\registry\sample.json" $previous -Replace}
+    Check $refused 'Reused a changed registration during admission.'
     $null=& "$lab\Set-SandboxApproval.ps1" -Action Revoke -Project sample -Suite first -GrantId $grant.grantId
+    $probe=$explicit.Clone()
+    $probe.requestId=[guid]::NewGuid().ToString('N')
+    Check ((Call $one rdp_submit $probe -Reject).reason -ceq 'sandboxApprovalRequired' -and
+        !$store.Find($probe.requestId)) 'The live MCP cached an old approval.'
+    # Compiled types survive a PowerShell reset. Simulate a same-version upgrade.
+    $savedBudget=[IO.File]::ReadAllBytes("$lab\HostBudget.cs")
+    [IO.File]::AppendAllText("$lab\HostBudget.cs",[Environment]::NewLine+'// Replaced installed source.')
+    $probe.requestId=[guid]::NewGuid().ToString('N')
+    $blocked=Call $one rdp_plan $probe -Reject
+    $latest=Get-Content "$lab\clients.log" -Tail 1
+    Check ($blocked.reason -ceq 'sandboxApprovalRequired' -and $latest.EndsWith($probe.requestId) -and
+        !$latest.StartsWith("$($one.Process.Id) ")) 'Used stale loaded types after an upgrade.'
+    [IO.File]::WriteAllBytes("$lab\HostBudget.cs",$savedBudget)
+    'PASS permission revocation is effective immediately and installation changes retire the warm path'
     $refused=$false
     try{Assert-SandboxRequest $head}catch{if($_.Exception.Message -notmatch 'approval missing'){throw};$refused=$true}
     Check $refused 'Revoked permit remained usable.'
+    $refused=$false
+    try{Assert-SandboxRequest $head $verified}catch{$refused=$_.Exception.Message -match 'approval missing'}
+    Check $refused 'A grant revoked during inventory survived pre-admission validation.'
     $cancel=Call $two rdp_cancel @{jobId=$id}
     Check ($cancel.cancellationRequested -and $store.Find($id).CancelRequested) 'Cancellation lost.'
     $rejected=$false
@@ -357,6 +518,17 @@ function Get-LabInstances {
     $wait=Call $two rdp_wait @{jobId=$rdp.Id;userUrgency='normal';waitSeconds=6}
     $queries=@(Get-Content "$lab\reads.log").Count
     Check ($wait.state -eq 'queued' -and $wait.waitExpired -and $wait.queryTimedOut -and $queries -eq 2) 'Final query timeout lost or excessive polls.'
+    # Status and wait on the second connection should not keep its admission
+    # runspace open. The real idle deadline elapses during the checks above.
+    if($quiet.ElapsedMilliseconds -lt 32000){Start-Sleep -Milliseconds (32000-$quiet.ElapsedMilliseconds)}
+    $probe.requestId=[guid]::NewGuid().ToString('N')
+    $wake=Call $two rdp_plan $probe -Reject
+    $currentSpace=(Get-Content "$lab\clients.log" -Tail 1) -split ' '
+    Check ($wake.mcpTiming.mode -ceq 'new' -and $wake.reason -ceq 'sandboxApprovalRequired' -and
+        $currentSpace[0] -eq $two.Process.Id -and $currentSpace[1] -ne $lastSpace -and
+        $currentSpace[3] -ceq $probe.requestId -and !$store.Find($probe.requestId)) 'Idle restart lost isolation or reused a previous grant.'
+    Check ((Call $two rdp_plan $probe -Reject).mcpTiming.mode -ceq 'reused') 'Reopened runspace was not reusable.'
+    'PASS idle release and reopening on the same transport preserve approval and request isolation'
     [IO.File]::AppendAllText("$lab\Session.ps1",[Environment]::NewLine+'function Get-IsolatedConsoleSessionId {0}')
     $q=Call $one rdp_queue
     Check ($q.count -eq 0 -and $q.sandbox.available -eq $false -and $q.sandbox.reason -ceq 'consoleRequired') 'Remote query lost native queue.'

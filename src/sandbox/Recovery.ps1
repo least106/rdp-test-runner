@@ -118,7 +118,7 @@ function Assert-LabDirectory([string]$Path) {
     if(!$item.PSIsContainer -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Invalid lab directory.'}
 }
 
-function Get-LabInputStamp {
+function Get-LabInputStamp([string]$ExpectedSnapshot) {
     # The host's two mutable control files must never be links.
     foreach($file in 'gate.txt','challenge.txt','SandboxGuest.exe','plan.json') {
         if([IO.File]::GetAttributes("$inputRoot\$file") -band [IO.FileAttributes]::ReparsePoint){throw 'Linked input.'}
@@ -127,8 +127,12 @@ function Get-LabInputStamp {
     if(@($files|Where-Object Name -NotIn 'gate.txt','challenge.txt','SandboxGuest.exe','plan.json','suite','runtime').Count) {
         throw 'Unexpected lab input.'
     }
+    # Use the very same read for admission and recovery. Never bless a copy
+    # that changed between the original verification and the final stamp.
+    $staged=Get-RdpSnapshotId "$inputRoot\suite"
+    if($staged -cne $ExpectedSnapshot){throw 'Staged snapshot changed.'}
     $runtime=if(Test-Path -LiteralPath "$inputRoot\runtime"){Get-RdpSnapshotId "$inputRoot\runtime"}else{'none'}
-    (Get-RdpSnapshotId "$inputRoot\suite"),(Get-RdpFileDigest "$inputRoot\SandboxGuest.exe"),
+    $staged,(Get-RdpFileDigest "$inputRoot\SandboxGuest.exe"),
         (Get-RdpFileDigest "$inputRoot\plan.json"),$runtime -join '/'
 }
 
@@ -172,7 +176,11 @@ function Confirm-LabStartSlot([switch]$BeforeClaim,[scriptblock]$CheckBudget,[sc
             if(!$CheckBudget){return}
             # Staging and the list RPC may outlive the original sample.
             # Recheck both lanes, then release the start gate before sleeping.
-            $reason=& $CheckBudget
+            $budgetStart=Get-LabMs
+            try{$reason=& $CheckBudget}
+            finally{
+                if($state.startupMs){$state.startupMs.budgetMs+=(Get-LabMs)-$budgetStart}
+            }
             if([IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
             if((Get-LabMs) -ge $deadline){throw 'sandboxPreparationTimeout'}
             if(!$reason){return}
@@ -184,7 +192,9 @@ function Confirm-LabStartSlot([switch]$BeforeClaim,[scriptblock]$CheckBudget,[sc
         }
         for($left=$delay;$left -gt 0;$left--){
             if((Get-LabMs) -ge $deadline){throw $reason}
+            $sleepStart=Get-LabMs
             Start-Sleep -Seconds 1
+            if($state.startupMs){$state.startupMs.backoffMs+=(Get-LabMs)-$sleepStart}
             if([IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
         }
         $delay=[math]::Min(20,$delay*2)
@@ -338,14 +348,14 @@ function Confirm-LabProgress([switch]$Historical) {
 
 # A guest reader may briefly deny write access. Retry opening the file only.
 # A write or flush failure is an ambiguous publication and must never replay.
-function Write-LabSignal([ValidateSet('gate','challenge')][string]$Name,[string]$Value) {
+function Write-LabSignal([ValidateSet('gate','challenge')][string]$Name,[string]$Value,$Work=$state,[string]$CancelRoot=$root) {
     if($Value -cnotmatch '\A[0-9a-f]{32}\z' -or $Value -ceq ('0'*32)){throw 'Invalid lab signal.'}
     $path="$inputRoot\$Name.txt"
     $clock=[Diagnostics.Stopwatch]::StartNew()
     for($attempt=0;;$attempt++){
         if($Name -eq 'gate'){
-            if($Value -cne $state.inFlight.id){throw 'Missing dispatch intent.'}
-            if([IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
+            if($Value -cne $Work.inFlight.id){throw 'Missing dispatch intent.'}
+            if([IO.File]::Exists("$cancelRoot\cancel")){throw 'Cancelled by caller.'}
             if(!$display.Visible() -or (Get-LabMs) -ge 420000){throw 'Expired or lost desktop before dispatch.'}
         }
         if([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint){throw 'Linked lab signal.'}
@@ -360,7 +370,7 @@ function Write-LabSignal([ValidateSet('gate','challenge')][string]$Name,[string]
     }
     try {
         if($Name -eq 'gate'){
-            $previous=if($state.results.Count){$state.results[-1].id}else{'pending'}
+            $previous=if($Work.results.Count){$Work.results[-1].id}elseif($Work.previous){$Work.previous}else{'pending'}
             $old=[byte[]]::new($previous.Length)
             if($stream.Length -ne $old.Length -or $stream.Read($old,0,$old.Length) -ne $old.Length -or
                 [Text.Encoding]::ASCII.GetString($old) -cne $previous){throw 'Unexpected guest gate. No replay.'}

@@ -131,7 +131,7 @@ try{
         if($script:rpc -le 6){throw [OperationCanceledException]::new('Simulated server cancellation.')}
         @{WindowsSandboxEnvironments=@()}
     }
-    function Start-Sleep($Seconds){
+    function Wait-SandboxBackoff($Seconds){
         $script:backoff+=$Seconds
         $pending=$store.Pending()
         if($backoff.Count -gt 3 -or $pending.Length -ne 3 -or $pending[0].Reason -cne 'sandboxServiceUnavailable' -or
@@ -172,6 +172,7 @@ try{
             }
             @{WindowsSandboxEnvironments=@()}
         }
+        function Wait-SandboxBackoff($Seconds){Start-Sleep $Seconds}
         function Start-Sleep($Seconds){
             $fixture.backoff+=$Seconds
             $pending=$store.Pending()
@@ -214,7 +215,7 @@ try{
         if($Tokens[0] -cne 'list'){throw 'Unexpected mutation.'}
         @{WindowsSandboxEnvironments=@()}
     }
-    function Start-Sleep($Seconds){
+    function Wait-SandboxBackoff($Seconds){
         $outage.delays+=$Seconds
         $waiting=$store.Pending()
         if($waiting.Length -ne 3 -or $waiting[0].Id -cne $requests[0].Id -or $waiting[0].ClaimedAt -or

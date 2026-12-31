@@ -1,6 +1,7 @@
 // Local stdio only. No listeners, persistent state or queue ownership.
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -64,7 +65,8 @@ public sealed class McpServer
                 foreach (var call in pending.Values) call.Stop.Cancel();
                 running = pending.Values.Select(c => c.Work).ToArray();
             }
-            Task.WaitAll(running);
+            try { Task.WaitAll(running); }
+            finally { tools.Dispose(); }
         }
     }
 
@@ -145,7 +147,7 @@ public sealed class McpServer
             }
             version = requested is "2025-06-18" or "2025-03-26" or "2024-11-05" ? requested : "2025-11-25";
             Reply(new { protocolVersion = version, capabilities = new { tools = new { listChanged = false } },
-                        serverInfo = new { name = "rdp-test-runner", version = "0.4.1" } });
+                        serverInfo = new { name = "rdp-test-runner", version = "0.4.2" } });
             return;
         }
         if (!ready || method == "initialize") { Error(id, -32600, "Check initialization sequence."); return; }
@@ -175,11 +177,12 @@ public sealed class McpServer
             }
             var call = new Call { Waiting = wait };
             pending.Add(key, call);
+            long received = Stopwatch.GetTimestamp();
             call.Work = Task.Run(async () =>
             {
                 try
                 {
-                    var (data, failed, png) = await tools.Invoke(name, args["arguments"] as JsonObject ?? new(), call.Stop.Token);
+                    var (data, failed, png) = await tools.Invoke(name, args["arguments"] as JsonObject ?? new(), received, call.Stop.Token);
                     var content = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = data.ToJsonString() });
                     if (png != null) content.Add(new JsonObject { ["type"] = "image", ["mimeType"] = "image/png", ["data"] = png });
                     var result = new JsonObject {

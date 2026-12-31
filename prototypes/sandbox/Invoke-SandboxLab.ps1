@@ -16,6 +16,8 @@ param(
     [Parameter(ParameterSetName='Run')][scriptblock]$OnPrepared,
     [Parameter(ParameterSetName='Run')][scriptblock]$Pending,
     [Parameter(ParameterSetName='Run')][scriptblock]$BeforeCreate,
+    [Parameter(ParameterSetName='Run')][string]$ReuseGroup,
+    [Parameter(ParameterSetName='Run')][scriptblock]$OnReuse,
     [Parameter(Mandatory,ParameterSetName='Recovery')][switch]$Recover,
     [Parameter(ParameterSetName='Recovery')][switch]$ConfirmNoInstance,
     [Parameter(ParameterSetName='Run')][Parameter(Mandatory,ParameterSetName='Recovery')][guid]$LabId=[guid]::NewGuid(),

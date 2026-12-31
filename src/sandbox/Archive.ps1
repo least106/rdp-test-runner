@@ -204,6 +204,7 @@ function Invoke-SandboxArchive([string]$Id,[switch]$Commit) {
             $ticket=$store.Find($Id)
             if($ticket){
                 Assert-Ticket $ticket -Historical
+                if($ticket.ReuseOwner){throw 'reuseMember'}
                 if($ticket.Channel -cne 'sandbox'){throw 'wrongChannel'}
                 if($ticket.Id -cne $first.Id){
                     if($ticket.State -cin 'completed','failed','cancelled'){

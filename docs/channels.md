@@ -29,7 +29,7 @@ $route = @('-Channel','Auto','-Portable','-Load','light','-VcRuntime',$crt)
 & $pwsh @cli -Action Status -RequestId $id
 ~~~
 
-- **沙盒**使用 2048 MiB 和断网配置。仅提交本人已审核、依赖可复制的普通权限 EXE。脚本、提权、人工参与和已登记高负载的套件不接受。按需提供微软签名的 x64 运行库。每份请求新建一个实例，内部 1 至 10 轮共用它，首个失败即停止。实例已占用时保留原队位，队首按现有两小时等待预算检查超时。其他资源或快照检查失败会报错。不会改投 RDP。
+- **沙盒**使用 2048 MiB 和断网配置。仅提交本人已审核、依赖可复制的普通权限 EXE。脚本、提权、人工参与和已登记高负载的套件不接受。按需提供微软签名的 x64 运行库。默认每份请求新建一个实例，内部 1 至 10 轮共用它，首个失败即停止。实例已占用时保留原队位，队首按现有两小时等待预算检查超时。其他资源或快照检查失败会报错。不会改投 RDP。
 - **RDP**仍由已安装的执行器负责授权、派发、交接和回执。受管模式需要已有普通权限自动授权。外部模式需要用户逐次确认，并提前给同一请求 ID、会话、项目、套件、快照登记一次性决定。这里不授予权限。不能为外部会话临时换 ID。请按需要选择下面的一种调用。
 
 ~~~powershell
@@ -68,6 +68,70 @@ $route = @('-Channel','Auto','-Portable','-Load','light','-VcRuntime',$crt)
 - 等待期间不持有启动锁或生命周期锁。轮到沙盒时重查原登录、队首归属、实例和资源。领取前不满足条件就让出临时位置，沙盒保留原 ID 和队位。暂停、退出交接保护和原有等待时限仍生效。
 - 位置只覆盖当前沙盒请求，包括同一请求的多轮测试。领取后仍要通过创建前的预算检查。取消或失败时释放临时位置，调度器意外退出时由原生队列按进程号和创建时间核销。沙盒本身的回收和恢复仍以实例归属和回执为准。
 - 只有接入同一原生队列的调用参与排序。已在前面的长任务、显式优先任务或资源不足仍会延长等待时间。
+
+## 按需短时复用
+
+同一可信套件需要根据上一项结果决定是否再跑时，可显式设置 `-ReuseGroup`。每组生成新的随机值，每次提交仍使用不同的请求 ID。限显式指定的轻量断网沙盒，每次只运行一项。已知固定轮数可直接使用 `-Repeat`。
+
+在同一个 64 位 PowerShell 7.6+ 进程中用 `&` 逐项调用脚本，可省去反复启动 PowerShell、加载模块和编译队列类型的开销。脚本仍会为每个新 ID 核对快照和审批。更新执行器后请在新进程中使用新版本。是否设置复用组与客户端进程是否复用相互独立。
+
+~~~powershell
+# 在仓库根目录执行，沿用上文已核对的 $snapshot 和 $crt
+$background = (Resolve-Path '.\src\queue\Invoke-BackgroundTest.ps1').Path
+$request = @{
+    Project = 'framerai'; Suite = 'dropdowns'; Snapshot = $snapshot
+    Channel = 'Sandbox'; Network = 'offline'; Load = 'light'; VcRuntime = $crt
+    ReuseGroup = [guid]::NewGuid().ToString('N')
+}
+$first = [guid]::NewGuid().ToString('N')
+& $background -Action Submit -RequestId $first @request
+$progress = & $background -Action Wait -RequestId $first -Until tested -WaitSeconds 60 | ConvertFrom-Json
+if ($progress.tested -and $progress.state -eq 'running') {
+    $last = [guid]::NewGuid().ToString('N')
+    & $background -Action Submit -RequestId $last @request -EndReuse
+    & $background -Action Wait -RequestId $last -Until finished -WaitSeconds 60
+}
+& $background -Action Wait -RequestId $first -Until finished -WaitSeconds 60
+~~~
+
+- 每台实例最多接收 3 份相邻请求。空闲最多等待 15 秒，末项加 `-EndReuse` 可立即回收。不同组、取消、失败、排在前面的其他工作或预算不足都会结束复用机会。未领取的任务按原队位重新检查。复用无保证，也不会跳队。
+- 同一登录、项目、套件、精确快照、运行库和审批均须匹配。每项重拷贝程序和运行库，分开进程树、工作目录、临时目录和输出。沙盒内的 Windows 账号、注册表和系统缓存仍共享。不同信任来源或要求全新系统状态时省略组号。
+- `tested=true` 只表示该项已通过执行检查。用各自 ID 等待最终回执，核对 `completed`、`stopVerified`、`inputRemoved` 和断言。`reused` 与 `instanceRequestId` 标明是否共用实例。查询超时继续查原 ID。中断后先核对原实例，已领取的任务不会自动重发。
+
+## 区分提交、排队和开测
+
+新沙盒请求的提交回执和后续查询包含 `submissionMs`。每个字段是该阶段用时，单位为毫秒。重查或重试同一 ID 返回首次记录。旧任务可能没有这份数据。
+
+| 字段 | 测量范围 |
+| --- | --- |
+| `process` | 仅在可确认直接用绝对路径 `-File` 启动本入口时记录，从 PowerShell 进程创建到脚本入口 |
+| `imports`、`queueInit`、`lookup` | 加载脚本与确认身份、初始化队列类型、查找原 ID |
+| `snapshot`、`eligibility` | 校验登记和完整快照、检查用例资格与授权 |
+| `queueRead`、`sampleInit`、`package`、`inventory` | 读取沙盒队首、开始采样、检查 Windows 沙盒包、按需查询实例 |
+| `native`、`sample`、`routing` | 读取 RDP 队列、完成资源采样、检查执行位置和预算 |
+| `validation`、`lockWait`、`reservation` | 复核登记、权限及登录，等待准入锁，检查 ID 占用 |
+
+`toQueue` 是脚本入口至 `queuedAt` 的合计，不含 `process`。首次提交另返 `ticketWriteMs`，记录分配序号和落盘时间。排队等待从 `queuedAt` 开始，勿将写入时间重复累加。
+
+一次提交只做一次完整快照校验和一次沙盒包检查。每次校验用一个 128 KiB 缓冲区逐个读取文件，避免为大量小文件反复分配大块内存。每个文件都重新计算摘要。提交前重读登记与授权，派发时独立复核环境和快照。
+
+CPU 采样与包和实例查询重叠，间隔不足 200 毫秒会补足，超过 500 毫秒会重新采样。派发前的资源检查仍独立运行。排查长尾时，将 `submissionMs` 与 [MCP 的计时数据](mcp.md) 中的进程 CPU 时间、GC 暂停和定时器延迟一起对照。整机 CPU 占用较低时，局部争用仍有可能拖慢请求。
+
+## 定位沙盒冷启动耗时
+
+在默认状态根 `%LOCALAPPDATA%\RdpTestRunner\state\background` 下，先查 `queue\<SID>\history\<请求 ID>.json` 的 `QueuedAt` 和 `ClaimedAt`，再看 `<请求 ID>\result.json`。首轮 `results[0].guest.started` 减去领取时刻是领取到开测的时间，减去入队时刻则包括排队。跨主机和来宾的时间差受时钟同步精度影响。
+
+主机里程碑的单位是毫秒，零点为回执的 `started`。相邻数值相减可得各段耗时。旧回执和未走完的阶段可能缺少字段。
+
+| 里程碑 | 该时刻已完成的操作 |
+| --- | --- |
+| `startupMs.prepared → copied → runtime → compiled → stamped` | 领取和准备、复制套件、检查运行库、生成来宾程序、核对输入快照并生成恢复凭据 |
+| `startupMs.handoff → rechecked`，再到 `stagedMs` | 等待上个实例释放、结束创建前复核、准备发起创建 |
+| `startupMs.startReturned`，再到 `createdMs` | 创建调用返回、核实唯一实例归属 |
+| `startupMs.viewer`，再到 `readyMs` | 启动隔离显示进程、收到并验证来宾就绪回执 |
+| `results[0].sentMs → firstReceiptMs` | 发出首轮指令、收到来宾启动回执 |
+
+`startupMs.budgetMs` 和 `startupMs.backoffMs` 分别累计创建前复核中的预算检查和重试休眠时间，已包含在复核耗时内。`guest.preflightMs` 与 `guest.copyMs` 是来宾普通权限进程自报的检查和复制耗时，也不能重复相加。这些计时只用于诊断。调度器每次重新读取队列、暂停和交接状态，用户查询仍提供等待时间估算。
 
 ## 中断和交接
 

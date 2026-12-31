@@ -214,18 +214,19 @@ function Assert-LabApproval($Record,$Bound,$Sid) {
        $current.runtime -cne [string]$Record.vcRuntime){throw 'Sandbox approval missing or changed.'}
 }
 
-function Assert-LabRegistration($Record,$Bound,$Sid) {
-    if(!$Record.sandboxApproval){return}
+function Assert-LabRegistration($Record,$Bound,$Sid,[switch]$ForAdmission) {
+    if(!$ForAdmission -and !$Record.sandboxApproval){return}
     # Do not rehash the deployed payload on every repeat. The guest already
     # has a private, verified copy. Recheck registration and revocation only.
     $cfg=Get-RdpConfiguration
     $reg=Read-RdpJson (Get-RdpLocalPath (Join-Path $cfg.registryRoot "$($Record.project).json"))
     if($reg.project -cne $Record.project -or $reg.snapshot -cne $Record.snapshot -or
+       ($ForAdmission -and ($reg.snapshotRoot -cne $Bound.SnapshotRoot -or $reg.manifest -cne $Bound.ManifestName)) -or
        [IO.Path]::GetFileName($reg.snapshotRoot) -cne $Bound.RegistrationId -or
        $reg.submitterSids -notcontains $Sid){throw 'Sandbox registration changed.'}
 }
 
-function Initialize-LabInput($Bound,[string[]]$Ids,[string]$InputRoot,[string]$RuntimeRoot,[switch]$Step,[switch]$TraceQtShortcuts) {
+function Initialize-LabInput($Bound,[string[]]$Ids,[string]$InputRoot,[string]$RuntimeRoot,[switch]$Step,[switch]$TraceQtShortcuts,[Collections.IDictionary]$Timing,[switch]$Isolate) {
     Assert-LabSuite $Bound
     $src=$Bound.SnapshotRoot
     $copy=[IO.Directory]::CreateDirectory("$InputRoot\suite").FullName
@@ -233,7 +234,8 @@ function Initialize-LabInput($Bound,[string[]]$Ids,[string]$InputRoot,[string]$R
         if($path.EndsWith('\')){$null=[IO.Directory]::CreateDirectory("$copy\$path")}
         else{[IO.File]::Copy("$src\$path","$copy\$path")}
     }
-    if ((Get-RdpSnapshotId $copy) -cne $Bound.Snapshot) {throw 'Staged snapshot changed.'}
+    if($Timing){$Timing.copied=Get-LabMs}
+    # Get-LabInputStamp checks this entire tree once all inputs have been staged.
     $runtime=[ordered]@{}
     if($RuntimeRoot) {
         $null=[IO.Directory]::CreateDirectory("$InputRoot\runtime")
@@ -247,6 +249,7 @@ function Initialize-LabInput($Bound,[string[]]$Ids,[string]$InputRoot,[string]$R
             $runtime[$file]=(Get-FileHash $dest).Hash
         }
     }
+    if($Timing){$Timing.runtime=Get-LabMs}
     $guest='C:\LabInput\suite'
     $envMap=@{}
     foreach($pair in $Bound.Environment.GetEnumerator()) {
@@ -258,7 +261,7 @@ function Initialize-LabInput($Bound,[string[]]$Ids,[string]$InputRoot,[string]$R
         $envMap['QT_LOGGING_RULES']='qt.gui.shortcutmap.debug=true'
         $envMap['QT_MESSAGE_PATTERN']='%{time process} %{category} %{message}'
     }
-    $plan=@{ids=$Ids;trace=[bool]$TraceQtShortcuts;step=[bool]$Step;arguments=[string[]]$Bound.Arguments;environment=$envMap
+    $plan=@{ids=$Ids;isolate=[bool]$Isolate;trace=[bool]$TraceQtShortcuts;step=[bool]$Step;arguments=[string[]]$Bound.Arguments;environment=$envMap
         executable=$Bound.Executable.Replace($src,$guest);cwd=$Bound.WorkingDirectory.Replace($src,$guest)
         timeout=[math]::Min(180,$Bound.TimeoutSeconds)}
     $plan | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$InputRoot\plan.json" -Encoding utf8NoBOM
@@ -280,10 +283,10 @@ function Read-LabFile([string]$Path){
     }catch [IO.IOException]{return}
 }
 
-function Wait-LabFile([string]$Name,[int]$Seconds,[switch]$Local,[switch]$UntilIdentified) {
+function Wait-LabFile([string]$Name,[int]$Seconds,[switch]$Local,[switch]$UntilIdentified,[string]$CancelRoot=$root) {
     $until=[math]::Min((Get-LabMs)+$Seconds*1000,420000)
     do {
-        if(!$UntilIdentified -and [IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
+        if(!$UntilIdentified -and [IO.File]::Exists("$cancelRoot\cancel")){throw 'Cancelled by caller.'}
         $visible=$display.Visible()
         $state.desktopChecks++
         if($state.readyMs -and !$visible){throw 'Lost the private viewer.'}

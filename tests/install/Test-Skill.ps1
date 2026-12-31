@@ -30,7 +30,7 @@ try {
     $entry = "$kit\scripts\Invoke-RdpTest.ps1"
     $all = @(Get-ChildItem -LiteralPath "$root\portable" -Recurse -File -Force)
     $expected=@('LICENSE','SKILL.md','agents\openai.yaml','references\setup.md','scripts\Invoke-RdpTest.ps1',
-        'scripts\Start-RdpMcp.ps1','scripts\McpServer.cs','scripts\McpTools.cs')
+        'scripts\Start-RdpMcp.ps1','scripts\Build-Mcp.ps1','scripts\McpServer.cs','scripts\McpTools.cs','scripts\McpAdmission.cs')
     foreach ($path in @('Install-Runner.ps1','Update-Runner.ps1','UpgradeHistory.ps1','UpgradeHistory.json') + @(Get-RdpRunnerFiles)) {
         $expected+="scripts\runner\$path"
     }

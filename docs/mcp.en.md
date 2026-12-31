@@ -28,6 +28,26 @@ approval_mode = "prompt"
 
 ## Two-lane execution
 
+Each MCP connection briefly starts a compiler using the same PowerShell version. It sends the compiled assembly through a pipe and exits before the handshake. It requires no SDK or disk cache.
+
+PowerShell may preload compiler assemblies before the MCP entry point runs, based on previous non-interactive startup profiles. The compiler child [stops its own startup recording](https://learn.microsoft.com/en-us/dotnet/api/system.runtime.profileoptimization.startprofile) before compilation to reduce this effect. The runner leaves user caches and modules already loaded by the host alone.
+
+`rdp_plan` and submissions with a `channel` share one PowerShell runspace on demand. The runspace closes after 30 idle seconds. Reopening it on the same connection reuses the built-in type table to avoid retaining another copy of its metadata. Each call starts with fresh request variables. New jobs check the registration, snapshot, approval and resource budget again.
+
+If the runspace is busy or components are incompatible or have changed, new calls use the original short-lived CLI. The server never replays an attempted admission. Status, wait and cancel remain independent.
+
+Sharing a runspace is independent of sharing a sandbox. Omit `reuseGroup` for a fresh sandbox per request. Compare the client send time with `queuedAt` to measure admission latency.
+
+Plans and dual-lane submissions report `mcpTiming` for the current call only. A lookup by ID retains the original sandbox admission breakdown in `submissionMs`. These diagnostics never control routing or retries.
+
+| Field | Meaning |
+| --- | --- |
+| `mode` | `new` or `reused` PowerShell runspace, or a separate `cli` process |
+| `dispatchMs`, `elapsedMs` | Server scheduling delay and subsequent processing through receipt parsing. Both exclude client transport |
+| `prepareMs` | Portion of processing spent checking components and preparing a runspace. Zero for the CLI |
+| `processCpuMs`, `gcPauseMs` | MCP process CPU time and garbage collection pauses during processing, including concurrent calls and excluding children |
+| `maxTimerDelayMs` | Maximum lateness of a 250 ms timer active during this call. A spike warrants checking scheduling and runtime pauses. It cannot identify the cause by itself |
+
 Install matching Skill and runner versions (v0.4.0 or later), then reconnect the MCP client. Calls without `channel` keep their existing RDP behavior. Each installation shares request IDs. The top level of `rdp_queue` reports the RDP queue. The separate `sandbox` object reports its own positions.
 
 1. For an offline, standard-user EXE, review the whole deployment and [register a local sandbox grant](../skills/rdp-test-runner/references/setup.md#断网沙盒). It binds one account, project, suite, registration and snapshot. The offline sandbox has 2 GiB of RAM. RDP approvals grant no sandbox access.

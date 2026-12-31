@@ -12,6 +12,8 @@ param(
     [string]$Project,[string]$Suite,[string]$Snapshot,
     [ValidateRange(1,2147483647)][int]$SessionId,
     [ValidateRange(1,10)][int]$Repeat=1,
+    [string]$ReuseGroup,
+    [switch]$EndReuse,
     [string]$VcRuntime,
     [switch]$TraceQtShortcuts,
     [switch]$ApprovedOnly,
@@ -19,7 +21,7 @@ param(
     [ValidateSet('urgent','normal')][string]$UserUrgency,
     [ValidateSet('blocking','background')][string]$Impact,
     [ValidateNotNullOrEmpty()][string]$NeededBy,
-    [ValidateSet('started','finished')][string]$Until='finished',
+    [ValidateSet('started','tested','finished')][string]$Until='finished',
     [ValidateRange(1,86400)][int]$WaitSeconds=30
 )
 $ErrorActionPreference='Stop'

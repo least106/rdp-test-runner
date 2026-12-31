@@ -207,6 +207,7 @@ function Stop-LabInstance($Id,$Display,$Verify){
     & $Verify
     if(!(Read-LabRecord checkpoint).stopIssued){throw 'Stop without durable intent.'}
     $calls.stops++
+    if($calls.closeNormally){$calls.instances=@();return}
     throw 'Lost stop reply.'
 }
 function Remove-LabInput {$calls.removals++}
@@ -347,6 +348,26 @@ function Remove-LabInput {$calls.removals++}
     Save-LabCheckpoint
     $done=& $entry @argsRecovery -ConfirmNoInstance | ConvertFrom-Json
     Check ($done.stopVerified -and $done.state -eq 'failed' -and $calls.starts -eq 1 -and $calls.stops -eq 1) 'Legacy closure.'
+    # A reusable VM has one controller. Even with an untouched spare slot,
+    # recovery can only close this proven instance, never dispatch another ID.
+    [IO.File]::Delete("$root\result.json")
+    $null=[IO.Directory]::CreateDirectory("$root\exchange")
+    $state.phase='active'
+    $state.state='completed'
+    $state.guest=@{boot='c'*32;session=1}
+    $state.viewerPid=23
+    $state.results=@(@{id=$state.jobs[0];guest=@{id=$state.jobs[0];exitCode=0}})
+    $state.reuse=@{group='a'*32;slots=@(('1'*32),('2'*32));members=@(@{state='running';inFlight=@{id='1'*32}})}
+    $calls.instances=@(@{Id=$LabId.ToString('D')})
+    $calls.closeNormally=$true
+    Save-LabOwner $state
+    Save-LabCheckpoint
+    $done=& $entry @argsRecovery | ConvertFrom-Json
+    Check ($done.stopVerified -and $done.inputRemoved -and $done.reuse.end -ceq 'controllerInterrupted' -and
+        $done.state -eq 'completed' -and $done.reuse.members[0].inFlight.id -ceq ('1'*32) -and
+        $calls.stops -eq 2 -and $calls.starts -eq 1) 'Interrupted reuse must close the original VM without replay.'
+    $null=& $entry @argsRecovery
+    Check ($calls.stops -eq 2 -and $calls.starts -eq 1) 'Repeated recovery stopped the reusable VM twice.'
     # Cancellation arriving during the last instance enumeration must not
     # create a VM or leave an ambiguous ownership record for the next ticket.
     $argsRun.LabId=[guid]::NewGuid()
@@ -384,7 +405,11 @@ function Remove-LabInput {$calls.removals++}
             memory {Check (!$calls.claimed -and $done.reason -eq 'No memory sample.') 'Memory check did not precede claim.'}
             outage {Check ($done.state -eq 'failed' -and $done.reason -eq 'sandboxServiceUnavailable' -and
                 $calls.claimed -and $calls.seconds -eq 60) 'Unbounded retry or false cancellation.'}
-            budget {Check ($done.state -eq 'failed' -and $done.reason -eq 'commitMemory' -and $calls.seconds -eq 60) 'Budget exhaustion lost its cause or deadline.'}
+            budget {
+                Check ($done.state -eq 'failed' -and $done.reason -eq 'commitMemory' -and $calls.seconds -eq 60) 'Budget exhaustion lost its cause or deadline.'
+                Check ($done.startupMs.backoffMs -ge 60000 -and $done.startupMs.rechecked -ge $done.startupMs.handoff+$done.startupMs.backoffMs -and
+                    !$done.startupMs.startReturned) 'Admission backoff was attributed to Sandbox creation.'
+            }
             {$_ -in 'cancel','budgetCancel'} {Check ($done.state -eq 'cancelled' -and $calls.seconds -eq 1) 'Ignored cancellation in backoff.'}
             deadline {Check ($done.reason -eq 'sandboxServiceUnavailable' -and !$calls.seconds) 'Ignored list deadline.'}
         }

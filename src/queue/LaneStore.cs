@@ -30,11 +30,18 @@ namespace SandboxLab {
         public bool TraceQtShortcuts {get;set;}
         public bool CancelRequested {get;set;}
         public string SandboxApproval {get;set;}
+        public string ReuseGroup {get;set;}
+        public bool EndReuse {get;set;}
+        // Assigned together with the claim, never accepted as submit parameters.
+        public string ReuseOwner {get;set;}
+        public string ReuseJob {get;set;}
         public int Origin {get;set;}
         public long OriginLogon {get;set;}
         public string Intent {get;set;}
         public long Sequence {get;set;}
         public DateTimeOffset QueuedAt {get;set;}
+        // Diagnostic intervals, never an input to identity, routing or budget.
+        public Dictionary<string,long> SubmissionMs {get;set;}
         public string State {get;set;}
         public string Reason {get;set;}
         public DateTimeOffset? ClaimedAt {get;set;}
@@ -44,7 +51,19 @@ namespace SandboxLab {
             return other!=null && other.Id==Id && other.Channel==Channel && other.Intent==Intent &&
                 other.Project==Project && other.Suite==Suite && other.Snapshot==Snapshot &&
                 other.Origin==Origin && other.SessionId==SessionId && other.Repeat==Repeat && other.VcRuntime==VcRuntime &&
-                other.TraceQtShortcuts==TraceQtShortcuts && other.SandboxApproval==SandboxApproval;
+                other.TraceQtShortcuts==TraceQtShortcuts && other.SandboxApproval==SandboxApproval &&
+                other.ReuseGroup==ReuseGroup && other.EndReuse==EndReuse;
+        }
+        public bool CompatibleWith(Ticket next) {
+            return next!=null && Channel=="sandbox" && Requested=="sandbox" &&
+                Network=="offline" && Load=="light" && EffectiveLoad=="light" && !RequiresHost &&
+                Repeat==1 && SessionId==0 && !TraceQtShortcuts && !String.IsNullOrEmpty(ReuseGroup) &&
+                next.Channel==Channel && next.Requested==Requested && next.Network==Network &&
+                next.Load==Load && next.EffectiveLoad==EffectiveLoad && next.Portable==Portable &&
+                next.PeakMiB==PeakMiB && next.Repeat==1 && next.SessionId==0 && !next.RequiresHost &&
+                !next.TraceQtShortcuts && next.ReuseGroup==ReuseGroup && next.Origin==Origin &&
+                next.OriginLogon==OriginLogon && next.Project==Project && next.Suite==Suite &&
+                next.Snapshot==Snapshot && next.VcRuntime==VcRuntime && next.SandboxApproval==SandboxApproval;
         }
     }
 
@@ -176,7 +195,21 @@ namespace SandboxLab {
               .Select(path=>ReadFrom(pending,Path.GetFileNameWithoutExtension(path)))
               .OrderBy(t=>t.Sequence).ThenBy(t=>t.Id,StringComparer.Ordinal).ToArray();
         }
-        void Write(string area,Ticket t,bool replace) {
+        // Retry only a denied rename of an existing file. Never replay a
+        // dispatch, rewrite its contents or mask an unrelated filesystem error.
+        static void MoveTicket(string src,string dst,bool replace,DateTimeOffset? deadline=null) {
+            for(int n=0;;n++) {
+                if(deadline.HasValue && DateTimeOffset.UtcNow>=deadline.Value)
+                    throw new OperationCanceledException("queueTimeout");
+                try { File.Move(src,dst,replace); return; }
+                catch(Exception e) when ((e is IOException || e is UnauthorizedAccessException) &&
+                     ((e.HResult&65535)==5 || (e.HResult&65535)==32 || (e.HResult&65535)==33) &&
+                     n<12 && File.Exists(src) && (replace ? File.Exists(dst) : !File.Exists(dst))) {
+                    Thread.Sleep(Math.Min(80,10*(n+1)));
+                }
+            }
+        }
+        void Write(string area,Ticket t,bool replace,DateTimeOffset? deadline=null) {
             var dest=PathFor(area,t.Id);
             var temp=Path.Combine(root,Guid.NewGuid().ToString("N")+".tmp");
             var stream=File.Open(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None);
@@ -185,7 +218,7 @@ namespace SandboxLab {
                     stream.Write(JsonSerializer.SerializeToUtf8Bytes(t));
                     stream.Flush(true);
                 }
-                File.Move(temp,dest,replace);
+                MoveTicket(temp,dest,replace,deadline);
             } catch {
                 try { File.Delete(temp); } catch(IOException) {} catch(UnauthorizedAccessException) {}
                 throw;
@@ -220,17 +253,47 @@ namespace SandboxLab {
             t.ClaimedAt=saved.ClaimedAt;
             t.StartReserveMiB=reserveMiB;
         }
-        public void SetHead(Ticket t,bool retire) {
+        public void SetHead(Ticket t,bool retire,DateTimeOffset? deadline=null) {
             var head=Pending().FirstOrDefault();
-            if(!t.Matches(head) || t.Sequence!=head.Sequence || t.OriginLogon!=head.OriginLogon)
+            if(!t.Matches(head) || t.Sequence!=head.Sequence || t.OriginLogon!=head.OriginLogon ||
+               t.QueuedAt!=head.QueuedAt || t.ReuseOwner!=head.ReuseOwner || t.ReuseJob!=head.ReuseJob)
                 throw new InvalidOperationException("Not the queue head.");
             if(head.CancelRequested) {
                 if (!head.ClaimedAt.HasValue && (t.State=="preparing" || t.State=="running"))
                     throw new OperationCanceledException("Cancelled before claim.");
                 t.CancelRequested=true;
             }
-            Write(pending,t,true);
-            if(retire) File.Move(PathFor(pending,t.Id),PathFor(history,t.Id));
+            Write(pending,t,true,deadline);
+            if(retire) MoveTicket(PathFor(pending,t.Id),PathFor(history,t.Id),false);
+        }
+        // Admission is held here. The owner stays at the head until actual
+        // release. A member is durable before the guest can see its gate.
+        public bool ClaimMember(Ticket owner,Ticket candidate,string[] previous,string job,TimeSpan timeout) {
+            var queue=Pending();
+            int index=previous.Length+1;
+            if(index>2 || queue.Length<=index || !owner.Matches(queue[0]) || owner.EndReuse ||
+               queue[0].State!="running" || !queue[0].ClaimedAt.HasValue || queue[0].CancelRequested ||
+               queue[0].OriginLogon!=owner.OriginLogon || queue[0].ReuseOwner!=null ||
+               !Guid.TryParseExact(job,"N",out var guid) || guid==Guid.Empty) return false;
+            for(int i=1;i<index;i++) {
+                var prior=queue[i];
+                if(prior.Id!=previous[i-1] || prior.ReuseOwner!=owner.Id || !owner.CompatibleWith(prior) ||
+                   prior.State!="running" || !prior.ClaimedAt.HasValue || prior.CancelRequested ||
+                   prior.EndReuse || prior.ReuseJob==job) return false;
+            }
+            var next=queue[index];
+            var now=DateTimeOffset.UtcNow;
+            if(!candidate.Matches(next) || !owner.CompatibleWith(next) || candidate.Sequence!=next.Sequence ||
+               candidate.QueuedAt!=next.QueuedAt || next.State!="queued" || next.CancelRequested ||
+               next.ClaimedAt.HasValue || next.ReuseOwner!=null || next.ReuseJob!=null ||
+               now>=next.QueuedAt+timeout) return false;
+            next.State="running";
+            next.ClaimedAt=now;
+            next.ReuseOwner=owner.Id;
+            next.ReuseJob=job;
+            next.Reason="";
+            Write(pending,next,true,next.QueuedAt+timeout);
+            return true;
         }
     }
 }

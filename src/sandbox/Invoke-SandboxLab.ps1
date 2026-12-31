@@ -16,6 +16,8 @@ param(
     [Parameter(ParameterSetName='Run')][scriptblock]$OnPrepared,
     [Parameter(ParameterSetName='Run')][scriptblock]$Pending,
     [Parameter(ParameterSetName='Run')][scriptblock]$BeforeCreate,
+    [Parameter(ParameterSetName='Run')][string]$ReuseGroup,
+    [Parameter(ParameterSetName='Run')][scriptblock]$OnReuse,
     [Parameter(Mandatory,ParameterSetName='Recovery')][switch]$Recover,
     [Parameter(ParameterSetName='Recovery')][switch]$ConfirmNoInstance,
     [Parameter(ParameterSetName='Run')][Parameter(Mandatory,ParameterSetName='Recovery')][guid]$LabId=[guid]::NewGuid(),
@@ -24,6 +26,9 @@ param(
 $ErrorActionPreference='Stop'
 if([bool]$QueueMember -ne [bool]$OnPrepared){throw 'A queued lab requires its original claim callback.'}
 if([bool]$QueueMember -ne [bool]$BeforeCreate){throw 'A queued lab requires a final capacity check.'}
+if([bool]$OnReuse -ne [bool]$ReuseGroup -or ($ReuseGroup -and (!$QueueMember -or $Repeat -ne 1 -or
+   $MemoryMiB -ne 2048 -or $Step -or $WaitForStart -or $TraceQtShortcuts -or
+   $ReuseGroup -cnotmatch '\A[0-9a-f]{32}\z'))){throw 'Invalid sandbox reuse mode.'}
 . "$PSScriptRoot\Sandbox.ps1"
 . "$PSScriptRoot\Recovery.ps1"
 . "$InstallRoot\Common.ps1"
@@ -34,7 +39,7 @@ if (!$IsWindows -or ![Environment]::Is64BitProcess -or $caller.Elevated -or $cal
     throw 'Use PowerShell 7 x64 as the normal local console user.'
 }
 
-function Invoke-LabJobs {
+function Invoke-LabJobs($Work=$state,[string]$WorkRoot=$root) {
     if ($state.waitForStart -and !$state.startReleased) {
         $left=[math]::Ceiling(($state.readyMs+75000-(Get-LabMs))/1000)
         if ($left -le 0) {throw 'Start deadline expired.'}
@@ -43,11 +48,11 @@ function Invoke-LabJobs {
         $state.startReleased=$true
         Save-LabCheckpoint
     }
-    while ($state.results.Count -lt $state.jobs.Count) {
-        if([IO.File]::Exists("$root\cancel")){throw 'Cancelled by caller.'}
+    while ($Work.results.Count -lt $Work.jobs.Count) {
+        if([IO.File]::Exists("$WorkRoot\cancel")){throw 'Cancelled by caller.'}
         if(!$display.Visible() -or (Get-LabMs) -ge 420000){throw 'Expired or lost desktop before dispatch.'}
-        $id=$state.jobs[$state.results.Count]
-        if (!$state.inFlight) {
+        $id=$Work.jobs[$Work.results.Count]
+        if (!$Work.inFlight) {
             # Optional host-only gates for experiments that span external events. Never gate a replay.
             if ($state.step -and $state.results.Count) {
                 $left=[math]::Ceiling(($state.results[-1].lastReceiptMs+180000-(Get-LabMs))/1000)
@@ -57,13 +62,13 @@ function Invoke-LabJobs {
             # Commit the intent BEFORE exposing the ID. Never write this gate again, even after a torn write.
             Assert-LabApproval $state $bound $caller.UserSid
             Assert-LabRegistration $state $bound $caller.UserSid
-            $state.state='running'
-            $state.inFlight=@{id=$id;sentMs=Get-LabMs}
+            $Work.state='running'
+            $Work.inFlight=@{id=$id;sentMs=Get-LabMs}
             Save-LabCheckpoint
-            Write-LabSignal gate $id
+            Write-LabSignal gate $id -Work $Work -CancelRoot $WorkRoot
         }
-        $pending=$state.inFlight
-        $start=Wait-LabFile "$id.started" ([math]::Max(0,20-[int](((Get-LabMs)-$pending.sentMs)/1000)))
+        $pending=$Work.inFlight
+        $start=Wait-LabFile "$id.started" ([math]::Max(0,20-[int](((Get-LabMs)-$pending.sentMs)/1000))) -CancelRoot $WorkRoot
         $accepted=Read-LabFile "$outputRoot\$id.accepted.json"
         if ($accepted.id -cne $id -or $accepted.boot -cne $state.guest.boot -or
             $accepted.session -ne $state.guest.session -or $start.id -cne $id -or $start.pid -le 0 -or
@@ -75,18 +80,30 @@ function Invoke-LabJobs {
             Save-LabCheckpoint
         }
         $remaining=$pending.firstReceiptMs+[math]::Min(180,$bound.TimeoutSeconds)*1000+5000-(Get-LabMs)
-        $result=Wait-LabFile "$id.result" ([math]::Max(0,[int][math]::Ceiling($remaining/1000)))
+        $result=Wait-LabFile "$id.result" ([math]::Max(0,[int][math]::Ceiling($remaining/1000))) -CancelRoot $WorkRoot
         if($result.id -cne $id -or $result.pid -ne $start.pid -or $pending.pid -ne $start.pid -or
             $result.session -ne $state.guest.session -or $start.started -cne $result.started -or
             $pending.started -cne $start.started) {throw 'Guest receipt mismatch.'}
-        $state.results+=@([ordered]@{id=$id;sentMs=$pending.sentMs;firstReceiptMs=$pending.firstReceiptMs
+        $Work.results+=@([ordered]@{id=$id;sentMs=$pending.sentMs;firstReceiptMs=$pending.firstReceiptMs
             lastReceiptMs=Get-LabMs;guest=$result})
-        $state.inFlight=$null
+        $Work.inFlight=$null
+        $artifacts=$outputRoot
+        if($state.reuse){
+            # Preserve diagnostics even on test failure. No completed output
+            # may stay in the guest-writable exchange across submissions.
+            $artifacts=[IO.Directory]::CreateDirectory("$WorkRoot\output").FullName
+            Assert-LabDirectory $artifacts
+            Assert-LabDirectory "$outputRoot\$id"
+            [IO.Directory]::Move("$outputRoot\$id","$artifacts\$id")
+            foreach($suffix in 'accepted','started','result'){
+                [IO.File]::Move("$outputRoot\$id.$suffix.json","$artifacts\$id.$suffix.json")
+            }
+        }
         if (($result.exitCode -isnot [long] -and $result.exitCode -isnot [int]) -or $result.exitCode -ne 0 -or
             ![object]::Equals($result.active,$true) -or ![object]::Equals($result.offline,$true) -or
             ![object]::Equals($result.timedOut,$false)) {throw "Guest test failed ($($result.exitCode))."}
         foreach($artifact in $bound.Artifacts){
-            $itemPath=$outputRoot
+            $itemPath=$artifacts
             foreach ($part in @($id)+@($artifact -split '[/\\]')) {
                 $itemPath=Join-Path $itemPath $part
                 if([IO.File]::GetAttributes($itemPath) -band [IO.FileAttributes]::ReparsePoint){throw 'Guest artifact link.'}
@@ -96,7 +113,7 @@ function Invoke-LabJobs {
         }
         Save-LabCheckpoint
     }
-    $state.state='completed'
+    $Work.state='completed'
 }
 
 function Open-LabDisplay {
@@ -159,9 +176,13 @@ if(!$Recover){
         started=[datetime]::UtcNow.ToString('o');epochMs=[Environment]::TickCount64;memoryMiB=$MemoryMiB
         state='preflight';phase='preparing';jobs=@(1..$Repeat|ForEach-Object{[guid]::NewGuid().ToString('N')})
         desktopChecks=0;proofs=0;recoveries=0;results=@();stopVerified=$false}
+    if($ReuseGroup){
+        $state.reuse=[ordered]@{group=$ReuseGroup;registration=$bound.RegistrationId
+            slots=@(1..2|ForEach-Object{[guid]::NewGuid().ToString('N')});members=@()}
+    }
 }
 $inputRoot="$root\input"
-$outputRoot="$root\output"
+$outputRoot=if($ReuseGroup){"$root\exchange"}else{"$root\output"}
 $display=$lease=$null
 $owned=$false
 $closing=$false
@@ -182,6 +203,7 @@ try{
             return
         }
         $state=Read-LabRecord checkpoint
+        if($state.reuse){$outputRoot="$root\exchange"}
         if($state.logon -ne $logon){throw 'Console login changed. No action taken.'}
         if($state.stagedMs -or (Test-Path -LiteralPath "$base\owner.json")){
             Confirm-LabOwner $state
@@ -234,9 +256,14 @@ try{
             if($state.guest.boot -cnotmatch '\A[a-f0-9]{32}\z'){throw 'Missing guest boot identity.'}
             Confirm-LabProof
             $owned=$canFinalize=$true
-            if(!$closing){
+            if(!$closing -and $state.reuse){
+                # Only the original pump can admit a new member. Recover the
+                # proven instance by closing it, never by reissuing any gate.
+                $state.reuse.end='controllerInterrupted'
+                if($state.state -ne 'completed'){$state.state='failed';$state.reason='controllerInterrupted'}
+            }elseif(!$closing){
                 $bound=Resolve-RdpSuite (Get-RdpConfiguration) $state.project $state.suite $caller.UserSid
-                if($bound.Snapshot -cne $state.snapshot -or (Get-LabInputStamp) -cne $state.stamp){throw 'Snapshot or staged files changed.'}
+                if($bound.Snapshot -cne $state.snapshot -or (Get-LabInputStamp $bound.Snapshot) -cne $state.stamp){throw 'Snapshot or staged files changed.'}
                 Assert-LabApproval $state $bound $caller.UserSid
                 Confirm-LabGate
                 $state.phase='active'
@@ -258,15 +285,23 @@ try{
         Assert-LabApproval $state $bound $caller.UserSid
         Start-LabWatch
         if($QueueMember){& $OnPrepared}
+        # Cumulative host milestones share the same clock as stagedMs and readyMs.
+        $state.startupMs=[ordered]@{prepared=Get-LabMs;budgetMs=0L;backoffMs=0L}
         $null=[IO.Directory]::CreateDirectory($inputRoot)
         $null=[IO.Directory]::CreateDirectory($outputRoot)
-        $state.runtime=Initialize-LabInput $bound $state.jobs $inputRoot $VcRuntime -Step:$Step -TraceQtShortcuts:$TraceQtShortcuts
+        $planIds=$state.jobs
+        if($state.reuse){$planIds+=$state.reuse.slots}
+        $state.runtime=Initialize-LabInput $bound $planIds $inputRoot $VcRuntime -Step:$Step -TraceQtShortcuts:$TraceQtShortcuts -Timing $state.startupMs -Isolate:([bool]$state.reuse)
+        $state.startupMs.compiled=Get-LabMs
         [IO.File]::WriteAllText("$inputRoot\gate.txt",'pending')
         [IO.File]::WriteAllText("$inputRoot\challenge.txt",'pending')
-        $state.stamp=Get-LabInputStamp
+        $state.stamp=Get-LabInputStamp $bound.Snapshot
+        $state.startupMs.stamped=Get-LabMs
         $xml=New-LabConfig $inputRoot $outputRoot $MemoryMiB
         Wait-LabServerHandoff
-        Confirm-LabStartSlot -CheckBudget $BeforeCreate
+        $state.startupMs.handoff=Get-LabMs
+        try{Confirm-LabStartSlot -CheckBudget $BeforeCreate}
+        finally{$state.startupMs.rechecked=Get-LabMs}
         Assert-LabApproval $state $bound $caller.UserSid
         # The final list RPC and the approval read can both block. Honor a
         # cancellation received there before committing any creation intent.
@@ -299,12 +334,14 @@ try{
             throw "Start uncertain for $($state.lab). Review before using -Recover -ConfirmNoInstance. $($state.reason)"
         }
         $owned=$canFinalize=$true
+        $state.startupMs.startReturned=Get-LabMs
         if(!(Test-LabOwner @(Get-LabInstances) $LabId)){throw 'Sandbox not uniquely identifiable.'}
         $state.createdMs=Get-LabMs
         $display=[SandboxLab.PrivateDisplay]::new($viewer,$LabId)
         $state.viewerPid=$display.Pid
         $state.viewerCreated=$display.CreationFileTime
         $state.viewerDesktop=$display.DesktopName
+        $state.startupMs.viewer=Get-LabMs
         $state.phase='viewing'
         Save-LabCheckpoint
         $ready=Wait-LabFile ready 60 -UntilIdentified
@@ -316,9 +353,13 @@ try{
         $state.phase='active'
         Save-LabCheckpoint
     }
-    if(!$closing){
+    if(!$closing -and !($Recover -and $state.reuse)){
         if(!(Test-Path -LiteralPath "$root\ready.json")){Write-LabRecord ready $state}
         Invoke-LabJobs
+        if($OnReuse){
+            Save-LabCheckpoint
+            & $OnReuse
+        }
     }
 }catch{
     if(!$canFinalize){throw}

@@ -11,6 +11,8 @@ param(
     [string]$Project,[string]$Suite,[string]$Snapshot,
     [ValidateRange(1,2147483647)][int]$SessionId,
     [ValidateRange(1,10)][int]$Repeat=1,
+    [string]$ReuseGroup,
+    [switch]$EndReuse,
     [string]$VcRuntime,
     [switch]$TraceQtShortcuts,
     [switch]$ApprovedOnly,
@@ -18,12 +20,28 @@ param(
     [ValidateSet('urgent','normal')][string]$UserUrgency,
     [ValidateSet('blocking','background')][string]$Impact,
     [ValidateNotNullOrEmpty()][string]$NeededBy,
-    [ValidateSet('started','finished')][string]$Until='finished',
+    [ValidateSet('started','tested','finished')][string]$Until='finished',
     [ValidateRange(1,86400)][int]$WaitSeconds=30
 )
 $ErrorActionPreference='Stop'
-. "$PSScriptRoot\Channels.ps1" -QueueReadOnly:($Action -eq 'Queue')
+$submissionTimer=$null
+if($Action -eq 'Submit' -and $Channel -in 'Sandbox','Auto'){
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $entered=[datetime]::UtcNow
+    $parts=[Collections.Generic.Dictionary[string,long]]::new()
+    # Do not count an existing terminal's lifetime as PowerShell startup.
+    $argv=[Environment]::GetCommandLineArgs()
+    $file=[array]::IndexOf($argv,'-File')
+    if($file -gt 0 -and $argv[$file+1] -ieq $PSCommandPath){
+        $self=[Diagnostics.Process]::GetCurrentProcess()
+        try{$parts['process']=[math]::Max(0L,[long]($entered-$self.StartTime.ToUniversalTime()).TotalMilliseconds)}
+        finally{$self.Dispose()}
+    }
+    $submissionTimer=@{clock=$clock;parts=$parts;last=0L}
+}
+. "$PSScriptRoot\Channels.ps1" -QueueReadOnly:($Action -eq 'Queue') -Timing $submissionTimer
 $hints=@()
+if($Until -eq 'tested' -and $Action -ne 'Wait'){throw 'Use tested with a sandbox wait.'}
 if(($UserUrgency -and $Action -notin 'Status','Wait') -or (($Impact -or $NeededBy) -and $Action -ne 'Status')){
     throw 'Timing hints are only valid for a status query.'
 }
@@ -31,6 +49,13 @@ if($UserUrgency){$hints+=@('--user-urgency',$UserUrgency.ToLowerInvariant())}
 if($Impact){$hints+=@('--impact',$Impact.ToLowerInvariant())}
 if($NeededBy){$hints+=@('--needed-by',$NeededBy)}
 if($ApprovedOnly -and ($VcRuntime -or $TraceQtShortcuts)){throw 'Runtime and diagnostics are local-only options.'}
+if($PSBoundParameters.ContainsKey('ReuseGroup') -or $EndReuse){
+    if($Action -notin 'Plan','Submit' -or $Channel -ne 'Sandbox' -or $Network -ne 'offline' -or
+       $Load -ne 'light' -or $Repeat -ne 1 -or $TraceQtShortcuts -or $RequiresHost -or
+       ![RdpTest.QueueStore]::ValidId($ReuseGroup)){
+        throw 'Reuse requires a fresh group ID (32 lowercase hex), explicit offline light Sandbox and one test per submission.'
+    }
+}
 if($Action -eq 'Plan' -and !$RequestId){$RequestId=[guid]::NewGuid().ToString('N')}
 if($TraceQtShortcuts -and ($Action -notin 'Plan','Submit' -or $Channel -ne 'Sandbox')){
     throw 'Use -TraceQtShortcuts only with an explicit sandbox plan or submission.'
@@ -51,6 +76,7 @@ $answer=switch ($Action) {
         $ticket=[SandboxLab.Ticket]@{Id=$RequestId;Channel=$Channel.ToLowerInvariant();Project=$Project;Suite=$Suite
             Snapshot=$Snapshot;Origin=$identity.Session;SessionId=$SessionId;Repeat=$Repeat;VcRuntime=$VcRuntime}
         $ticket.Requested=$ticket.Channel
+        if($ReuseGroup){$ticket.ReuseGroup=$ReuseGroup;$ticket.EndReuse=$EndReuse.IsPresent}
         $ticket.TraceQtShortcuts=$TraceQtShortcuts.IsPresent
         $ticket.Portable=$Portable.IsPresent
         $ticket.RequiresHost=$RequiresHost.IsPresent
@@ -59,7 +85,7 @@ $answer=switch ($Action) {
         $ticket.PeakMiB=$PeakMiB
         Assert-RdpName $Project
         Assert-RdpName $Suite
-        Submit-ChannelRequest $ticket -BudgetWaitSeconds $BudgetWaitSeconds -PlanOnly:($Action -eq 'Plan')
+        Submit-ChannelRequest $ticket -BudgetWaitSeconds $BudgetWaitSeconds -PlanOnly:($Action -eq 'Plan') -Timing $submissionTimer
     }
     'Queue' {
         if(!$sandboxConsole){
@@ -101,7 +127,9 @@ $answer=switch ($Action) {
             }
             $reply=$latest
             if($reply.queryTimedOut){break}
+            if($Until -eq 'tested' -and !$reply.reuseGroup){throw 'Only a sandbox reuse group has an interim result.'}
             $done=$reply.state -in 'completed','cancelled','failed','needsReview','dispatchUnknown','notSubmitted' -or
+                ($Until -eq 'tested' -and $reply.channel -eq 'sandbox' -and $reply.tested) -or
                 ($Until -eq 'started' -and $reply.state -eq 'running' -and ($reply.channel -eq 'sandbox' -or $reply.session -gt 0)) -or
                 $reply.recoveryPending -or
                 ($reply.channel -eq 'rdp' -and $null -ne $reply.exitCode)

@@ -4,7 +4,7 @@ Run Windows GUI tests in the background. Routine tests run on a separate desktop
 
 [Download and checksum](https://github.com/least106/windows-background-ui-runner/releases/latest) · [Upgrade](docs/installation.en.md#upgrade) · [中文](README.md) · [MIT](LICENSE)
 
-**v0.4.1** · A waiting Windows Sandbox test can reserve a turn when legacy RDP jobs keep arriving. Two light jobs can still run concurrently within budget. Explicit placement is preserved. [Two-lane execution](docs/mcp.en.md#two-lane-execution)
+**v0.4.2** · Up to three consecutive tests from the same trusted suite can opt in to sharing an offline sandbox. Each job still gets a fresh sandbox by default. MCP uses less memory across repeated submissions and idle cycles. [Two-lane execution](docs/mcp.en.md#two-lane-execution)
 
 ## Use with Codex
 

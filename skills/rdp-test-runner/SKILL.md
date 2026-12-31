@@ -22,6 +22,8 @@ if ($version.FileMajorPart -ne 7 -or $version.FileMinorPart -lt 6) { throw 'Inst
 - 默认调用保持原有 RDP 行为。使用双通道前核对本地 `rdp_plan` 可用。用户要求的位置优先，位置冲突、授权不足或资源紧张都不改派到其他桌面。外部 RDP 仍需下节的单次本地决定。
 - 仅对已审核的普通 EXE 快照使用断网沙盒。先核对 [独立沙盒授权](references/setup.md#断网沙盒)，不沿用 RDP 自动审批。用 `rdp_plan` 检查 `project`、`suite`、`snapshot` 和 `channel`。可移植且允许自动分流时设 `channel=auto, portable=true`，必须断网用 `network=offline`，依赖宿主用 `requiresHost=true`。不要猜测可移植性、资源等级或权限。
 - 用同样的参数及预先保存的 `requestId` 调用 `rdp_submit`。已授权的外部会话用 `rdp_submit_external` 加 `channel=rdp`。PowerShell 对应 `-Action plan` 和 `-Action submit`，只接受已登记的快照。没有路径、提权或动态命令参数。
+- 默认每次提交新建沙盒。仅当同一已审核套件允许共享来宾账号、注册表和系统缓存时，才给相邻的单项 `channel=sandbox, network=offline, load=light` 请求传同一随机 `reuseGroup`（32 位小写十六进制，每组新建），每项使用独立请求 ID。最多 3 项，空闲 15 秒回收，末项传 `endReuse=true`。审批不变。
+- 复用组可等 `until=tested` 后提交下一项。`tested=true` 只表示执行检查通过，仍须按原 ID 分别等 `finished` 并核对释放和断言。用 `reused`、`instanceRequestId` 核实复用，勿因未复用或中断而重复提交。
 - 旧登录留下的沙盒先用 `checkSandbox` 核查，按[本机恢复说明](references/setup.md#断网沙盒)处理。`archived=true` 表示中断已归档，保留原 ID，不重发、不自动清理。`sandboxServiceUnavailable` 时先看状态。`queued` 保留排位，`environmentFailed` 表示本次未能启动测试。`queryTimedOut=true` 时按原 ID 再查。
 - 已归档的 `staleBeforeStart` 或已核实的 `beforeCreation=true` 表示测试未启动，按环境失败报告。`previousLogin`、`previousBoot` 不能单独证明未派发。`cancellationRequested` 只说明有人请求取消，以原 ID 的最终结果为准。
 - 同一登录期内若返回 `environmentFailed` / `sandboxLost`，按原 ID 报告 `items` 已完成项、`interruptedItemId` 中断项和 `notStarted` 未启动数。已核实释放，队列自行交接。不要自动补跑或把中断项算作断言失败。

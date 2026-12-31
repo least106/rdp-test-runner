@@ -68,6 +68,13 @@ try {
         [void][IO.Directory]::CreateDirectory("$sample\folder\empty")
         [IO.File]::WriteAllBytes("$sample\Empty file", [byte[]]@())
         [IO.File]::WriteAllBytes("$sample\fixture.exe", [byte[]]::new(131073))
+        $data=[byte[]]::new(262147)
+        $data[131071]=17
+        $data[131072]=23
+        $data[-1]=37
+        [IO.File]::WriteAllBytes("$sample\folder\big.bin",$data)
+        [IO.File]::WriteAllBytes("$sample\folder\boundary.bin",[byte[]]::new(131072))
+        [IO.File]::WriteAllBytes("$sample\folder\empty-after", [byte[]]@())
         [IO.File]::WriteAllText("$sample\folder\file [1]", 'fixture')
         foreach ($exe in '','fixture.exe') {
             [string[]]$members=@(Get-RdpSnapshotFiles $sample -IncludeDirectories)
@@ -86,6 +93,21 @@ try {
         $oldHash=Get-RdpSnapshotId $sample
         [IO.File]::AppendAllText("$sample\fixture.exe",'changed')
         Require ((Get-RdpSnapshotId $sample) -cne $oldHash) 'Digest ignored a changed file.'
+    }
+    Check 'each verification reads the whole deployment, including after an interrupted read' {
+        $dir=Join-Path $root 'digest-check'
+        $file=Join-Path $dir 'folder\big.bin'
+        $stamp=[IO.File]::GetLastWriteTimeUtc($file)
+        $first=Get-RdpSnapshotId $dir
+        $locked=[IO.File]::Open($file,'Open','Read','None')
+        try { Rejected { Get-RdpSnapshotId $dir } '*big.bin*' }
+        finally { $locked.Dispose() }
+        Require ((Get-RdpSnapshotId $dir) -ceq $first) 'Failed read affected the next verification.'
+        $bytes=[IO.File]::ReadAllBytes($file)
+        $bytes[-1]=$bytes[-1] -bxor 1
+        [IO.File]::WriteAllBytes($file,$bytes)
+        [IO.File]::SetLastWriteTimeUtc($file,$stamp)
+        Require ((Get-RdpSnapshotId $dir) -cne $first) 'Missed a changed tail with unchanged length and timestamp.'
     }
     Check 'a high-load list is restricted to named executables on a dedicated interactive suite' {
         $definition=New-Manifest

@@ -1,5 +1,5 @@
 #requires -Version 7.6
-param([switch]$QueueReadOnly)
+param([switch]$QueueReadOnly,[hashtable]$Timing)
 # Only the explicit v0.4 entry shares this ID index. The installed RDP inbox remains authoritative.
 $installed=[IO.File]::Exists("$PSScriptRoot\runner.json")
 $InstallRoot=if($installed){$PSScriptRoot}else{Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'RdpTestRunner'}
@@ -23,9 +23,11 @@ if(!$sandboxConsole){
     throw 'Expected an ordinary local console user.'
 }
 $labBase=Get-LabBase $InstallRoot
+Measure-AdmissionStep $Timing imports
 if(!('SandboxLab.LaneStore' -as [type])){Add-Type -Path "$PSScriptRoot\LaneStore.cs"}
 $store=[SandboxLab.LaneStore]::new($labBase,$identity.UserSid)
 $config=Get-RdpConfiguration
+Measure-AdmissionStep $Timing queueInit
 
 function Get-TicketIntent($Ticket) {
     $format='channels-v2'
@@ -38,6 +40,12 @@ function Get-TicketIntent($Ticket) {
            $Ticket.SandboxApproval -cnotmatch '\A[a-f0-9]{32}\z'){throw 'Invalid sandbox authorization.'}
         $format='channels-approved-'+$Ticket.SandboxApproval
     }
+    if($Ticket.ReuseGroup){
+        if(![RdpTest.QueueStore]::ValidId($Ticket.ReuseGroup) -or !$Ticket.CompatibleWith($Ticket)){
+            throw 'Invalid sandbox reuse request.'
+        }
+        $format+="-reuse-v1-$($Ticket.ReuseGroup)-$([int]$Ticket.EndReuse)"
+    }elseif($Ticket.EndReuse -or $Ticket.ReuseOwner -or $Ticket.ReuseJob){throw 'Missing sandbox reuse group.'}
     if($Ticket.Requested){
         return Get-RdpIntent @($format,$Ticket.Requested,$Ticket.Channel,$Ticket.Project,$Ticket.Suite,
             $Ticket.Snapshot,$Ticket.SessionId,$Ticket.Repeat,$Ticket.VcRuntime,$Ticket.Origin,$Ticket.Portable,
@@ -71,15 +79,22 @@ function Assert-AvailableId($Ticket) {
         throw 'ID already reserved by an existing dispatch, RDP decision or sandbox.'
     }
 }
-function Assert-SandboxRequest($Ticket) {
+function Assert-SandboxRequest($Ticket,$VerifiedSuite) {
     Assert-Ticket $Ticket
     if($Ticket.Channel -cne 'sandbox' -or $Ticket.SessionId -or $Ticket.Repeat -notin 1..10){throw 'Invalid sandbox ticket.'}
-    $bound=Resolve-RdpSuite $config $Ticket.Project $Ticket.Suite $identity.UserSid
+    # Reuse the plan only inside this invocation. Re-read registration
+    # and permission immediately before binding the ticket.
+    if($VerifiedSuite){
+        $bound=$VerifiedSuite
+        Assert-LabRegistration $Ticket $bound $identity.UserSid -ForAdmission
+    }else{
+        $bound=Resolve-RdpSuite $config $Ticket.Project $Ticket.Suite $identity.UserSid
+        $null=Get-LabPackage
+    }
     if($bound.Snapshot -cne $Ticket.Snapshot){throw 'Registered snapshot changed.'}
     Assert-LabSuite $bound
     Assert-LabApproval $Ticket $bound $identity.UserSid
     if($Ticket.VcRuntime){$null=Get-RdpLocalPath $Ticket.VcRuntime -Directory}
-    $null=Get-LabPackage
 }
 function Start-QueuePump {
     # Called under the short admission lock. An empty pump releases its lock under the same lock.
@@ -137,6 +152,15 @@ function Get-SandboxTicketView($Ticket,$Position) {
         project=$Ticket.Project;suite=$Ticket.Suite;snapshot=$Ticket.Snapshot;repeat=$Ticket.Repeat
         queuedAt=$Ticket.QueuedAt;sequence=$Ticket.Sequence;reason=$Ticket.Reason}
     if($Ticket.ClaimedAt){$view.claimedAt=$Ticket.ClaimedAt}
+    if($Ticket.SubmissionMs){$view.submissionMs=$Ticket.SubmissionMs}
+    if($Ticket.ReuseGroup){
+        $view.reuseGroup=$Ticket.ReuseGroup
+        $view.reused=[bool]$Ticket.ReuseOwner
+        $view.instanceRequestId=if($Ticket.ReuseOwner){$Ticket.ReuseOwner}else{$Ticket.Id}
+        $view.endReuse=$Ticket.EndReuse
+        $view.tested=$Ticket.State -ceq 'completed' -or ($Ticket.State -ceq 'running' -and
+            [IO.File]::Exists("$labBase\$($Ticket.Id)\tested.json"))
+    }
     if($Ticket.TraceQtShortcuts){$view.traceQtShortcuts=$true}
     if($Ticket.CancelRequested){$view.cancellationRequested=$true}
     if($Ticket.SandboxApproval){$view.approvalScope='sandboxSnapshot'}
@@ -170,6 +194,12 @@ function Get-SandboxTicketView($Ticket,$Position) {
                [string]$record.sandboxApproval -cne [string]$Ticket.SandboxApproval -or
                $record.jobs.Count -ne $Ticket.Repeat -or !$record.queueMember){throw 'Sandbox result binding changed.'}
             $view.stopVerified=[object]::Equals($record.stopVerified,$true)
+            if($Ticket.ReuseGroup){
+                if($Ticket.ReuseOwner -and ($record.reuseOwner -cne $Ticket.ReuseOwner -or
+                   $record.jobs[0] -cne $Ticket.ReuseJob)){throw 'Unexpected reuse binding.'}
+                $view.reuseEnd=$record.reuse.end
+                $view.guestBoot=$record.guest.boot
+            }
             if($Ticket.Reason -ceq 'sandboxLost' -or $record.reason -ceq 'sandboxLost'){
                 if($Ticket.Reason -cne $record.reason){throw 'Interrupted sandbox reason changed.'}
                 Assert-InterruptedItem $record
@@ -204,7 +234,7 @@ function Get-SandboxTicketView($Ticket,$Position) {
             $view.readyMs=$record.readyMs
             $view.memoryMiB=$record.memoryMiB
             $view.items=@(Get-SandboxItems $record ($Ticket.State -ceq 'completed'))
-            if($Ticket.State -ceq 'failed' -and !$record.stagedMs -and !$record.inFlight -and
+            if($Ticket.State -ceq 'failed' -and !$Ticket.ReuseOwner -and !$record.stagedMs -and !$record.inFlight -and
                !$record.results.Count -and !$record.archivedAt){$view.beforeCreation=$true}
             if($Ticket.State -ceq 'completed' -and (!$view.stopVerified -or !$view.inputRemoved -or
                 $view.items.Count -ne $Ticket.Repeat)){throw 'Sandbox release or results incomplete.'}
@@ -265,11 +295,13 @@ function Find-BoundReply($Ticket,[switch]$PlanOnly) {
     }
     Read-ChannelStatus $Ticket.Id
 }
-function Submit-ChannelRequest($Ticket,[switch]$PlanOnly,[ValidateRange(0,600)][int]$BudgetWaitSeconds=0) {
+function Submit-ChannelRequest($Ticket,[switch]$PlanOnly,[ValidateRange(0,600)][int]$BudgetWaitSeconds=0,[hashtable]$Timing) {
     # Resolve retries before polling capacity, inspecting manifests or touching single-use decisions.
     $existing=Find-BoundReply $Ticket -PlanOnly:$PlanOnly
     if($existing){return $existing}
-    $plan=Resolve-ChannelPlan $Ticket -PreviewOnly:$PlanOnly
+    Measure-AdmissionStep $Timing lookup
+    $evidence=@{}
+    $plan=Resolve-ChannelPlan $Ticket -PreviewOnly:$PlanOnly -Evidence $evidence -Timing $Timing
     if($PlanOnly -or $plan.state -eq 'blocked'){
         $existing=Find-BoundReply $Ticket -PlanOnly:$PlanOnly
         if($existing){return $existing}
@@ -278,7 +310,7 @@ function Submit-ChannelRequest($Ticket,[switch]$PlanOnly,[ValidateRange(0,600)][
     $start=$null
     try{
         if($Ticket.Channel -eq 'sandbox'){
-            Assert-SandboxRequest $Ticket
+            Assert-SandboxRequest $Ticket $evidence.suite
         }else{
             # Pin the chosen lane through native registration. Never park an expiring human decision.
             try{$null=Assert-RdpLaneRequest $Ticket}catch{
@@ -327,17 +359,25 @@ function Submit-ChannelRequest($Ticket,[switch]$PlanOnly,[ValidateRange(0,600)][
         # console number cannot qualify the older RDP turn for light overlap.
         try{$Ticket.OriginLogon=Get-RdpLogonTime $Ticket.Origin}catch{$Ticket.OriginLogon=0}
         if($Ticket.Channel -ceq 'sandbox'){Assert-SandboxLogin $Ticket}
+        Measure-AdmissionStep $Timing validation
         $gate=$store.Admission()
         try{
+            Measure-AdmissionStep $Timing lockWait
             $known=$store.Find($Ticket.Id)
             if($known){
                 if(!(Test-SameRequest $Ticket $known)){throw 'ID already bound to another channel or test plan.'}
             }else{
                 Assert-AvailableId $Ticket
                 $Ticket.QueuedAt=[datetimeoffset]::UtcNow
+                if($Timing -and $Ticket.Channel -eq 'sandbox'){
+                    Measure-AdmissionStep $Timing reservation
+                    $Timing.parts['toQueue']=$Timing.last
+                    $Ticket.SubmissionMs=$Timing.parts
+                }
                 $Ticket.Sequence=[RdpTest.QueueStore]::NextSequence($Ticket.QueuedAt, [long]($store.Pending()|Select-Object -Last 1).Sequence)
                 $Ticket.State=if($Ticket.Channel -eq 'rdp'){'reserved'}else{'queued'}
                 $store.Admit($Ticket)
+                if($Timing){$writeMs=$Timing.clock.ElapsedMilliseconds-$Timing.last}
                 if($Ticket.Channel -eq 'sandbox'){Start-QueuePump}
             }
         }finally{$gate.Dispose()}
@@ -345,6 +385,9 @@ function Submit-ChannelRequest($Ticket,[switch]$PlanOnly,[ValidateRange(0,600)][
             $reply=Read-RdpDispatch $Ticket -Submit -RequiredMiB $plan.budget.requiredMiB
             $reply|Add-Member NoteProperty routing (Get-RouteView $Ticket) -Force
         }else{$reply=Read-ChannelStatus $Ticket.Id}
+        if(!$known -and $Timing -and $Ticket.Channel -eq 'sandbox'){
+            $reply|Add-Member NoteProperty ticketWriteMs $writeMs
+        }
         $reply|Add-Member NoteProperty budget $plan.budget -Force
         $reply
     }finally{if($start){$start.Dispose()}}

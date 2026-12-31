@@ -25,6 +25,7 @@ internal static class SandboxGuest {
         public int timeout {get;set;}
         public bool step {get;set;}
         public bool trace {get;set;}
+        public bool isolate {get;set;}
     }
     [DllImport("user32",SetLastError=true)] static extern IntPtr OpenInputDesktop(int flags,bool inherit,int access);
     [DllImport("user32")] static extern bool CloseDesktop(IntPtr desktop);
@@ -191,10 +192,22 @@ internal static class SandboxGuest {
     // Native DLL loading and current-directory semantics differ on redirected drives.
     static void CopyTree(string source,string target) {
         Directory.CreateDirectory(target);
-        foreach(var file in Directory.GetFiles(source)) File.Copy(file,Path.Combine(target,Path.GetFileName(file)));
-        foreach(var dir in Directory.GetDirectories(source)) CopyTree(dir,Path.Combine(target,Path.GetFileName(dir)));
+        // One directory listing per mapped folder, including empty directories.
+        foreach(var entry in new DirectoryInfo(source).GetFileSystemInfos()) {
+            var path=Path.Combine(target,entry.Name);
+            if(entry is DirectoryInfo) CopyTree(entry.FullName,path);
+            else File.Copy(entry.FullName,path);
+        }
     }
     static readonly string Local=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SandboxLab") + @"\";
+    static string Prepare(bool isolate) {
+        // Never run the next submission from a tree writable by its predecessor.
+        string dir=isolate ? Local+Guid.NewGuid().ToString("N")+@"\" : Local;
+        if(isolate && (Directory.Exists(dir) || File.Exists(dir))) throw new IOException("Reused work directory.");
+        CopyTree(Input+"suite",dir+"suite");
+        if(Directory.Exists(Input+"runtime")) CopyTree(Input+"runtime",dir+"runtime");
+        return dir;
+    }
     // A fresh challenge in the read-only mapping proves that this guest still sees the
     // original host input. An old ready.json or a reused sandbox GUID cannot answer it.
     static readonly string Boot=Guid.NewGuid().ToString("N");
@@ -224,6 +237,7 @@ internal static class SandboxGuest {
         }
     }
     static int Main(string[] args) {
+        var startup=Stopwatch.StartNew();
         if(!String.Equals(Application.ExecutablePath,Input+"SandboxGuest.exe",StringComparison.OrdinalIgnoreCase)
            || !String.Equals(Environment.UserName,"WDAGUtilityAccount",StringComparison.OrdinalIgnoreCase)
            || !Environment.UserInteractive || Session<=0) return 2;
@@ -232,6 +246,7 @@ internal static class SandboxGuest {
         ForegroundTrace trace=null;
         try {
             Plan plan;
+            string work;
             using(var user=WindowsIdentity.GetCurrent()) {
                 if(user.IsSystem) return 3;
                 bool admin=new WindowsPrincipal(user).IsInRole(WindowsBuiltInRole.Administrator);
@@ -244,10 +259,12 @@ internal static class SandboxGuest {
                     throw new InvalidOperationException("Expected a medium-integrity offline interactive desktop.");
                 plan=Json.Deserialize<Plan>(File.ReadAllText(Input+"plan.json"));
                 if(plan.trace) trace=new ForegroundTrace();
-                CopyTree(Input+"suite",Local+"suite");
-                if(Directory.Exists(Input+"runtime")) CopyTree(Input+"runtime",Local+"runtime");
+                long preflightMs=startup.ElapsedMilliseconds;
+                work=Prepare(plan.isolate);
+                long copyMs=startup.ElapsedMilliseconds-preflightMs;
                 var size=Screen.PrimaryScreen.Bounds;
                 Write("ready",new { boot=Boot,session=Session,admin,integrity,offline=true,desktop="Default",
+                    preflightMs,copyMs,
                     restricted=args.Length==1, width=size.Width,height=size.Height });
                 published=true;
             }
@@ -255,7 +272,8 @@ internal static class SandboxGuest {
                 if(trace!=null) trace.Wait(id);
                 WaitForGate(id,plan.step);
                 if(!OnDefault() || !Offline()) throw new InvalidOperationException("Guest environment changed.");
-                if(!Run(plan,id,trace)) return 1;
+                if(plan.isolate && id!=plan.ids[0]) work=Prepare(true);
+                if(!Run(plan,id,trace,work)) return 1;
             }
             return 0;
         } catch(Exception e) {
@@ -273,20 +291,25 @@ internal static class SandboxGuest {
             }
         }
     }
-    static bool Run(Plan plan,string id,ForegroundTrace trace) {
+    static bool Run(Plan plan,string id,ForegroundTrace trace,string work) {
         // CreateNew before starting a process. Even a second guest entry cannot rerun this ID.
         Write(id+".accepted",new {id,boot=Boot,session=Session});
         string dir=Directory.CreateDirectory(Output+id).FullName;
         var env=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
-        foreach(var item in plan.environment) env[item.Key]=item.Value.Replace(Input,Local).Replace("{output}",dir);
+        foreach(var item in plan.environment) env[item.Key]=item.Value.Replace(Input,work).Replace("{output}",dir);
+        if(plan.isolate) {
+            foreach(string key in new[]{"TEMP","LOCALAPPDATA","APPDATA","USERPROFILE"})
+                env[key]=Directory.CreateDirectory(work+key).FullName;
+            env["TMP"]=env["TEMP"];
+        }
         env["RDP_TEST_OUTPUT"]=dir;
         env["RDP_TEST_JOB_ID"]=id;
         env["RDP_TEST_SESSION_ID"]=Session.ToString();
         env["SDL_AUDIODRIVER"]="dummy";
-        env["PATH"]=Local+"runtime;"+Environment.GetEnvironmentVariable("PATH");
+        env["PATH"]=work+"runtime;"+Environment.GetEnvironmentVariable("PATH");
         var args=plan.arguments.Select(a=>a.Replace("{output}",dir)).ToArray();
         var clock=Stopwatch.StartNew();
-        using(var test=RdpTest.JobProcess.Start(plan.executable.Replace(Input,Local),args,plan.cwd.Replace(Input,Local),env,dir+@"\stdout.txt",dir+@"\stderr.txt")) {
+        using(var test=RdpTest.JobProcess.Start(plan.executable.Replace(Input,work),args,plan.cwd.Replace(Input,work),env,dir+@"\stdout.txt",dir+@"\stderr.txt")) {
             int pid=test.RootProcessId, observations=0, foreground=0;
             var started=DateTime.UtcNow.ToString("o");
             if(trace!=null) trace.Start(pid,clock);

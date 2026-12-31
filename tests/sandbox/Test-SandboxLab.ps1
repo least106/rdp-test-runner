@@ -161,6 +161,8 @@ try {
     Assert-Refused { Read-LabFile $report } 'Unexpected guest report'
     $src=Join-Path $inputRoot 'source'
     $null=& "$fixtures\New-ManualCheck.ps1" -Destination $src
+    $null=[IO.Directory]::CreateDirectory("$src\resources\empty")
+    [IO.File]::WriteAllText("$src\resources\label.txt",'before')
     Add-Type -LiteralPath "$source\worker\JobProcess.cs"
     $suite=@{SnapshotRoot=$src;Snapshot=(Get-RdpSnapshotId $src);Executable="$src\ManualCheck.exe";
         WorkingDirectory=$src;Arguments=@();Environment=@{};HighLoadApps=@();TimeoutSeconds=300;RequiresInteraction=$true}
@@ -170,11 +172,23 @@ try {
     $suite.RequiresAdministrator=$true
     Assert-Refused { Initialize-LabInput $suite $ids $inputRoot } 'unattended'
     $suite.RequiresAdministrator=$false
-    $null=Initialize-LabInput $suite $ids $inputRoot
+    $inputRoot=[IO.Directory]::CreateDirectory("$inputRoot\pack").FullName
+    $state=@{epochMs=[Environment]::TickCount64}
+    $timing=[ordered]@{prepared=0}
+    $null=Initialize-LabInput $suite $ids $inputRoot -Timing $timing
+    Assert-Lab ($timing.Contains('copied') -and $timing.runtime -ge $timing.copied) 'copy and runtime milestones'
     $plan=Get-Content "$inputRoot\plan.json" -Raw|ConvertFrom-Json
     Assert-Lab ($plan.timeout -eq 180 -and $plan.executable -ceq 'C:\LabInput\suite\ManualCheck.exe') 'staged plan'
-    $suite.Snapshot='0'*64
-    Assert-Refused { Initialize-LabInput $suite $ids "$inputRoot\changed" } 'snapshot changed'
+    foreach($signal in 'gate','challenge'){[IO.File]::WriteAllText("$inputRoot\$signal.txt",'pending')}
+    $stamp=Get-LabInputStamp $suite.Snapshot
+    Assert-Lab ($stamp -ceq (@($suite.Snapshot,(Get-RdpFileDigest "$inputRoot\SandboxGuest.exe"),
+        (Get-RdpFileDigest "$inputRoot\plan.json"),'none') -join '/')) 'verified stamp keeps the recovery format'
+    Assert-Refused { Get-LabInputStamp ('0'*64) } 'snapshot changed'
+    [IO.File]::WriteAllText("$inputRoot\suite\resources\label.txt",'changed')
+    Assert-Refused { Get-LabInputStamp $suite.Snapshot } 'snapshot changed'
+    [IO.File]::WriteAllText("$inputRoot\suite\resources\label.txt",'before')
+    [IO.Directory]::Delete("$inputRoot\suite\resources\empty",$false)
+    Assert-Refused { Get-LabInputStamp $suite.Snapshot } 'snapshot changed'
 } finally {
     Remove-LabInput $base $id
     [IO.Directory]::Delete($root,$false)

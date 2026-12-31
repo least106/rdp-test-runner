@@ -30,6 +30,26 @@ approval_mode = "prompt"
 
 使用 v0.4.0 或更新版本的配套 Skill 与执行器，并重启 MCP 客户端。已有调用不填 `channel`，继续使用原 RDP 路径。双通道按安装目录共用 ID，`rdp_queue` 顶层仍为 RDP，`sandbox` 单独显示排位。
 
+每个 MCP 连接启动时会短暂运行一个同版本的 PowerShell 编译进程，编译结果通过管道传回，握手前退出。无需安装 SDK，也不在磁盘上缓存程序集。
+
+PowerShell 可能根据先前的非交互启动记录，在进入 MCP 前预加载编译器。编译子进程在编译前[停止本进程的启动记录](https://learn.microsoft.com/zh-cn/dotnet/api/system.runtime.profileoptimization.startprofile)，减少这种影响。工具不删除用户缓存，也不会卸载宿主已经载入的模块。
+
+`rdp_plan` 和带 `channel` 的提交按需复用一个 PowerShell 运行空间，空闲 30 秒后释放。同一连接重新创建运行空间时，共用一份内置类型表，避免反复加载的元数据滞留。每次调用都重置请求变量，新任务重新检查登记、快照、权限和资源。
+
+并发占用、组件不兼容或检测到更新时，新调用使用原来的短时命令行进程。已开始的调用不会换入口重试。查询、等待和取消仍可独立进行。
+
+提交环境的复用独立于[沙盒短时复用](channels.md#按需短时复用)。不指定 `reuseGroup` 时，每项仍使用全新沙盒。测量提交耗时可对照请求发出时刻、`queuedAt` 和[分段计时](channels.md#区分提交排队和开测)。
+
+预检和双通道提交的 `mcpTiming` 只描述本次调用。用原 ID 查询时，`submissionMs` 仍描述首次入队。诊断值不参与分流或重试。
+
+| 字段 | 含义 |
+| --- | --- |
+| `mode` | `new` 新建运行空间，`reused` 复用，`cli` 独立命令行 |
+| `dispatchMs`、`elapsedMs` | 服务端安排调用至开始处理的等待，以及处理开始至回执解析完成的时间。两项都不含客户端传输 |
+| `prepareMs` | 处理时间中用于核对组件和准备运行空间的部分，CLI 路径记 0 |
+| `processCpuMs`、`gcPauseMs` | MCP 服务进程在处理期间累计的 CPU 时间和垃圾回收停顿，包含其他并发请求，排除子进程 |
+| `maxTimerDelayMs` | 本次处理期间 250 毫秒定时器的最大逾期。高值提示检查调度或运行时停顿，单凭它无法确定原因 |
+
 1. 操作人先在本机为可离线运行的普通 EXE [登记沙盒授权](../skills/rdp-test-runner/references/setup.md#断网沙盒)。授权只覆盖当前账号下的项目、套件、登记版本和快照。沙盒没有网络，固定 2 GiB。RDP 自动审批不包含沙盒许可。
 2. 生成并保存 `requestId`。按下例调用 `rdp_plan`，替换示例值。它会返回选择理由和资源预算，不占队位，也不保留资源。确认后将相同参数交给 `rdp_submit`。
 

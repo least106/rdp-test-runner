@@ -32,10 +32,36 @@ namespace SandboxLab {
         }
 
         public static HostBudget Sample() {
-            long idle, kernel, user, idle2, kernel2, user2;
-            if (!GetSystemTimes(out idle, out kernel, out user))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-            Thread.Sleep(200);
+            return BeginSample().Finish();
+        }
+
+        public static CpuWindow BeginSample() { return new CpuWindow(); }
+
+        // No background thread or sample shared between submissions. A slow
+        // inventory must not dilute current load with stale measurements.
+        public sealed class CpuWindow {
+            readonly long idle, kernel, user;
+            readonly System.Diagnostics.Stopwatch clock;
+            internal CpuWindow() {
+                if (!GetSystemTimes(out idle, out kernel, out user))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                clock=System.Diagnostics.Stopwatch.StartNew();
+            }
+            public HostBudget Finish() {
+                long elapsed=clock.ElapsedMilliseconds;
+                if (elapsed>500) return ReadFresh();
+                if (elapsed<200) Thread.Sleep(200-(int)elapsed);
+                return Read(idle,kernel,user);
+            }
+            static HostBudget ReadFresh() {
+                var fresh=BeginSample();
+                Thread.Sleep(200);
+                return Read(fresh.idle,fresh.kernel,fresh.user);
+            }
+        }
+
+        static HostBudget Read(long idle, long kernel, long user) {
+            long idle2, kernel2, user2;
             if (!GetSystemTimes(out idle2, out kernel2, out user2))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
 

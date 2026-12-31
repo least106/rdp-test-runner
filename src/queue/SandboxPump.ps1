@@ -9,8 +9,21 @@ function Save-Head($Ticket,[string]$State,[string]$Reason,[bool]$Retire){
     }
     $Ticket.State=$State
     $Ticket.Reason=$Reason
-    $gate=$store.Admission()
-    try{$store.SetHead($Ticket,$Retire)}finally{$gate.Dispose()}
+    for($n=0;;$n++){
+        $gate=$store.Admission()
+        try{
+            if($State -ceq 'running'){
+                $Ticket.ClaimedAt=[datetimeoffset]::UtcNow
+                $store.SetHead($Ticket,$false,$Ticket.QueuedAt+[RdpTest.QueueStore]::Timeout)
+            }else{$store.SetHead($Ticket,$Retire)}
+            break
+        }catch{
+            # An external reader can also veto retirement. Let other queue
+            # clients in between bounded retries, without rerunning the job.
+            if(!$Retire -or $n -ge 4 -or ($_.Exception.GetBaseException().HResult -band 65535) -notin 5,32,33){throw}
+        }finally{$gate.Dispose()}
+        Start-Sleep -Milliseconds 200
+    }
     if($Retire -and ($Ticket.ClaimedAt -or [IO.File]::Exists("$labBase\$($Ticket.Id)\watch.ready"))){$retired.Add($Ticket.Id)}
 }
 function Complete-SandboxHandoff {
@@ -29,9 +42,8 @@ function Complete-SandboxHandoff {
 }
 function Confirm-SandboxClaim($Ticket){
     if($Ticket.State -cne 'preparing' -or $Ticket.ClaimedAt){throw 'Unexpected sandbox claim.'}
-    $Ticket.ClaimedAt=[datetimeoffset]::UtcNow
     try{Save-Head $Ticket 'running' '' $false}
-    catch{$Ticket.ClaimedAt=$null;throw}
+    catch{$Ticket.ClaimedAt=$null;$Ticket.State='preparing';throw}
     Complete-SandboxHandoff
 }
 function Confirm-Final($Ticket){
@@ -68,9 +80,28 @@ function Wait-ArchiveRetry($Review,$Attempts) {
     $true
 }
 function Wait-SandboxInventory($Ticket,$Reason,[ref]$Delay) {
+    if(Complete-StaleSandbox $Ticket){return}
     if($Ticket.State -cne 'queued' -or $Ticket.Reason -cne $Reason){Save-Head $Ticket 'queued' $Reason $false}
-    Start-Sleep -Seconds $Delay.Value
+    Wait-SandboxBackoff $Delay.Value $Ticket
     $Delay.Value=[math]::Min(20,$Delay.Value*2)
+}
+function Wait-SandboxBackoff([int]$Seconds,$Ticket) {
+    for($remaining=$Seconds;$remaining -gt 0;$remaining--){
+        if(!(Test-PendingSandbox $Ticket)){return}
+        Start-Sleep -Seconds 1
+    }
+}
+function Test-PendingSandbox($Ticket) {
+    !$store.IsCancellationRequested($Ticket.Id) -and
+        ([datetimeoffset]::UtcNow-$Ticket.QueuedAt) -lt [RdpTest.QueueStore]::Timeout
+}
+function Complete-StaleSandbox($Ticket) {
+    if($store.IsCancellationRequested($Ticket.Id)){
+        Save-Head $Ticket 'cancelled' 'cancelledByCaller' $true
+    }elseif(([datetimeoffset]::UtcNow-$Ticket.QueuedAt) -ge [RdpTest.QueueStore]::Timeout){
+        Save-Head $Ticket 'failed' 'queueTimeout' $true
+    }else{return $false}
+    $true
 }
 
 # Older submitters only see the native FIFO. After a real conflict, borrow
@@ -188,6 +219,20 @@ function Invoke-SandboxPump($pump) {
             $labPath="$labBase\$($head.Id)"
             if($head.Id -cne $waitingId){$waitingId=$head.Id;$delay=2;$attempts=0}
             Assert-Ticket $head -Historical
+            if($head.ReuseGroup){
+                . "$PSScriptRoot\SandboxReuse.ps1"
+                if($head.ReuseOwner){
+                    try{Complete-SandboxMember $head}
+                    catch{
+                        # An unreadable parent or an ambiguous receipt cannot
+                        # turn a member into a new cold start on resume.
+                        [Console]::Error.WriteLine("Cannot reconcile sandbox member $($head.Id). $_")
+                        Save-Head $head 'needsReview' 'reuseUnverified' $false
+                        return
+                    }
+                    continue
+                }
+            }
             # Reconciliation is not an attempt to claim the ticket. A late
             # cancellation must never override a previous controller's receipt.
             if($head.Origin -ne $identity.Session -or
@@ -224,7 +269,7 @@ function Invoke-SandboxPump($pump) {
                 if($head.State -ne 'queued'){return}
                 if($head.CancelRequested){Save-Head $head 'cancelled' 'cancelledByCaller' $true;continue}
                 Assert-SandboxLogin $head
-                if(([datetimeoffset]::UtcNow-$head.QueuedAt) -gt [RdpTest.QueueStore]::Timeout){
+                if(([datetimeoffset]::UtcNow-$head.QueuedAt) -ge [RdpTest.QueueStore]::Timeout){
                     Save-Head $head 'failed' 'queueTimeout' $true
                     continue
                 }
@@ -253,19 +298,18 @@ function Invoke-SandboxPump($pump) {
                         return
                     }
                 }
-                $pendingCheck={
-                    !$store.IsCancellationRequested($head.Id) -and
-                        ([datetimeoffset]::UtcNow-$head.QueuedAt) -lt [RdpTest.QueueStore]::Timeout
-                }
+                $pendingCheck={Test-PendingSandbox $head}
                 # Don't read the whole snapshot on every blocked poll. The
                 # sandbox entry revalidates its exact digest before staging.
                 $why=Request-SandboxStart $head $fair $pendingCheck
+                if(Complete-StaleSandbox $head){continue}
                 if($why -ceq 'peerBusy' -and $fair.wait){
                     if($head.Reason -ne $why){Save-Head $head 'queued' $why $false}
                     Enter-SandboxTurn $head $fair $pendingCheck
                     if(!(& $pendingCheck)){continue}
                     # A potentially long wait invalidates the inventory and budget.
                     $why=Request-SandboxStart $head $fair $pendingCheck
+                    if(Complete-StaleSandbox $head){continue}
                 }
                 if($why){
                     Exit-SandboxTurn $fair
@@ -274,7 +318,7 @@ function Invoke-SandboxPump($pump) {
                         continue
                     }
                     if($head.Reason -ne $why){Save-Head $head 'queued' $why $false}
-                    Start-Sleep -Seconds ($why -ceq 'sandboxOccupied' ? 3 : 5)
+                    Wait-SandboxBackoff ($why -ceq 'sandboxOccupied' ? 3 : 5) $head
                     continue
                 }
                 $plan=@{Project=$head.Project;Suite=$head.Suite;Snapshot=$head.Snapshot;Repeat=$head.Repeat;LabId=$head.Id
@@ -283,6 +327,10 @@ function Invoke-SandboxPump($pump) {
                 if($head.VcRuntime){$plan.VcRuntime=$head.VcRuntime}
                 if($head.SandboxApproval){$plan.SandboxApproval=$head.SandboxApproval}
                 if($head.TraceQtShortcuts){$plan.TraceQtShortcuts=$true}
+                if($head.ReuseGroup){
+                    $plan.ReuseGroup=$head.ReuseGroup
+                    $plan.OnReuse={Invoke-SandboxReuse $head $fair}
+                }
                 $null=& "$sandboxDir\Invoke-SandboxLab.ps1" @plan -InstallRoot $InstallRoot
                 if(!(Confirm-Final $head)){throw 'No final receipt.'}
             }catch{
@@ -325,7 +373,7 @@ function Reserve-SandboxStart($Ticket,[switch]$Recheck,$Turn){
     if(!$start){return 'startBusy'}
     try{
         try{
-            $native=Get-RdpLaneQueue
+            $native=Get-RdpLaneQueue -ForBudget
             if($Turn.active){
                 if(!(Test-SandboxTurnActive $native $Ticket $Turn)){return 'peerBusy'}
                 $peer='idle'

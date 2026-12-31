@@ -18,7 +18,7 @@ $catalog=@(
     'projects\LegacyTiming','desktop\Observation','startup\PicPickStartup','install\Registration',
     'startup\StartupDiagnostics','startup\StartupManagerUI','startup\StartupObservation','startup\StartupPolicy',
     'startup\StartupStore','core\StatusRecovery','desktop\WindowCapture','mcp\Background',
-    'install\RunnerLayout','queue\LaneStore','queue\Routing','queue\RdpLaneRecovery','queue\SandboxFairness',
+    'install\RunnerLayout','queue\LaneStore','queue\Routing','queue\RdpLaneRecovery','queue\SandboxFairness','queue\SandboxReuse',
     'sandbox\SandboxLab','sandbox\SandboxRecovery','sandbox\SandboxRotation','sandbox\SandboxCommandTimeout',
     'live\DesktopLoss','live\InputIsolation','live\Recovery'
 )

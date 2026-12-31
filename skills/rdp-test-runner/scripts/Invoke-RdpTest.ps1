@@ -7,9 +7,12 @@ param(
     [ValidateSet('any','offline','required')][string]$Network,
     [ValidateRange(0,1048576)][int]$PeakMiB,
     [ValidateRange(1,10)][int]$Repeat,
+    [string]$ReuseGroup,
+    [switch]$EndReuse,
     [switch]$Portable,
     [switch]$RequiresHost,
     [string]$InstallRoot = $env:RDP_TEST_RUNNER_HOME,
+    [Parameter(DontShow)][switch]$McpInProcess,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Project,
     [ValidateNotNullOrEmpty()][string]$Manifest,
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$Suite,
@@ -46,7 +49,7 @@ param(
     [ValidateRange(1,2147483647)][int]$SessionId,
     [ValidatePattern('\A[0-9a-f]{32}\z')][string]$RequestId,
     [ValidateRange(0,86400)][int]$WaitSeconds = 0,
-    [ValidateSet('started','review','reminder','finished')][string]$Until = 'finished',
+    [ValidateSet('started','tested','review','reminder','finished')][string]$Until = 'finished',
     [ValidatePattern('\A[0-9a-f]{32}\z')][string]$JobId
 )
 $ErrorActionPreference = 'Stop'
@@ -134,13 +137,14 @@ function Convert-SandboxReceipt($Row) {
     if($success -and (!$Row.stopVerified -or !$Row.inputRemoved -or
         !$Row.repeat -or $Row.repeat -ne $Row.items.Count)){throw 'Incomplete sandbox release receipt.'}
     $Row.state=if($success){'passed'}elseif($Row.state -eq 'cancelled'){'cancelled'}
-        elseif($Row.beforeCreation -or ($Row.reason -in 'queueTimeout','interruptedBeforeClaim','sandboxServiceUnavailable','sandboxPreparationTimeout','sandboxLost')){
+        elseif($Row.beforeCreation -or ($Row.reason -in 'queueTimeout','interruptedBeforeClaim','sandboxServiceUnavailable','sandboxPreparationTimeout','sandboxLost','reuseInterrupted','controllerInterrupted','cleanupFailed')){
             'environmentFailed'
         }else{'testFailed'}
     $Row|Add-Member NoteProperty exitCode $(if($success){0}elseif($Row.state -eq 'cancelled'){2}else{1})
 }
 
 try {
+    if($McpInProcess -and $Action -notin 'plan','submit'){throw 'Only dual-lane admission can run in-process.'}
     if (($PSBoundParameters.ContainsKey('ScriptReview') -or $PSBoundParameters.ContainsKey('ScriptDependency')) -and
         ($Action -ne 'authorizeExternal' -or !$ScriptReview -or $ScriptDependency.Count -gt 16 -or ($ScriptDependency -match '\|'))) {
         throw 'Use -ScriptReview and up to 16 optional -ScriptDependency paths with authorizeExternal only.'
@@ -148,7 +152,7 @@ try {
     if($Action -eq 'wait' -and !$PSBoundParameters.ContainsKey('WaitSeconds')){$WaitSeconds=86400}
     # Route only explicit submissions and previously bound IDs. Old callers
     # keep the native CLI, including its permissions, estimates and recovery.
-    $fields='Channel','Load','Network','PeakMiB','Repeat','Portable','RequiresHost'
+    $fields='Channel','Load','Network','PeakMiB','Repeat','Portable','RequiresHost','ReuseGroup','EndReuse'
     $newCall=$Action -in 'plan','submit','resumeBackground','checkSandbox','archiveSandbox'
     if($Action -notin 'plan','submit' -and @($fields|Where-Object {$PSBoundParameters.ContainsKey($_)}).Count){
         throw 'Routing parameters require plan or submit.'
@@ -165,10 +169,11 @@ try {
         $indexed=[IO.File]::Exists("$idx\pending\$key.json") -or [IO.File]::Exists("$idx\history\$key.json")
         if($indexed -and !$newCall -and $RequestId){throw 'Request ID already bound to another submission. Use status.'}
     }
+    if($Until -eq 'tested' -and (!$indexed -or $Action -ne 'wait')){throw 'Use tested only for a queued sandbox wait.'}
     if($newCall -or ($lanes -and $Action -eq 'queue') -or
-       ($indexed -and $Action -in 'status','wait','cancel' -and $Until -in 'started','finished')){
+       ($indexed -and $Action -in 'status','wait','cancel' -and $Until -in 'started','tested','finished')){
         if(!$lanes){throw 'The dual-lane entry requires runner v0.4.0 or later and x64 PowerShell 7.6+.'}
-        $allowed=@('Action','InstallRoot')
+        $allowed=@('Action','InstallRoot','McpInProcess')
         $params=@{Action=$Action;ApprovedOnly=$true}
         if($Action -in 'plan','submit'){
             if(!$Channel -or !$Project -or !$Suite -or !$Snapshot -or ($Action -eq 'submit' -and !$RequestId)){
@@ -186,14 +191,14 @@ try {
         }
         foreach($key in $PSBoundParameters.Keys){
             if($key -notin $allowed){throw "Unsupported parameter for $Action."}
-            if($key -notin 'Action','InstallRoot','JobId'){$params[$key]=$PSBoundParameters[$key]}
+            if($key -notin 'Action','InstallRoot','JobId','McpInProcess'){$params[$key]=$PSBoundParameters[$key]}
         }
         if($Action -eq 'wait' -and !$WaitSeconds){
             $params.Action='Status'
             $params.Remove('WaitSeconds')
             $params.Remove('Until')
         }
-        if([Console]::IsOutputRedirected){[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)}
+        if(!$McpInProcess -and [Console]::IsOutputRedirected){[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)}
         $response=& $background @params | ConvertFrom-Json -DateKind String
         if(!$response){throw 'No background receipt.'}
         if($Action -eq 'queue'){
@@ -202,6 +207,8 @@ try {
             $response=$response.rdp
         }else{Convert-SandboxReceipt $response}
         $response|ConvertTo-Json -Depth 12
+        # Return the code on the private pipeline. Never exit the stdio host.
+        if($McpInProcess){[int]$response.exitCode;return}
         if($response.waitExpired){exit 3}
         if($null -ne $response.exitCode){exit $response.exitCode}
         exit 0
@@ -503,6 +510,7 @@ try {
         exit $LASTEXITCODE
     }
 } catch {
+    if($McpInProcess){throw}
     [Console]::Error.WriteLine($_.Exception.Message)
     exit 1
 }

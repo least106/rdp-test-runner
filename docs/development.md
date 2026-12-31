@@ -17,7 +17,7 @@
 | [src/access](../src/access) | `Launch.cs`、`ExitReview.cs` 实现启动与退出助手，`ExitChoices.ps1` 处理逐次确认、跨对话提醒和送达回执 |
 | [src/startup](../src/startup) | 自启动管理、过滤、观察与配置恢复，含旧版 PicPick 恢复支持。`Get-StartupDiagnostics.ps1` 只读检查启动来源和会话进程 |
 | [src/setup](../src/setup) | 安装、升级历史与移除执行任务。`Update-Runner.ps1` 通过 `refresh` 票据排队，负责备份、替换、自检和回滚 |
-| [skills/rdp-test-runner](../skills/rdp-test-runner) | Skill 与调用脚本。`McpServer.cs` 负责协议收发和并发控制，`McpTools.cs` 处理工具参数与回执筛选 |
+| [skills/rdp-test-runner](../skills/rdp-test-runner) | Skill 与调用脚本。`Build-Mcp.ps1` 在握手前编译服务和提交组件，`McpServer.cs` 负责协议收发和并发控制，`McpTools.cs` 处理参数与回执筛选，`McpAdmission.cs` 核对已编译组件、管理运行空间和本次调用的计时 |
 | [projects](../projects) | 独立窗口示例和 [FrameRai 旧入口适配器](installation.md#framerai-reimportmonitor)，按项目单独部署。`Install-Comparison.ps1`、`Resolve-Comparison.ps1` 为每个任务校验并绑定对照清单 |
 | [tests](../tests) | 按职责分组的离线回归、测试辅助程序及 `live/` 中的真实桌面验收 |
 | [prototypes/queue](../prototypes/queue) 与 [prototypes/sandbox](../prototypes/sandbox) | 故障注入、资源采样、人工演练和旧命令的转发脚本。发布包不依赖这两个目录 |
@@ -64,7 +64,7 @@ CLI 在返回队列视图或未完成任务状态时计算估算。先在锁内�
 | 关注点 | 推荐组 |
 | --- | --- |
 | [MCP](mcp.md) 请求、回执和多客户端交接 | `Mcp` 用临时便携包和模拟 CLI 验证协议。`McpQueue` 使用真实 CLI 和模拟调度器 |
-| 双通道 Skill 与 MCP | `tests/mcp/Test-Background.ps1` 使用两个 stdio 客户端和隔离注册表目录，验证同 ID、重复提交、授权撤销和取消。沙盒进程由测试锁代替。真实回收和项目断言需分别核对 |
+| 双通道 Skill 与 MCP | `tests/mcp/Test-Background.ps1` 使用两个 stdio 客户端和隔离注册表目录，验证同 ID、重复提交、授权撤销、取消和空闲释放。保持连接只查询状态，超过 30 秒后再次预检应新建运行空间并拒绝已撤销的授权。沙盒进程由测试锁代替。真实回收和项目断言需分别核对 |
 | 交接和退出提醒 | `ReviewDelivery`、`ReviewRecovery`、`Worker`、`JobProcess` |
 | 分组、快照绑定与旧入口 | `Group`、`LegacyGroup`、`ComparisonAdapter`、`ComparisonApproval` |
 | 观察与按需显示 | `Observation`、`WindowCapture`、`JobView` |
