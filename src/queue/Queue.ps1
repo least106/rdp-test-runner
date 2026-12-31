@@ -886,7 +886,7 @@ function Test-RdpDispatchDesktop($Config,$Identity,$Request,$Plan) {
     }
 }
 
-function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
+function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task,$Timing,$Continuation,$ReviewTiming) {
     if (!$Timing) { $Timing=[RdpTest.DispatchTiming]::new() }
     $Timing.validationAt=[DateTimeOffset]::UtcNow.ToString('o')
     $Timing.coordinatorRecovered=$Turn.recovery.attempts -eq 1
@@ -956,15 +956,30 @@ function Publish-RdpTurn($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
         Write-RdpJson "$Inbox\$id.json" $request
     },{
         param($key,$flags,$session,$sid)
+        if ($Continuation) {
+            if ($request.mode -cne 'review' -or !$request.consoleLogon -or $request.reviewOf -cne $Continuation.id) {
+                throw 'Only a bound console review can continue on its own worker.'
+            }
+            return $Continuation.instance
+        }
         ($Task.RunEx($key,$flags,$session,$sid)).InstanceGuid
     })
     $Timing.publishMs=$timer.ElapsedMilliseconds
     $receipt.timing=$Timing
+    if ($ReviewTiming -or $Continuation) {
+        # Extended PS members on a typed DispatchReceipt can be lost during
+        # serialization. Publish the complete review receipt atomically.
+        $receipt=[ordered]@{time=$receipt.time;instance=$receipt.instance;error=$receipt.error;timing=$Timing;reviewTiming=$ReviewTiming}
+        if ($Continuation -and !$receipt.error) {
+            $receipt.continuedFrom=$Continuation.id
+            $receipt.workerPid=$Continuation.pid
+        }
+    }
     Write-RdpJson "$Inbox\$id.dispatch.json" $receipt
 }
 
-function Invoke-RdpDispatch($Config,$Identity,$Inbox,$Turn,$Task,$Timing) {
-    try { Publish-RdpTurn $Config $Identity $Inbox $Turn $Task $Timing }
+function Invoke-RdpDispatch($Config,$Identity,$Inbox,$Turn,$Task,$Timing,$Continuation,$ReviewTiming) {
+    try { Publish-RdpTurn $Config $Identity $Inbox $Turn $Task $Timing $Continuation $ReviewTiming }
     catch {
         if ([IO.File]::Exists("$Inbox\$($Turn.id).json")) { throw }
         $reason=$_.Exception.Data['rdpReason']
@@ -1056,7 +1071,7 @@ function Add-RdpSubmission($Config,$Identity,$Inbox,$Request,$Task) {
 }
 
 # Both callers already own the lifecycle gate. Reviews are always immediate.
-function Write-RdpSubmission($Config,$Identity,$Inbox,$Request,$Task,$Turn,[bool]$Ready,[int]$Position) {
+function Write-RdpSubmission($Config,$Identity,$Inbox,$Request,$Task,$Turn,[bool]$Ready,[int]$Position,$Continuation,$ReviewTiming) {
     $turn.request=$Request
     $Request | Add-Member NoteProperty queuedAt $turn.queuedAt
     $Request | Add-Member NoteProperty sequence $turn.sequence
@@ -1068,7 +1083,7 @@ function Write-RdpSubmission($Config,$Identity,$Inbox,$Request,$Task,$Turn,[bool
         }
     }
     Write-RdpJson "$Inbox\$($turn.id).turn.json" $turn
-    if ($ready) { Invoke-RdpDispatch $Config $Identity $Inbox $turn $Task }
+    if ($ready) { Invoke-RdpDispatch $Config $Identity $Inbox $turn $Task -Continuation $Continuation -ReviewTiming $ReviewTiming }
     [Console]::Error.WriteLine("Job $($turn.id) -> session $($Request.targetSessionId), FIFO $Position")
 }
 

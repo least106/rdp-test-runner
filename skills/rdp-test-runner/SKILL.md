@@ -64,6 +64,8 @@ if ($version.FileMajorPart -ne 7 -or $version.FileMinorPart -lt 6) { throw 'Inst
 - 每次对话开始使用本 Skill 时，在已配置、普通权限的原 Windows 调度环境后台调用一次 `& $entry -Action recover`，不需要用户提供 ID。按[跨对话恢复](references/setup.md#跨对话恢复)接收结果，同时继续本项目的正常工作。不要同步等待恢复才提交测试。没有后台能力时在正常测试提交后再恢复。没有异步提问能力时只用 `-WaitSeconds 0` 查数量，避免消耗提醒。数量只反映待发提醒，不能用于判断残留程序或系统弹窗。
 - 只有本次返回 `reminderClaimed=true` 的 `items` 才能进入下面的提问流程。空结果、别的客户端正在等待或旧版本不支持时静默继续。不要按普通状态、历史日志或待处理数量提问。
 
+v0.4.4 起，排查退出延迟时按原 ID 核对 `exitReview` 中的 `dispatchMs`、`preparationMs`、`helperCheckMs`，主桌面确认还可查看 `helperTiming.rdp`。计时只用于定位延迟，不能据此推断用户已看到 UAC 或重发请求。
+
 ## 领取、提问和确认送达
 
 1. 从本次 `claim` 或 `recover` 的 `items`、按 ID 等待返回的 `reminderClaim` 取 `$id=$item.id` 和 `$offer=$item.offerId`。只处理 `reminderClaimed=true` 且未到 `claimExpiresAt` 的记录。领取最多 60 秒。用原 ID 查 `status`，核对项目、用例、测试结果、退出码、会话、所有程序、PID、创建时间和批次。按 `kind` 核对提问来源，不展示内部编号。

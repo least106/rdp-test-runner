@@ -69,7 +69,7 @@ try {
     # No prior binary is run. The upgrade must recognize and replace the set.
     . "$source\AutoDesktop.ps1"
     $images='RdpDesktop.exe','RdpCleanup.exe','RdpCore.dll','StartupManager.exe','StartupFilter.exe'
-    foreach ($previous in '0.3.19.0','0.3.20.0','0.3.21.0','0.3.22.0','0.4.0.0','0.4.1.0','0.4.2.0') {
+    foreach ($previous in '0.3.19.0','0.3.20.0','0.3.21.0','0.3.22.0','0.4.0.0','0.4.1.0','0.4.2.0','0.4.3.0') {
         $fixtureCode='[assembly:System.Reflection.AssemblyVersion("'+$previous+'")] public class Previous { public static void Main() {} }'
         foreach ($image in $images) {
             [IO.File]::Delete("$lab\$image")

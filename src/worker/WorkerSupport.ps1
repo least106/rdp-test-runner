@@ -681,14 +681,63 @@ function Set-RdpInstanceOutcomes($Review,$Offer,[int]$Session) {
     }
 }
 
+# An optional, fixed-size payload on the existing exclusive guard.
+# Consume only after the ordinary helper exits. A missing/old/damaged
+# diagnostic cannot change the Windows evidence or permit a retry.
+function Read-RdpHelperIntervals([string]$Directory,[double]$ElapsedMs) {
+    $file=Join-Path $Directory 'console.guard'
+    try {
+        if (![IO.File]::Exists($file) -or ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint)) {return}
+        $stream=[IO.File]::Open($file,'Open','Read','Read')
+        try {
+            if ($stream.Length -ne 28) {return}
+            $bytes=[byte[]]::new(28)
+            if ($stream.Read($bytes,0,28) -ne 28 -or [BitConverter]::ToInt32($bytes,0) -ne 1) {return}
+        } finally { $stream.Dispose() }
+        $parts=[ordered]@{}
+        $offset=4
+        $total=0.0
+        foreach ($name in 'sessionMs','catalogMs','bindingMs','fingerprintMs','windowChecksMs','authorityMs') {
+            $us=[BitConverter]::ToInt32($bytes,$offset)
+            if ($us -lt 0 -or $us -gt 60000000) {return}
+            $total+=$us/1000.0
+            $parts[$name]=$us/1000.0
+            $offset+=4
+        }
+        if ($total -gt $ElapsedMs -or $total -le 0) {return}
+        $parts.otherMs=[math]::Round($ElapsedMs-$total,3)
+        return $parts
+    } catch [IO.IOException],[UnauthorizedAccessException] { return }
+}
+
 function Set-RdpConsentEvidence($Review,[string]$Directory) {
     $marker=Join-Path $Directory 'uac.request'
     $Review.uacRequested=[IO.File]::Exists($marker)
     if ($Review.uacRequested) {
         $at=[IO.File]::GetCreationTimeUtc($marker)
         $Review.uacRequestedAt=$at.ToString('o')
-        $Review.helperCheckMs=[long]($at-[IO.File]::GetCreationTimeUtc((Join-Path $Directory 'finish.claim'))).TotalMilliseconds
+        $issued=[IO.File]::GetCreationTimeUtc((Join-Path $Directory 'finish.claim'))
+        $Review.helperCheckMs=[long]($at-$issued).TotalMilliseconds
         $Review.stage='windows'
+        # These optional intervals describe existing markers only. Never
+        # infer authority, success or eligibility to retry from these times.
+        if ($Review.consentDesktop -ceq 'console') {
+            try {
+                $guard=[IO.File]::GetCreationTimeUtc((Join-Path $Directory 'console.guard'))
+                $ready=[IO.File]::GetCreationTimeUtc((Join-Path $Directory 'console.ready'))
+                if ($guard -ge $issued -and $ready -ge $guard -and $at -ge $ready) {
+                    $Review.helperTiming=[ordered]@{
+                        rdpMs=[math]::Round(($guard-$issued).TotalMilliseconds,3)
+                        guardMs=[math]::Round(($ready-$guard).TotalMilliseconds,3)
+                        consoleMs=[math]::Round(($at-$ready).TotalMilliseconds,3)
+                    }
+                    $parts=Read-RdpHelperIntervals $Directory $Review.helperTiming.rdpMs
+                    if ($parts) { $Review.helperTiming.rdp=$parts }
+                }
+            } catch [IO.IOException],[UnauthorizedAccessException] {
+                # Keep the original Windows marker evidence if metadata is unavailable.
+            }
+        }
     }
     # Only an attempt is observable. Do not infer that Windows showed a prompt.
     $Review.reason=switch ($Review.state) {
@@ -744,6 +793,7 @@ function Start-RdpExitReview($Context,$Review) {
     $dir=[IO.Path]::GetDirectoryName($Context.ActivityPath)
     if ([string]$decision.consoleLogon -cne [string]$request.consoleLogon) { throw 'Consent desktop mismatch.' }
     $review.consentDesktop=if ($request.consoleLogon) { 'console' } else { 'rdp' }
+    $review.workerTiming=$Context.Result.workerTiming
     if ($request.consoleLogon -and ($request.originSessionId -ne (Get-IsolatedConsoleSessionId) -or
         $request.consoleLogon -cne [string][RdpTest.TestSessionApi]::LogonTime($request.originSessionId))) {
         throw 'The original console login changed.'
@@ -781,7 +831,7 @@ function Start-RdpExitReview($Context,$Review) {
     $timer.Restart()
     try {
         if ($job.confirmCleanup.targets) {
-            Assert-RdpRunTargets $suite $job.confirmCleanup
+            Assert-RdpRunTargets $suite $job.confirmCleanup $review
         } elseif ($suite.CleanupTarget.registration -cne $job.confirmCleanup.registration -or
             $suite.CleanupTarget.image -cne $job.exitReview.image) { throw 'The registered companion changed.' }
     } finally { $review.targetMs=$timer.ElapsedMilliseconds }
@@ -896,12 +946,60 @@ function Enter-RdpSharedLock($Context,$Submission,[DateTimeOffset]$RequestedAt) 
     }
 }
 
+# Only the original, same-account foreground-consent review may continue
+# in this instance. It still needs its own published request, claim and
+# desktop checks. Neither an idle marker nor a notification can start work.
+function Get-RdpContinuation($Config,$Standby) {
+    $id=$Standby.id
+    $box=$Standby.inbox
+    if (![IO.File]::Exists("$box\$id.choice.json") -or [IO.File]::Exists("$box\$id.cancel") -or
+        [IO.File]::Exists("$box\$id.allow.json")) { return }
+    $source=Read-RdpJson "$box\$id.json"
+    $job=Get-RdpStatus $Config $source $box $Standby.sid
+    $decision=Read-RdpExitChoice $job $box
+    $key=$decision.offerId
+    if ($source.id -cne $id -or $job.workerPid -ne $PID -or !$decision.consoleLogon -or
+        $decision.choice -cne 'showUac' -or $job.exitReview.initialId -cne $Standby.originalOffer -or
+        !(Test-RdpExitBinding $job $source $Standby.sid $Standby.origin $key)) { return }
+    $receipt=Read-RdpJson "$box\$key.dispatch.json"
+    $first=Read-RdpJson "$box\$id.dispatch.json"
+    if ($receipt.error -or $first.error -or !$first.instance -or $receipt.instance -cne $first.instance -or
+        $receipt.continuedFrom -cne $id -or $receipt.workerPid -ne $PID) { return }
+    return $key
+}
+
+function Wait-RdpContinuation($Config,$Standby) {
+    $lease=[RdpTest.ReviewStandby]::Enter($Standby.directory)
+    try {
+        [RdpTest.ReviewStandby]::Wait($Standby.inbox,$Standby.id,120000)
+        # Retiring the lease and selecting this worker are serialized. A
+        # choice racing the timeout either belongs to us or takes the cold path.
+        $gate=[RdpTest.LifecycleGate]::Acquire($Standby.sid,$true,50000)
+        try { $lease.Dispose() } finally { $gate.Dispose() }
+    } finally { $lease.Dispose() }
+    Get-RdpContinuation $Config $Standby
+}
+
+function Assert-RdpContinuation($Request,$Standby,$Sid) {
+    if ($Request.mode -cne 'review' -or $Request.reviewOf -cne $Standby.id -or
+        !$Request.consoleLogon -or $Sid -cne $Standby.sid -or
+        $Request.originSessionId -ne $Standby.origin -or $Request.targetSessionId -ne $Standby.session -or
+        $Request.project -cne $Standby.project -or $Request.suite -cne $Standby.suite -or
+        $Request.snapshot -cne $Standby.snapshot) { throw 'Expected only the original console exit review.' }
+}
+
 function Invoke-RdpWorker {
-    param($Config, [string]$JobId)
+    param($Config, [string]$JobId, $Standby, $Continuation, $EntryUtc)
     $submission = Find-RdpSubmission $Config $JobId
     $identity = Get-RdpExecutionIdentity
     if ($identity.Elevated -or $identity.UserSid -ne $Config.targetSid) {
         throw 'The scheduled task must run as the configured limited test account.'
+    }
+    if ($Continuation) {
+        # Do not claim an unrelated job, even if a damaged receipt points to one.
+        $candidate = Read-RdpSubmission $submission.Path
+        Assert-RdpBinding $candidate $JobId $identity $submission.Sid
+        Assert-RdpContinuation $candidate $Continuation $submission.Sid
     }
     $jobDirectory = Join-Path $Config.stateRoot "jobs\$JobId"
     [void][IO.Directory]::CreateDirectory($jobDirectory)
@@ -925,6 +1023,7 @@ function Invoke-RdpWorker {
     try {
         $request = Read-RdpSubmission $submission.Path
         Assert-RdpBinding $request $JobId $identity $submission.Sid
+        if ($Continuation) { Assert-RdpContinuation $request $Continuation $submission.Sid }
         if ($request.mode -ceq 'review') {
             $result.reviewOf=$request.reviewOf
             if ($request.PSObject.Properties['consoleLogon']) {
@@ -983,6 +1082,21 @@ function Invoke-RdpWorker {
         }
         $requestedAt = ConvertTo-RdpTime $request.requestedAt
         $result.requestedAt = $requestedAt.ToString('o')
+        # Diagnostics only. The immutable claim, not these timestamps, controls deadlines.
+        $claimed=[IO.File]::GetCreationTimeUtc("$jobDirectory\claimed")
+        $result.workerTiming=[ordered]@{reused=[bool]$Continuation;claimedAt=$claimed.ToString('o')}
+        if ($EntryUtc -and !$Continuation) {
+            $shellUtc=$null
+            try {
+                $self=[Diagnostics.Process]::GetCurrentProcess()
+                try { $shellUtc=$self.StartTime.ToUniversalTime() } finally { $self.Dispose() }
+            } catch { } # Optional diagnostics cannot invalidate a dispatch.
+            if ($shellUtc -and $requestedAt.UtcDateTime -le $shellUtc -and $shellUtc -le $EntryUtc -and $EntryUtc -le $claimed) {
+                $result.workerTiming.requestToShellMs=[long]($shellUtc-$requestedAt.UtcDateTime).TotalMilliseconds
+                $result.workerTiming.shellBootMs=[long]($EntryUtc-$shellUtc).TotalMilliseconds
+                $result.workerTiming.scriptToClaimMs=[long]($claimed-$EntryUtc).TotalMilliseconds
+            }
+        }
         Assert-RdpDispatchOpen $submission $requestedAt
         $desktopLock = Enter-RdpDesktop $Config.stateRoot $identity.Session
         if ($null -eq $desktopLock -or (Test-RdpDesktopOverlap $desktopLock.Stream $Config $identity $requestedAt)) {
@@ -1111,6 +1225,24 @@ function Invoke-RdpWorker {
         if ($sharedLock) { $sharedLock.Dispose() }
         $claim.Dispose()
         if ($desktopLock) { $desktopLock.Dispose() }
+    }
+    # The result is durable and all three locks are released. Do not keep
+    # ordinary, unguarded, manual, untracked or managed jobs alive.
+    if ($null -ne $Standby -and $result.mode -ceq 'run' -and $result.interactive -and
+        !$result.managed -and $result.exitReview.trackDelivery -and
+        $result.exitReview.state -ceq 'awaitingChoice' -and $result.handoffGuard.instances.Count -and
+        !$result.handoffGuard.observationError -and $identity.UserSid -ceq $submission.Sid -and
+        $request.cleanupGraceSeconds -gt 0) {
+        $Standby.id=$JobId
+        $Standby.inbox=[IO.Path]::GetDirectoryName($submission.Path)
+        $Standby.directory=$jobDirectory
+        $Standby.sid=$submission.Sid
+        $Standby.origin=$result.originSessionId
+        $Standby.session=$identity.Session
+        $Standby.project=$result.project
+        $Standby.suite=$result.suite
+        $Standby.snapshot=$result.snapshot
+        $Standby.originalOffer=$result.exitReview.offerId
     }
     return $result.exitCode
 }

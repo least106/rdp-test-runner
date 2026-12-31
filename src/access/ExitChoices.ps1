@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 # Opt-in review and reminder delivery use the existing job and offer identifiers.
 # Work outside the lifecycle lock. A reminder cannot launch an application.
 function Test-RdpReminderTarget($Config,$Identity,$Job,$Source) {
@@ -519,6 +519,22 @@ function Add-RdpReviewDelivery($Config,$Inbox,$Status,$OriginalOffer=$Status.exi
     $Status | Add-Member NoteProperty exitReceipt $receipt -Force
 }
 
+# The original task may still be idle after publishing a protected result.
+# A different task, a second instance, a stale PID or an unguarded head
+# never qualifies. The caller holds the same queue gate as lease retirement.
+function Get-RdpReviewHost($Task,$Inbox,$Job,$Head) {
+    if (!$Head -or $Head.id -cne $Job.id -or !$Head.handoffBlocked -or
+        !$Job.exitReview.trackDelivery -or !$Job.exitReview.initialId -or
+        $Job.exitReview.reminded -or !$Job.workerPid -or !$Job.jobDirectory -or
+        $Task.State -ne 4 -or !('RdpTest.ReviewStandby' -as [type])) { return }
+    if (![RdpTest.ReviewStandby]::Active($Job.jobDirectory,$Job.workerPid,$Job.session)) { return }
+    $running=@(foreach ($instance in $Task.GetInstances(0)) { [guid]$instance.InstanceGuid })
+    if ($running.Count -ne 1 -or $running[0] -eq [guid]::Empty) { return }
+    $dispatch=Read-RdpJson "$Inbox\$($Job.id).dispatch.json"
+    if ($dispatch.error -or [guid]$dispatch.instance -ne $running[0]) { return }
+    [pscustomobject]@{id=$Job.id;pid=$Job.workerPid;instance=$dispatch.instance}
+}
+
 function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[string]$BatchId,[switch]$RetryAfterApprovalTimeout) {
     if ($Identity.Elevated -or $Identity.UserSid -cne $Config.targetSid -or $Choice -cnotin 'keep','showUac','showConsoleUac' -or
         $Id -cnotmatch '\A[a-f0-9]{32}\z' -or $OfferId -cnotmatch '\A[a-f0-9]{32}\z') {
@@ -567,17 +583,25 @@ function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[s
             }
             # First writer wins against a delayed original, a retry or a crash.
             $desktop=if ($consoleLogon) { 'console' } else { 'rdp' }
+            $watch=[Diagnostics.Stopwatch]::StartNew()
             Write-RdpJson "$Inbox\$OfferId.review-attempt.json" @{
                 id=$Id;offerId=$OfferId;batchId=$BatchId;desktop=$desktop
                 retry=[bool]$RetryAfterApprovalTimeout;receivedAt=[DateTime]::UtcNow.ToString('o')
             }
+            $saveMs=$watch.ElapsedMilliseconds
             $task=Get-RdpTask $Config
+            $taskMs=$watch.ElapsedMilliseconds-$saveMs
             $turns=@(Get-RdpTurns $Config $Identity $Inbox)
+            $scanMs=$watch.ElapsedMilliseconds-$saveMs-$taskMs
             $slot=[RdpTest.QueueStore]::Review(@($turns | ForEach-Object { $_.queueTicket }),$Id,$repeat,(Test-RdpQueuePaused $Inbox))
             $reserved=$slot -eq [RdpTest.ReviewSlot]::Reserved
-            if ($slot -eq [RdpTest.ReviewSlot]::Busy -or !(Test-RdpDispatchAvailable $Config $task)) {
-                $Choice='busy'
-            }
+            $idle=if ($reserved -and !$repeat) { Get-RdpReviewHost $task $Inbox $job $turns[0] }
+            if ($slot -eq [RdpTest.ReviewSlot]::Busy) { $Choice='busy' }
+            elseif ($idle) {
+                # Exclude only this task's own standby from the busy count.
+                if (![RdpTest.Scheduler]::Available($false,$Config.sharedLockFile)) { $Choice='busy' }
+            } elseif (!(Test-RdpDispatchAvailable $Config $task)) { $Choice='busy' }
+            $checkMs=$watch.ElapsedMilliseconds-$saveMs-$taskMs-$scanMs
         }
         # Consume before dispatch, even if the desktop changes or dispatch fails.
         $decision=@{id=$Id;offerId=$OfferId;choice=$Choice;chosenAt=[DateTime]::UtcNow.ToString('o')
@@ -592,7 +616,11 @@ function Submit-RdpReviewChoice($Config,$Identity,$Inbox,$Id,$OfferId,$Choice,[s
         if ($consoleLogon) { $request|Add-Member NoteProperty consoleLogon $consoleLogon }
         $turn=New-RdpTurn $Identity $OfferId 'review' $job.project $job.suite @()
         if ($reserved) { $turn.sequence=[long]$turns[0].sequence - 1 }
-        Write-RdpSubmission $Config $Identity $Inbox $request $task $turn $true 1
+        # Never persist a routing hint in a turn or accept one from a caller.
+        # An RDP-local prompt always gets its own RunEx invocation.
+        $continuation=if ($consoleLogon) { $idle }
+        $cost=[ordered]@{receiptMs=$saveMs;taskMs=$taskMs;turnsMs=$scanMs;availabilityMs=$checkMs}
+        Write-RdpSubmission $Config $Identity $Inbox $request $task $turn $true 1 -Continuation $continuation -ReviewTiming $cost
     } finally { Exit-RdpLifecycle $gate }
     # Only a new, successfully dispatched console choice reaches this point.
     # Neither status reads nor the background coordinator can raise this UI.

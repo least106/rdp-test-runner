@@ -117,6 +117,19 @@ From v0.3.16, restricted queries trigger a second check of the PID, session and 
 
 `exitReceipt.allOfferedExited=true` confirms all original instances on the exit offer are gone. Additional observations can keep `allExited=false`. An empty offer, missing target or incomplete observation cannot give a positive result. This field changes neither consent nor handoff rules.
 
+An interactive external RDP job with tracked exit offers and a handoff guard can keep its limited worker idle for up to 120 seconds after releasing its locks. Only the first console consent request for that same job can reuse it. Later requests use normal dispatch. The choice deadline and Windows confirmation requirements stay the same.
+
+Check `workerTiming.reused` on the review job. `exitReview.dispatchMs` covers both choice-to-request and request-to-claim time. For cold starts, `requestToShellMs`, `shellBootMs` and `scriptToClaimMs` measure successive intervals ending at PowerShell process creation, worker script entry and the job claim.
+
+The worker and consent helper independently open every file, read to EOF and compare the full SHA-256 each time. If at least two files reach 32 MiB and the runtime has at least four logical processors, up to two readers start with the largest files. A batch with large files uses 512 KiB per reader, otherwise 128 KiB. The checks leave process priority and CPU affinity unchanged.
+
+Look up the review job's local `exitReview` receipt. Durations are in milliseconds.
+
+- `targetMs` covers the worker's entire batch. In registration order, `targetTiming.files` gives byte counts, path, version and open times, the start offset `startMs` and elapsed `wallMs`. Both `readMs` and `hashMs` include waiting. `reads` counts nonempty reads. `maxReadMs` and `maxHashMs` show the longest calls. `slowReads` and `slowHashes` count calls taking about 16 ms or more. Thread `cpuMs` is approximate or null. Parallel intervals overlap. Time off CPU also includes I/O waits.
+- `helperCheckMs` runs from the helper claim to the request to Windows. For console consent, ordered markers give three optional `helperTiming` intervals. `rdpMs` covers RDP helper startup and independent checks, `guardMs` covers guard setup through readiness publication, and `consoleMs` includes notification latency and the final console checks. Timings never establish that a prompt was displayed.
+- When available, `helperTiming.rdp` breaks `rdpMs` down into session checks, job discovery, authorization binding, full file fingerprints, window and digest checks, and final authorization. `otherMs` is the unmeasured remainder and can include startup, runtime initialization and scheduling delays. Missing timings do not imply skipped checks.
+- `catalogMs` includes reading the current review request and checking instance ownership. Each pass reads activity for the current logon and loads historical start records only for possible overlaps. A running job can block confirmation before its first observation. The manual picker still lists all eligible instances.
+
 ## Share one desktop across projects
 
 Use the same installation and Windows submitting account for all projects. The queue admits probes, runs, resumed tests, refreshes and integrated legacy dispatchers in FIFO order. Check `& $entry -Action queue` for position, project, suite and age. The first item may be waiting for an external lock. [Runner upgrades](installation.en.md#upgrade) wait in their own process. After legacy handoff the worker waits up to two seconds for transient file sharing conflicts on the same dispatch. The receipt records `sharedLockWaitMs` when contention occurs. A persistent conflict returns `busy`. Separate installations or accounts retain mutual exclusion without shared ordering.

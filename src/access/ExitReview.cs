@@ -27,6 +27,7 @@ using EventAccess = System.Threading.EventWaitHandle;
 namespace RdpTest {
     [DataContract]
     sealed class Seen {
+        public string Instance { get { return pid.ToString(CultureInfo.InvariantCulture)+"."+created; } }
         [DataMember(IsRequired=true)] public int pid { get; set; }
         [DataMember(IsRequired=true)] public string created { get; set; }
         [DataMember(IsRequired=true)] public string state { get; set; }
@@ -127,6 +128,7 @@ namespace RdpTest {
         [DataMember] object uacRequestedAt { get { return null; } set { HasHelperEvidence=true; } }
         [DataMember] object helperExitCode { get { return null; } set { HasHelperEvidence=true; } }
         [DataMember] object helperCheckMs { get { return null; } set { HasHelperEvidence=true; } }
+        [DataMember] object helperTiming { get { return null; } set { HasHelperEvidence=true; } }
         [DataMember] public string state { get; set; }
         [DataMember] public string offerId { get; set; }
         [DataMember] public string offeredAt { get; set; }
@@ -188,8 +190,19 @@ namespace RdpTest {
         public static T ReadRecord<T>(string directory, string leaf) {
             string path = Child(directory,leaf);
             using (var stream = new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite | FileShare.Delete)) {
-                if (stream.Length > 131072) throw new InvalidDataException();
-                return (T)new DataContractJsonSerializer(typeof(T)).ReadObject(stream);
+                // Deserializing directly from FileStream makes many tiny
+                // reads on .NET Framework. Keep a bounded, per-read copy.
+                long length=stream.Length;
+                if (length > 131072) throw new InvalidDataException();
+                var data=new byte[(int)length];
+                for (int at=0;at<data.Length;) {
+                    int read=stream.Read(data,at,data.Length-at);
+                    if (read==0) throw new EndOfStreamException();
+                    at+=read;
+                }
+                if (stream.ReadByte()!=-1) throw new InvalidDataException();
+                using (var copy=new MemoryStream(data,false))
+                    return (T)new DataContractJsonSerializer(typeof(T)).ReadObject(copy);
             }
         }
         public bool Matches(Run start, string key, string sid, int current) {
@@ -209,7 +222,7 @@ namespace RdpTest {
         public string Title;
         public DateTime Started;
         public bool Running;
-        public string Instance { get { return App.pid + "." + App.created; } }
+        public string Instance { get { return App.Instance; } }
         public string Identity { get { return Job.id + "." + Instance; } }
     }
 
@@ -250,18 +263,43 @@ namespace RdpTest {
         internal static DateTime Utc(string text) {
             return DateTimeOffset.ParseExact(text,"o",CultureInfo.InvariantCulture,DateTimeStyles.None).UtcDateTime;
         }
-        public static Catalog Scan(string root, string sid, int session, long logon) {
+        // Manual review discovers all instances. A one-use review needs only
+        // the source job and conflicting owners of *any* source instance.
+        // Never use the offered subset, filenames or directory timestamps
+        // to rule out a conflict. Nothing is carried across checks or UAC.
+        public static Catalog Scan(string root, string sid, int session, long logon, string owner=null) {
             var catalog = new Catalog();
             if (session <= 0 || logon <= 0 || String.IsNullOrEmpty(sid)) return catalog;
             var jobs = new DirectoryInfo(Run.Child(Run.Child(root,"state"),"jobs"));
+            Run source=null;
+            HashSet<string> instances=null;
+            if (owner!=null) {
+                if (!ValidKey(owner)) return catalog;
+                source=Run.Read(Run.Child(jobs.FullName,owner),"activity.json");
+                if (source==null || source.id!=owner || source.session!=session || !source.interactive ||
+                    source.externalProcesses==null || source.externalProcesses.Length>64) return catalog;
+                instances=new HashSet<string>(source.externalProcesses
+                    .Where(a=>a!=null && a.state=="present").Select(a=>a.Instance),StringComparer.Ordinal);
+            }
             var matches = new List<Candidate>();
             foreach (var directory in jobs.EnumerateDirectories()) {
                 string key=directory.Name;
-                if (!ValidKey(key)) continue;
                 try {
                     if ((directory.Attributes & FileAttributes.ReparsePoint) != 0 ||
-                        directory.CreationTimeUtc.ToFileTimeUtc() < logon) continue;
+                        directory.CreationTimeUtc.ToFileTimeUtc() < logon || !ValidKey(key)) continue;
                     string path=directory.FullName;
+                    // Only completed jobs may skip the start record. A running
+                    // job can block a review before it writes any activity.
+                    Run job=null;
+                    bool completed=File.Exists(Path.Combine(path,"result.json"));
+                    if (completed) {
+                        if (!File.Exists(Path.Combine(path,"activity.json"))) continue;
+                        job=key==owner ? source : Run.Read(path,"activity.json");
+                        if (job==null || job.id!=key || !job.interactive || job.session!=session ||
+                            job.externalProcesses==null || job.externalProcesses.Length>64 ||
+                            !job.externalProcesses.Any(a=>a!=null && a.state=="present" &&
+                                (instances==null || instances.Contains(a.Instance)))) continue;
+                    }
                     if (!File.Exists(Path.Combine(path,"started.json"))) continue;
                     var start=Run.Read(path,"started.json");
                     if (!start.interactive || start.managed != false || start.id != key || start.mode != "run" ||
@@ -272,9 +310,11 @@ namespace RdpTest {
                     if (when.ToFileTimeUtc() < logon || when > DateTime.UtcNow) continue;
                     bool running=Running(path);
                     if (running) catalog.ActiveJobs++;
-                    if (!File.Exists(Path.Combine(path,"activity.json"))) continue;
-                    var job=Run.Read(path,"activity.json");
-                    if (!job.Matches(start,key,sid,session)) continue;
+                    if (!completed) {
+                        if (!File.Exists(Path.Combine(path,"activity.json"))) continue;
+                        job=key==owner ? source : Run.Read(path,"activity.json");
+                    }
+                    if (job==null || !job.Matches(start,key,sid,session)) continue;
                     var launched=Utc(job.rootStartedAt);
                     var seen=Utc(job.observedAt);
                     if (launched < when || seen < launched || seen > DateTime.UtcNow) continue;
@@ -283,6 +323,7 @@ namespace RdpTest {
                         if (app == null || app.state != "present" || app.pid <= 4 || app.pid == job.workerPid ||
                             app.pid == job.rootPid || !Int64.TryParse(app.created,NumberStyles.None,CultureInfo.InvariantCulture,out stamp) ||
                             stamp < launched.ToFileTimeUtc() || stamp > seen.ToFileTimeUtc()) continue;
+                        if (instances!=null && !instances.Contains(app.Instance)) continue;
                         string[] live=Activity.Inspect(app.pid,session);
                         if (live[0] != "present" || live[1] != app.created || String.IsNullOrEmpty(live[2])) continue;
                         matches.Add(new Candidate { Job=job, App=app, Title=start.project+" / "+start.suite,
@@ -298,6 +339,7 @@ namespace RdpTest {
             }
             // Ambiguous provenance cannot confer a second permit on another job.
             catalog.Items=matches.GroupBy(x=>x.Instance).Where(g=>g.Count()==1).Select(g=>g.First())
+                .Where(x=>owner==null || x.Job.id==owner)
                 .OrderByDescending(x=>x.Running).ThenByDescending(x=>x.Started).ThenBy(x=>x.App.pid).ToArray();
             return catalog;
         }
@@ -421,6 +463,31 @@ namespace RdpTest {
         }
     }
 
+    // Local diagnostics for the first limited --finish pass only. Record
+    // elapsed microseconds, never identifiers, paths, decisions or digests.
+    sealed class ReviewClock {
+        readonly int[] samples=new int[7];
+        long last;
+        int next=1;
+        internal ReviewClock(long entry) { last=entry; samples[0]=1; }
+
+        internal void Mark() {
+            long now=Stopwatch.GetTimestamp();
+            if (next<samples.Length)
+                samples[next++]=(int)Math.Min(Int32.MaxValue,(now-last)*1000000.0/Stopwatch.Frequency);
+            last=now;
+        }
+
+        internal void Save(Stream guard) {
+            if (next!=samples.Length) return;
+            var data=new byte[28];
+            Buffer.BlockCopy(samples,0,data,0,data.Length);
+            try { guard.Write(data,0,data.Length); }
+            catch (IOException) {} // Recording must not affect the result.
+            catch (UnauthorizedAccessException) {}
+        }
+    }
+
     static class ReviewSession {
         public static readonly int Id = Process.GetCurrentProcess().SessionId;
         public static readonly string Sid = WindowsIdentity.GetCurrent().User.Value;
@@ -429,7 +496,7 @@ namespace RdpTest {
 
         public static bool Active() {
             if (Id <= 0 || Id == TestSessionApi.ConsoleSessionId() ||
-                !TestSessionApi.Sessions().Any(s => s.Id == Id && s.UserSid == Sid && s.Protocol == 2 &&
+                !TestSessionApi.BoundSessions(Id).Any(s => s.Id == Id && s.UserSid == Sid && s.Protocol == 2 &&
                     s.State == 0 && String.IsNullOrEmpty(s.Error)) || TestSessionApi.InputDesktop() != "Default")
                 return false;
             long current=TestSessionApi.LogonTime(Id);
@@ -476,7 +543,7 @@ namespace RdpTest {
             var r=Run.Read(dir,"started.json");
             int here=ReviewSession.Id;
             string sid=ReviewSession.Sid;
-            var sessions=TestSessionApi.Sessions();
+            var sessions=TestSessionApi.BoundSessions(here,r.session);
             if (r.id!=id || !Catalog.ValidKey(r.reviewOf) ||
                 !ValidRoute(r,here,TestSessionApi.ConsoleSessionId(),sid,TestSessionApi.LogonTime(here)) ||
                 TestSessionApi.InputDesktop()!="Default" ||
@@ -505,29 +572,33 @@ namespace RdpTest {
         }
         // Runs without elevation in the dedicated RDP. Recheck the actual
         // windows on that desktop after Windows consent and before any exit.
-        internal static int Observe(string id,string digest,Func<bool> valid,Func<bool> recheck) {
+        internal static int Observe(string id,string digest,Func<bool> valid,Func<bool> recheck,ReviewClock clock) {
             var dir=DirectoryFor(id);
             bool first,second;
-            using (var guard=File.Open(Path.Combine(dir,"console.guard"),FileMode.CreateNew,FileAccess.Write,FileShare.None))
+            using (var guard=new FileStream(Path.Combine(dir,"console.guard"),FileMode.CreateNew,FileAccess.Write,FileShare.None,1))
             using (var ask=new EventWaitHandle(false,EventResetMode.AutoReset,Channel(digest)+".ask",out first))
             using (var ok=new EventWaitHandle(false,EventResetMode.AutoReset,Channel(digest)+".ok",out second)) {
                 if (!first || !second || !valid()) return 5;
                 Publish(dir,"console.ready",digest);
-                bool checkedOnce=false;
-                while (valid()) {
-                    if (File.Exists(Path.Combine(dir,"console.result"))) {
-                        int result;
-                        return Int32.TryParse(Read(dir,"console.result"),NumberStyles.None,CultureInfo.InvariantCulture,out result) &&
-                            (checkedOnce || (result!=0 && result<65536)) ? result : 7;
-                    }
-                    if (ask.WaitOne(150)) {
-                        if (checkedOnce || !recheck() || !valid()) return 5;
-                        checkedOnce=true;
-                        ok.Set();
-                    }
-                }
-                return 6;
+                try { return AwaitResult(dir,valid,recheck,ask,ok); }
+                finally { clock.Save(guard); }
             }
+        }
+        static int AwaitResult(string dir,Func<bool> valid,Func<bool> recheck,EventWaitHandle ask,EventWaitHandle ok) {
+            bool checkedOnce=false;
+            while (valid()) {
+                if (File.Exists(Path.Combine(dir,"console.result"))) {
+                    int result;
+                    return Int32.TryParse(Read(dir,"console.result"),NumberStyles.None,CultureInfo.InvariantCulture,out result) &&
+                        (checkedOnce || (result!=0 && result<65536)) ? result : 7;
+                }
+                if (ask.WaitOne(150)) {
+                    if (checkedOnce || !recheck() || !valid()) return 5;
+                    checkedOnce=true;
+                    ok.Set();
+                }
+            }
+            return 6;
         }
         // The elevated path writes no files. It cannot select a different
         // instance or complete without a fresh answer from the test session.
@@ -537,35 +608,83 @@ namespace RdpTest {
                 return ask.Set() && ok.WaitOne(8000);
             }
         }
+        static ExitChoice Choice(Run r,string inbox,out DateTime offered) {
+            var jobs=Run.Child(Run.Child(ReviewSession.Root,"state"),"jobs");
+            var source=Run.Read(Run.Child(jobs,r.reviewOf),"result.json");
+            string binding;
+            return ExitConfirmation.Decision(inbox,jobs,source,r,out offered,out binding);
+        }
+
+        // The dispatcher already has the review id. Validate its route and
+        // warm the JSON readers while the worker checks the files. The
+        // result is never carried across readiness. The prompt path must
+        // reopen every record, recheck both locks and bind the live choice.
+        static bool AwaitReady(string id,string dir,string inbox,Stopwatch wait) {
+            var ready=Path.Combine(dir,"console.ready");
+            var done=Path.Combine(dir,"result.json");
+            while (wait.Elapsed.TotalSeconds<60) {
+                if (File.Exists(done)) return false;
+                if (File.Exists(ready)) return true;
+                if (!File.Exists(Path.Combine(dir,"started.json"))) { Thread.Sleep(100); continue; }
+                dir=DirectoryFor(id);
+                var initial=Run.Read(dir,"started.json");
+                int here=ReviewSession.Id;
+                DateTime ignored;
+                if (initial.id!=id || !Catalog.ValidKey(initial.reviewOf) ||
+                    !ValidRoute(initial,here,TestSessionApi.ConsoleSessionId(),ReviewSession.Sid,TestSessionApi.LogonTime(here)) ||
+                    Choice(initial,inbox,out ignored)==null) return false;
+                return WaitForPublication(dir,wait);
+            }
+            return false;
+        }
+
+        // File.Move publishes console.ready. Notifications are optional
+        // wakeups only. A lost, unrelated or premature event grants nothing.
+        internal static bool WaitForPublication(string dir,Stopwatch wait) {
+            FileSystemWatcher watcher=null;
+            try {
+                try {
+                    watcher=new FileSystemWatcher(dir,"console.ready");
+                    watcher.NotifyFilter=NotifyFilters.FileName;
+                    watcher.EnableRaisingEvents=true;
+                } catch (Exception e) {
+                    if (!(e is IOException || e is UnauthorizedAccessException || e is ArgumentException ||
+                          e is System.ComponentModel.Win32Exception)) throw;
+                    if (watcher!=null) watcher.Dispose();
+                    watcher=null;
+                }
+                while (wait.Elapsed.TotalSeconds<60) {
+                    if (File.Exists(Path.Combine(dir,"result.json"))) return false;
+                    if (File.Exists(Path.Combine(dir,"console.ready"))) return true;
+                    if (watcher!=null) watcher.WaitForChanged(WatcherChangeTypes.Renamed,100);
+                    else Thread.Sleep(100);
+                }
+                return false;
+            } finally { if (watcher!=null) watcher.Dispose(); }
+        }
+
         // Only the original limited console dispatcher starts this mode.
         internal static int Request(string id) {
             var wait=Stopwatch.StartNew();
-            while (wait.Elapsed.TotalSeconds<60) {
-                string dir=Path.Combine(ReviewSession.Root,"state","jobs",id);
-                if (File.Exists(Path.Combine(dir,"result.json"))) return 5;
-                if (!File.Exists(Path.Combine(dir,"console.ready"))) { Thread.Sleep(100); continue; }
-                dir=DirectoryFor(id);
-                var r=Check(id);
-                string digest=Read(dir,"console.ready");
-                var inbox=Run.Child(Run.Child(Run.Child(ReviewSession.Root,"state"),"inbox"),ReviewSession.Sid);
-                var jobs=Run.Child(Run.Child(ReviewSession.Root,"state"),"jobs");
-                var source=Run.Read(Run.Child(jobs,r.reviewOf),"result.json");
-                DateTime offered;
-                string binding;
-                var choice=ExitConfirmation.Decision(inbox,jobs,source,r,out offered,out binding);
-                if (choice==null) return 5;
-                var chosen=Catalog.Utc(choice.chosenAt);
-                var age=DateTime.UtcNow-chosen;
-                if (!Regex.IsMatch(digest,@"\A[A-F0-9]{64}\z") ||
-                    !ExitConfirmation.Timely(offered,chosen,File.GetCreationTimeUtc(Run.Child(dir,"claimed")),
-                        File.GetCreationTimeUtc(Run.Child(dir,"finish.claim"))) ||
-                    age<TimeSpan.Zero || age.TotalSeconds>=60 || File.Exists(Path.Combine(inbox,id+".cancel")) ||
-                    File.Exists(Path.Combine(inbox,r.reviewOf+".cancel"))) return 5;
-                int code=ExitConfirmation.Prompt(id,digest,true);
-                Publish(dir,"console.result",code.ToString(CultureInfo.InvariantCulture));
-                return code;
-            }
-            return 6;
+            string dir=Path.Combine(ReviewSession.Root,"state","jobs",id);
+            var inbox=Run.Child(Run.Child(Run.Child(ReviewSession.Root,"state"),"inbox"),ReviewSession.Sid);
+            if (!AwaitReady(id,dir,inbox,wait)) return wait.Elapsed.TotalSeconds>=60 ? 6 : 5;
+            dir=DirectoryFor(id);
+            var r=Check(id);
+            string digest=Read(dir,"console.ready");
+            DateTime offered;
+            var choice=Choice(r,inbox,out offered);
+            if (choice==null) return 5;
+            var chosen=Catalog.Utc(choice.chosenAt);
+            var age=DateTime.UtcNow-chosen;
+            if (!Regex.IsMatch(digest,@"\A[A-F0-9]{64}\z") ||
+                !ExitConfirmation.Timely(offered,chosen,File.GetCreationTimeUtc(Run.Child(dir,"claimed")),
+                    File.GetCreationTimeUtc(Run.Child(dir,"finish.claim"))) ||
+                age<TimeSpan.Zero || age.TotalSeconds>=60 || File.Exists(Path.Combine(inbox,id+".cancel")) ||
+                File.Exists(Path.Combine(inbox,r.reviewOf+".cancel"))) return 5;
+            int code=ExitConfirmation.Prompt(id,digest,true);
+            Publish(dir,"console.result",code.ToString(CultureInfo.InvariantCulture));
+            return code;
         }
     }
 
@@ -587,9 +706,7 @@ namespace RdpTest {
 #endif
                 return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","");
         }
-        static string FileHash(string path) {
-            using (var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,131072,FileOptions.SequentialScan)) return Hash(file);
-        }
+
         internal static bool SafeText(string text) {
             return text!=null && text.Length>=4 && text.Length<=80 && text.Trim()==text &&
                 Regex.IsMatch(text,@"\A[\p{L}\p{N}][\p{L}\p{N} ,._()\uff0c\u3002\u3001\uff08\uff09-]+\z");
@@ -768,10 +885,10 @@ namespace RdpTest {
             return choice;
         }
 
-        internal static ExitConfirmation Match(string root,string reviewId,string sid,int session,long logon,Catalog catalog) {
+        internal static ExitConfirmation Match(string root,string reviewId,string sid,int session,long logon,ReviewClock clock=null) {
             // A completed test never has authority to raise UAC. Only a separate
             // live, one-use review worker can present the exact original instance.
-            if (!Catalog.ValidKey(reviewId) || catalog.ActiveJobs!=0 || !Catalog.StillRunning(root,reviewId)) return null;
+            if (!Catalog.ValidKey(reviewId) || !Catalog.StillRunning(root,reviewId)) return null;
             var state=Run.Child(root,"state");
             var jobs=Run.Child(state,"jobs");
             var reviewDir=Run.Child(jobs,reviewId);
@@ -781,6 +898,10 @@ namespace RdpTest {
             if (!Catalog.ValidKey(id) || id==reviewId || review.id!=reviewId || review.mode!="review" ||
                 review.session!=session || review.userSid!=sid || review.submitterSid!=sid ||
                 !review.interactive || review.managed!=false || review.state!="running" || review.workerPid<=0) return null;
+            var catalog=Catalog.Scan(root,sid,session,logon,id);
+            if (clock!=null) clock.Mark();
+            if (catalog.ActiveJobs!=0 || catalog.Items.Length==0 ||
+                !Catalog.StillRunning(root,reviewId) || !Catalog.Locked(reviewDir,"finish.claim")) return null;
             var dir=Run.Child(jobs,id);
             var start=Run.Read(dir,"started.json");
             var source=Run.Read(dir,"result.json");
@@ -855,26 +976,38 @@ namespace RdpTest {
                 targets.Add(app.image,new RunTarget { image=app.image,path=Path.Combine(reg.sourceRoot,app.image),sha256=target.sha256 });
             }
             var images=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var row in items) {
-                RunTarget target;
-                if (!targets.TryGetValue(row.App.image,out target) || target.image!=row.App.image) return null;
-                string image;
-                using(var handle=Activity.OpenProcess(0x1000,false,row.App.pid)) {
-                    if (handle.IsInvalid || Activity.Start(handle).ToString(CultureInfo.InvariantCulture)!=row.App.created ||
-                        !Activity.SameSession(row.App.pid,session)) return null;
-                    image=Activity.Image(handle);
+            // Independently pin all files for this check. Do not accept a
+            // worker digest or reuse this calculation across the UAC boundary.
+            using (var checks=new ReviewFingerprints()) {
+                var expected=new List<string>();
+                foreach (var row in items) {
+                    RunTarget target;
+                    if (!targets.TryGetValue(row.App.image,out target) || target.image!=row.App.image) return null;
+                    string image;
+                    using(var handle=Activity.OpenProcess(0x1000,false,row.App.pid)) {
+                        if (handle.IsInvalid || Activity.Start(handle).ToString(CultureInfo.InvariantCulture)!=row.App.created ||
+                            !Activity.SameSession(row.App.pid,session)) return null;
+                        image=Activity.Image(handle);
+                    }
+                    if (!String.Equals(image,target.path,IgnoreCase)) return null;
+                    if (images.ContainsKey(row.App.image)) continue;
+                    if (!ExitPermit.AllowedPath(image,null,null) || new DriveInfo(image.Substring(0,1)).DriveType!=DriveType.Fixed) return null;
+                    for (string part=image;part.Length>3;part=Path.GetDirectoryName(part))
+                        if ((File.GetAttributes(part) & FileAttributes.ReparsePoint)!=0) return null;
+                    var info=FileVersionInfo.GetVersionInfo(image);
+                    if (!ExitPermit.AllowedPath(image,info.OriginalFilename,info.CompanyName)) return null;
+                    checks.Add(image,0,0);
+                    expected.Add(target.sha256);
+                    if (!temporary) {
+                        checks.Add(Run.Child(Run.Child(Run.Child(root,"snapshots"),request.registration),app.image),0,0);
+                        expected.Add(target.sha256);
+                    }
+                    images.Add(row.App.image,image);
                 }
-                if (!String.Equals(image,target.path,IgnoreCase)) return null;
-                if (images.ContainsKey(row.App.image)) continue;
-                if (!ExitPermit.AllowedPath(image,null,null) || new DriveInfo(image.Substring(0,1)).DriveType!=DriveType.Fixed) return null;
-                for (string part=image;part.Length>3;part=Path.GetDirectoryName(part))
-                    if ((File.GetAttributes(part) & FileAttributes.ReparsePoint)!=0) return null;
-                var info=FileVersionInfo.GetVersionInfo(image);
-                if (!ExitPermit.AllowedPath(image,info.OriginalFilename,info.CompanyName) || FileHash(image)!=target.sha256) return null;
-                if (!temporary && FileHash(Run.Child(Run.Child(Run.Child(root,"snapshots"),request.registration),app.image))!=target.sha256) return null;
-                images.Add(row.App.image,image);
+                if (clock!=null) clock.Mark();
+                if (images.Count!=targets.Count || !checks.Compute().SequenceEqual(expected,StringComparer.Ordinal)) return null;
+                if (clock!=null) clock.Mark();
             }
-            if (images.Count!=targets.Count) return null;
             string files=String.Join("\n",items.Select(x=>x.Instance+"\n"+x.App.image+"\n"+images[x.App.image]+"\n"+targets[x.App.image].sha256));
             // Bind both sides of the Windows consent dialog to exactly what was shown.
             var bytes=Encoding.UTF8.GetBytes(String.Join("\n",new [] {id,reviewId,binding,choice.chosenAt,offer.batchId,
@@ -884,11 +1017,12 @@ namespace RdpTest {
             using(var data=new MemoryStream(bytes))
                 return new ExitConfirmation {Items=items,Purpose=request.description,Images=images,Digest=Hash(data),issued=issued,chosen=chosen,consoleLogon=review.consoleLogon};
         }
-        static ExitConfirmation Current(string id,bool console=false) {
+        static ExitConfirmation Current(string id,bool console=false,ReviewClock clock=null) {
             int target=console ? ConsoleConsent.Check(id).session : ReviewSession.Id;
             long logon=TestSessionApi.LogonTime(target);
-            var catalog=console ? Catalog.Scan(ReviewSession.Root,ReviewSession.Sid,target,logon) : ReviewSession.Discover();
-            var match=Match(ReviewSession.Root,id,ReviewSession.Sid,target,logon,catalog);
+            if (!console && (!ReviewSession.Active() || ReviewSession.Logon!=logon)) throw new UnauthorizedAccessException();
+            if (clock!=null) clock.Mark();
+            var match=Match(ReviewSession.Root,id,ReviewSession.Sid,target,logon,clock);
             if (match==null || match.Items.Any(row=>Activity.Approved(row.Job.id,target,row.App.pid,row.App.created)))
                 throw new InvalidOperationException();
             // A console cannot enumerate RDP windows. The live RDP observer
@@ -904,15 +1038,18 @@ namespace RdpTest {
                 throw new InvalidOperationException();
             return match;
         }
-        public static int Offer(string id) {
+        public static int Offer(string id,long entry) {
             try {
-                var before=Current(id);
+                var clock=new ReviewClock(entry);
+                var before=Current(id,false,clock);
+                clock.Mark();
                 if (!before.StillAuthorized(id)) return 5;
                 var age=DateTime.UtcNow-before.chosen;
                 if (age<TimeSpan.Zero || age.TotalSeconds>=60) return 6;
+                clock.Mark();
                 if (before.consoleLogon!=null)
                     return ConsoleConsent.Observe(id,before.Digest,()=>before.StillAuthorized(id),
-                        ()=>Current(id).Digest==before.Digest);
+                        ()=>Current(id).Digest==before.Digest,clock);
                 return Prompt(id,before.Digest,false);
             } catch { return 5; }
         }
@@ -1108,6 +1245,7 @@ namespace RdpTest {
         }
         [STAThread]
         static int Main(string[] args) {
+            long entry=Stopwatch.GetTimestamp();
             bool ask=args.Length==2 && args[0]=="--ask-console" && Catalog.ValidKey(args[1]);
             bool confirm=args.Length==3 && (args[0]=="--confirm" || args[0]=="--confirm-console") && Catalog.ValidKey(args[1]) &&
                 Regex.IsMatch(args[2],@"\A[A-F0-9]{64}\z");
@@ -1121,14 +1259,15 @@ namespace RdpTest {
                     return elevated ? ExitConfirmation.Confirm(args[1],args[2],true) : 1;
                 }
                 if (!ReviewSession.Active()) return 1;
-                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
-                Application.EnableVisualStyles();
                 if (confirm) return elevated ? ExitConfirmation.Confirm(args[1],args[2]) : 1;
                 if (args.Length==1 && args[0]=="--finish") {
                     string id=Environment.GetEnvironmentVariable("RDP_TEST_FINISH_JOB");
                     Environment.SetEnvironmentVariable("RDP_TEST_FINISH_JOB",null);
-                    return elevated || !Catalog.ValidKey(id) ? 1 : ExitConfirmation.Offer(id);
+                    return elevated || !Catalog.ValidKey(id) ? 1 : ExitConfirmation.Offer(id,entry);
                 }
+                // Only the manual picker needs to initialize WinForms.
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+                Application.EnableVisualStyles();
                 if (!elevated) {
                     if (args.Length != 0) return 1;
                     if (ReviewSession.Discover().Items.Length == 0) {

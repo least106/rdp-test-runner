@@ -32,7 +32,7 @@ function New-Ticket($Options) {
 }
 [void][IO.Directory]::CreateDirectory($lab)
 try {
-    foreach($name in 'Common.ps1','Session.ps1','Session.cs','Queue.cs','Queue.ps1','Dispatch.cs','JobProcess.cs',
+    foreach($name in 'Common.ps1','Session.ps1','Session.cs','Queue.cs','Queue.ps1','Dispatch.cs','ReviewFingerprints.cs','JobProcess.cs',
                      'Register-Project.ps1','Set-AutoApproval.ps1','ExitChoices.ps1') {
         [IO.File]::Copy("$root\$name","$lab\$name")
     }

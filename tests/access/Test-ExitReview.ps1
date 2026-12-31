@@ -123,7 +123,7 @@ function Test-TrackedReview {
     }
     foreach ($bad in @(@{reviewJobId=$key},@{stage='windows'},@{reason='consentTimeout'},@{state='declined'},
             @{consentDesktop='rdp'},@{handoff='desktopUnavailable'},@{uacRequested=$true},@{uacRequested='false'},
-            @{uacRequestedAt=$after},@{requestedAt=$after},@{helperExitCode=0},@{helperCheckMs=0},
+            @{uacRequestedAt=$after},@{requestedAt=$after},@{helperExitCode=0},@{helperCheckMs=0},@{helperTiming=$null},
             @{helperExitCode=$null},@{finished=$null})) {
         $copy=$receipt.Clone()
         $copy.exitReview=$receipt.exitReview.Clone()
@@ -179,6 +179,40 @@ using System.Threading;
 namespace RdpTest {
     public static class GuardFixture {
         static void Check(bool value, string message) { if (!value) throw new Exception(message); }
+        public static void VerifyWakeup(string dir) {
+            var ready=System.IO.Path.Combine(dir,"console.ready");
+            var result=System.IO.Path.Combine(dir,"result.json");
+            var temp=ready+".tmp";
+            System.IO.File.WriteAllText(temp,"");
+            var thread=new Thread(new ThreadStart(delegate {
+                Thread.Sleep(80);
+                System.IO.File.Move(temp,ready);
+            }));
+            thread.Start();
+            try {
+                Check(ConsoleConsent.WaitForPublication(dir,System.Diagnostics.Stopwatch.StartNew()),"Lost ready rename.");
+                Check(ConsoleConsent.WaitForPublication(dir,System.Diagnostics.Stopwatch.StartNew()),"Already published before listener.");
+                System.IO.File.WriteAllText(result,"");
+                Check(!ConsoleConsent.WaitForPublication(dir,System.Diagnostics.Stopwatch.StartNew()),"Terminal job accepted.");
+            } finally { thread.Join(); }
+        }
+        public static void VerifyProfile() {
+            var clock=new ReviewClock(System.Diagnostics.Stopwatch.GetTimestamp());
+            using(var stream=new System.IO.MemoryStream()) {
+                clock.Save(stream);
+                Check(stream.Length==0,"Unexpected partial profile.");
+                for(int i=0;i<6;i++) clock.Mark();
+                clock.Save(stream);
+                Check(stream.Length==28 && BitConverter.ToInt32(stream.ToArray(),0)==1,"Profile format mismatch.");
+            }
+            int here=System.Diagnostics.Process.GetCurrentProcess().SessionId;
+            Check(TestSessionApi.BoundSessions(0).Length==0 &&
+                  TestSessionApi.BoundSessions(here,-1).Length==0,"Invalid session accepted.");
+            if (here>0) {
+                var rows=TestSessionApi.BoundSessions(here);
+                Check(rows.Length==1 && rows[0].Id==here,"Unexpected WTS session.");
+            }
+        }
         public static void VerifyTiming() {
             var t=DateTime.UtcNow;
             var r=new Run { mode="review",interactive=true,managed=false,originSessionId=1,session=3,
@@ -210,8 +244,24 @@ namespace RdpTest {
         }
         public static string Match(string root,int session,long logon,string key) {
             string sid=WindowsIdentity.GetCurrent().User.Value;
-            var row=ExitConfirmation.Match(root,key,sid,session,logon,Catalog.Scan(root,sid,session,logon));
+            var row=ExitConfirmation.Match(root,key,sid,session,logon);
             return row==null ? "" : row.Digest;
+        }
+        public static void CheckScoped(string root, int session, long logon, string key, int pid) {
+            var catalog=Catalog.Scan(root,WindowsIdentity.GetCurrent().User.Value,session,logon,key);
+            Check(catalog.Skipped==0 && catalog.ActiveJobs==0 && catalog.Items.Length==1 &&
+                  catalog.Items[0].Job.id==key && catalog.Items[0].App.pid==pid,"Unrelated starts were read or outcome changed.");
+        }
+        public static void CheckRecordLimit(string dir) {
+            const string name="size.json";
+            var path=System.IO.Path.Combine(dir,name);
+            var json="{\"id\":\"test\",\"session\":2,\"workerPid\":12,\"interactive\":true}".PadRight(131072);
+            System.IO.File.WriteAllBytes(path,System.Text.Encoding.UTF8.GetBytes(json));
+            Check(Run.Read(dir,name).id=="test","Record at limit rejected.");
+            System.IO.File.AppendAllText(path," ");
+            try { Run.Read(dir,name); }
+            catch(System.IO.InvalidDataException) { return; }
+            throw new Exception("Oversized record accepted.");
         }
         public static bool Notify(string root, int session, long logon, string key) {
             return Catalog.StillRunning(root,key) &&
@@ -299,11 +349,11 @@ namespace RdpTest {
 }
 '@
     $sources=[string[]]@((Get-IsolatedTestSessionSource),[IO.File]::ReadAllText("$src\ProcessActivity.cs"),
-        [IO.File]::ReadAllText("$src\ExitReview.cs"),$fixture)
+        [IO.File]::ReadAllText("$src\ReviewFingerprints.cs"),[IO.File]::ReadAllText("$src\ExitReview.cs"),$fixture)
     if ($PSEdition -eq 'Core') {
         [IO.File]::WriteAllText("$lab\Session.cs",$sources[0])
         [IO.File]::WriteAllText("$lab\GuardFixture.cs",$fixture)
-        Add-Type -Path "$lab\Session.cs","$src\ProcessActivity.cs","$src\ExitReview.cs","$lab\GuardFixture.cs" -ReferencedAssemblies (Get-RdpCoreReferences) -CompilerOptions '/define:RDP_CORE'
+        Add-Type -Path "$lab\Session.cs","$src\ProcessActivity.cs","$src\ReviewFingerprints.cs","$src\ExitReview.cs","$lab\GuardFixture.cs" -ReferencedAssemblies (Get-RdpCoreReferences) -CompilerOptions '/define:RDP_CORE'
     } else {
         $dll=Join-Path $lab 'GuardFixture.dll'
         New-RdpFrameworkImage $dll $sources -Target library
@@ -311,6 +361,13 @@ namespace RdpTest {
     }
     $identity=Get-RdpExecutionIdentity
     if ($identity.Elevated) { throw 'Run the exit review checks without elevation.' }
+    [void][IO.Directory]::CreateDirectory("$lab\signal")
+    [RdpTest.GuardFixture]::VerifyWakeup("$lab\signal")
+    'PASS console rename wakes the reader, original file remains authoritative and terminal jobs win'
+    [RdpTest.GuardFixture]::CheckRecordLimit("$lab\signal")
+    'PASS bounded reads accept the exact limit and reject the next byte'
+    [RdpTest.GuardFixture]::VerifyProfile()
+    'PASS helper clock exports only complete numeric samples and WTS queries stay scoped'
     [RdpTest.GuardFixture]::VerifyTiming()
     'PASS slow preparations remain eligible, stale starts, stale choices and reversed clocks are rejected'
     [RdpTest.GuardFixture]::Verify($exe)
@@ -349,6 +406,17 @@ namespace RdpTest {
         $list=[RdpTest.GuardFixture]::Find($lab,$session,$logon)
         Require ($list.Count -eq 3 -and $list[0] -eq '1' -and $list[1] -ceq "$key live test / observe $($first.Id)" -and
             $list[2] -ceq "$oldId old test / observe $($second.Id)") "Wrong automatic list: $list"
+        # A task with no observations is still an active owner until it ends.
+        $empty=New-ObservedApp $first ([guid]::NewGuid().ToString('N'))
+        [IO.File]::Delete("$empty\activity.json")
+        $lease=[IO.File]::Open("$empty\claimed",'CreateNew','Write','None')
+        try {
+            $missing=[RdpTest.GuardFixture]::Find($lab,$session,$logon)
+            Require ($missing[0] -eq '2' -and $missing.Length -eq 3) 'Overlooked running job without activity'
+        } finally { $lease.Dispose() }
+        [IO.File]::WriteAllText("$empty\result.json",'{}')
+        Require (([RdpTest.GuardFixture]::Find($lab,$session,$logon) -join '|') -ceq ($list -join '|')) 'Empty historical job affected ownership'
+        'PASS only completed jobs without observations skip historical deserialization'
         Require ([RdpTest.GuardFixture]::Find($lab,($session+1),$logon).Length -eq 1) 'Listed another desktop.'
         Require ([RdpTest.GuardFixture]::Find($lab,$session,[DateTime]::UtcNow.ToFileTimeUtc()).Length -eq 1) 'Listed a previous logon.'
         Require ([RdpTest.GuardFixture]::Notify($lab,$session,$logon,$key)) 'Missing notice for live job.'
@@ -419,6 +487,39 @@ namespace RdpTest {
             Write-RdpJson "$active\result.json" $outcome -Replace
             $digest=Get-Match
             Require ($digest -cmatch '^[A-F0-9]{64}$') 'Dedicated registered sample not recognized.'
+            $peer=New-ObservedApp $first ([guid]::NewGuid().ToString('N'))
+            $peerStart=Read-RdpJson "$peer\started.json"
+            $peerStart.project='other-project'
+            Write-RdpJson "$peer\started.json" $peerStart -Replace
+            $peerActivity=Read-RdpJson "$peer\activity.json"
+            [IO.File]::Delete("$peer\activity.json")
+            $otherClaim=[IO.File]::Open("$peer\claimed",'CreateNew','Write','None')
+            try { Require (!(Get-Match)) 'A live job without activity must block confirmation.' }
+            finally { $otherClaim.Dispose() }
+            [IO.File]::WriteAllText("$peer\result.json",'{}')
+            Require ((Get-Match) -ceq $digest) 'A finished job without activity blocked confirmation.'
+            Write-RdpJson "$peer\activity.json" $peerActivity
+            [IO.Directory]::SetLastWriteTimeUtc($peer,[DateTime]::UtcNow.AddDays(-1))
+            Require (!(Get-Match)) 'Ignored an older cross-project owner of the same instance.'
+            $peerActivity.externalProcesses[0].created=([long]$stamp+1).ToString()
+            Write-RdpJson "$peer\activity.json" $peerActivity -Replace
+            Require ((Get-Match) -ceq $digest) 'PID reuse prevented confirmation.'
+            'PASS live jobs block before observation and a changed cross-project claim is rechecked by PID and creation time'
+            # An invalid start would increment Skipped if the scoped scan opened
+            # it. Repeat with unrelated instances, then add a conflict at the end.
+            foreach ($i in 1..32) {
+                $otherId=[guid]::NewGuid().ToString('N')
+                $otherDir=New-ObservedApp $second $otherId -Finished
+                [IO.File]::WriteAllText("$otherDir\started.json",'{')
+            }
+            [RdpTest.GuardFixture]::CheckScoped($lab,$session,$logon,$key,$first.Id)
+            $peerActivity.externalProcesses[0].created=$stamp
+            Write-RdpJson "$peer\activity.json" $peerActivity -Replace
+            Require (!(Get-Match)) 'A previous catalog hid a new conflict.'
+            $peerActivity.externalProcesses=@()
+            Write-RdpJson "$peer\activity.json" $peerActivity -Replace
+            Require ((Get-Match) -ceq $digest) 'Stale conflict after activity replacement.'
+            'PASS scoped lookup skips unrelated starts and observes a new conflict after many unrelated records'
             $choice.consoleLogon='123'
             Write-RdpJson "$inbox\$key.choice.json" $choice -Replace
             Require (!(Get-Match)) 'Changed destination redirected an RDP choice.'

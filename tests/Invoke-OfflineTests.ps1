@@ -10,7 +10,7 @@ param(
 $ErrorActionPreference='Stop'
 # Bind names to reviewed paths. Keep the longest suites first and never dispatch live fixtures.
 $catalog=@(
-    'queue\Queue','mcp\Mcp','install\Skill','mcp\McpQueue','access\Assistance','access\ReviewDelivery',
+    'queue\Queue','mcp\Mcp','install\Skill','mcp\McpQueue','access\Assistance','access\ReviewDelivery','access\ReviewStandby','access\ReviewFingerprints',
     'core\Worker','access\ReviewRecovery','install\Upgrade','install\QueuedUpgrade','install\UpgradeHistory',
     'access\ExitReview','access\AutoApproval','queue\Group','projects\LegacyGroup','access\ConsoleTest',
     'desktop\AutoDesktop','projects\ComparisonAdapter','projects\ComparisonApproval','startup\ConsoleStartup',

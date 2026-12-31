@@ -56,7 +56,7 @@ function Wait-ForFile([string]$File,[int]$Timeout=16) {
 }
 try {
     foreach ($dir in $inbox,"$lab\state\jobs","$lab\registry","$lab\snapshots") { [void][IO.Directory]::CreateDirectory($dir) }
-    foreach ($file in 'Common.ps1','Session.ps1','Session.cs','Queue.cs','Dispatch.cs','rdp-test.ps1','Queue.ps1','ExitChoices.ps1','Register-Project.ps1','JobProcess.cs') {
+    foreach ($file in 'Common.ps1','Session.ps1','Session.cs','Queue.cs','Dispatch.cs','ReviewFingerprints.cs','rdp-test.ps1','Queue.ps1','ExitChoices.ps1','Register-Project.ps1','JobProcess.cs') {
         [IO.File]::WriteAllText("$lab\$file",[IO.File]::ReadAllText("$runner\$file").Replace('Local\RdpTestRunner.QueueActive',"Local\$leaf.active"))
     }
     . "$runner\AutoDesktop.ps1"

@@ -115,7 +115,7 @@ function New-TimeoutRun {
 }
 try {
     foreach ($dir in $inbox,$jobs,"$lab\registry","$lab\snapshots") { [void][IO.Directory]::CreateDirectory($dir) }
-    foreach ($file in 'Common.ps1','Session.ps1','Session.cs','Queue.cs','Dispatch.cs','rdp-test.ps1','Queue.ps1','ExitChoices.ps1') {
+    foreach ($file in 'Common.ps1','Session.ps1','Session.cs','Queue.cs','Dispatch.cs','ReviewFingerprints.cs','rdp-test.ps1','Queue.ps1','ExitChoices.ps1') {
         [IO.File]::WriteAllText("$lab\$file",[IO.File]::ReadAllText("$runner\$file").Replace('Local\RdpTestRunner.QueueActive',"Local\$leaf.active"))
     }
     New-RdpCoreBinary "$lab\RdpCore.dll"
@@ -244,7 +244,7 @@ function Write-RdpSubmission($Config,$Identity,$Inbox,$Request) {
     $gone=New-TimeoutRun
     [IO.File]::WriteAllText("$lab\$($gone.id).gone",'')
     $held=New-TimeoutRun
-    $invalid=@(foreach ($case in 'requested','unknown','unfinished','differentWorker','helperReceipt','dispatchError','uac.request','finish.claim','console.ready') {
+    $invalid=@(foreach ($case in 'requested','unknown','unfinished','differentWorker','helperReceipt','helperTiming','dispatchError','uac.request','finish.claim','console.ready') {
         $bad=New-TimeoutRun
         $path="$($bad.dir)\result.json"
         $result=Read-RdpJson $path
@@ -252,6 +252,7 @@ function Write-RdpSubmission($Config,$Identity,$Inbox,$Request) {
             'requested' { $result.exitReview.uacRequested=$true; Write-RdpJson $path $result -Replace }
             'unknown' { $result.exitReview.PSObject.Properties.Remove('uacRequested'); Write-RdpJson $path $result -Replace }
             'unfinished' { [IO.File]::Delete($path) }
+            'helperTiming' { $result.exitReview | Add-Member NoteProperty helperTiming $null; Write-RdpJson $path $result -Replace }
             'differentWorker' { $result.workerPid++; Write-RdpJson $path $result -Replace }
             'helperReceipt' { $result.exitReview | Add-Member NoteProperty helperExitCode 0; Write-RdpJson $path $result -Replace }
             'dispatchError' { Write-RdpJson "$inbox\$($bad.key).dispatch.json" @{error='failed'} -Replace }

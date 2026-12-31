@@ -4,7 +4,7 @@
 
 [下载安装包和校验文件](https://github.com/least106/windows-background-ui-runner/releases/latest) · [升级](docs/installation.md#升级) · [English](README.en.md) · [MIT](LICENSE)
 
-**v0.4.3** · 前一项正在处理退出时，其他项目静默排队。断网沙盒减少了冷启动时的串行等待和长队列中的内存占用。[使用方法](docs/channels.md)
+**v0.4.4** · 交互测试结束后，执行器可复用符合条件的工作进程，加快历史记录和文件指纹核对。每次退出仍需本人授权。[核对退出结果](docs/usage.md#核对交互任务退出)
 
 ## 在 Codex 里使用
 

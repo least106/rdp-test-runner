@@ -199,12 +199,73 @@ namespace RdpTest {
         }
     }
 
+    // One limited Task Scheduler instance can finish its own protected run.
+    // This lease is a readiness hint, never an authorization or a job id.
+    public static class ReviewStandby {
+        public static FileStream Enter(string job) {
+            var path = Path.Combine(job, "review.idle");
+            var lease = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read,
+                                       64, FileOptions.DeleteOnClose);
+            try {
+                using (var process = Process.GetCurrentProcess())
+                using (var writer = new BinaryWriter(lease, System.Text.Encoding.UTF8, true)) {
+                    writer.Write(process.Id);
+                    writer.Write(process.StartTime.ToUniversalTime().Ticks);
+                }
+                lease.Flush();
+                return lease;
+            } catch { lease.Dispose(); throw; }
+        }
+
+        public static bool Active(string job, int pid, int session) {
+            string path = Path.Combine(job, "review.idle");
+            if (pid <= 0 || session <= 0 || !File.Exists(path)) return false;
+            try {
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return false;
+                // A copied marker is not an open lease. The owning writer
+                // denies a reader that does not share write access.
+                try {
+                    using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+                        return false;
+                } catch (IOException ex) { if ((ex.HResult & 65535) != 32) return false; }
+                using (var input = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var reader = new BinaryReader(input))
+                using (var process = Process.GetProcessById(pid)) {
+                    return input.Length == 12 && reader.ReadInt32() == pid && process.SessionId == session &&
+                           reader.ReadInt64() == process.StartTime.ToUniversalTime().Ticks && !process.HasExited;
+                }
+            } catch (IOException) { }
+              catch (UnauthorizedAccessException) { }
+              catch (ArgumentException) { }
+              catch (InvalidOperationException) { }
+              catch (System.ComponentModel.Win32Exception) { }
+            return false;
+        }
+
+        // No desktop, queue or shared locks while the user is deciding.
+        // Renames are just hints. Recheck the real files even if a notification was lost.
+        public static void Wait(string inbox, string id, int milliseconds) {
+            if (!QueueStore.ValidId(id) || milliseconds < 0 || milliseconds > 120000)
+                throw new ArgumentException("Invalid review standby.");
+            var clock = Stopwatch.StartNew();
+            var prefix = Path.Combine(inbox, id);
+            using (var events = new QueueChanges(inbox, id + ".*")) {
+                while (File.Exists(prefix + ".turn.json") && !File.Exists(prefix + ".choice.json") &&
+                       !File.Exists(prefix + ".allow.json") && !File.Exists(prefix + ".cancel")) {
+                    int left = milliseconds - (int)clock.ElapsedMilliseconds;
+                    if (left <= 0) break;
+                    events.Wait(Math.Min(1000, left));
+                }
+            }
+        }
+    }
+
     internal sealed class QueueChanges : IDisposable {
         readonly AutoResetEvent changed = new AutoResetEvent(false);
         FileSystemWatcher watcher, result;
 
-        internal QueueChanges(string inbox) {
-            watcher = Watch(inbox, "*");
+        internal QueueChanges(string inbox, string filter = "*") {
+            watcher = Watch(inbox, filter);
         }
         FileSystemWatcher Watch(string directory, string filter) {
             FileSystemWatcher active = null;

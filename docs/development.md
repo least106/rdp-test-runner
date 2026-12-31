@@ -51,7 +51,7 @@ CLI 在返回队列视图或未完成任务状态时计算估算。先在锁内�
 
 在仓库根目录使用普通权限的 64 位 PowerShell 7.6+（7.x）。回归入口也会运行双通道队列、路由、恢复、命令超时和轮换的离线测试。需要已安装执行器或真实沙盒的演练独立运行。每组使用独立进程，默认同时运行两组，用 `-Parallelism` 设置 1 到 6 组。失败不自动重试，每次运行的日志和 `summary.json` 位于 `.deps/offline/<ID>/`。
 
-验证升级时，准备 [v0.4.0](https://github.com/least106/windows-background-ui-runner/releases/tag/v0.4.0) 或 [v0.3.22](https://github.com/least106/windows-background-ui-runner/releases/tag/v0.3.22) 的原始 ZIP 和当前检出构建的候选包。将 `$stableZip` 指向旧包，`$kit` 指向解压后的 `rdp-test-runner` 目录，运行 `.\tests\install\Test-QueuedUpgrade.ps1 -StablePackage $stableZip -CandidateRoot "$kit\scripts\runner"`。脚本核对旧包摘要和候选源码，在临时目录编译原版，用文件占用触发回滚，再验证升级和重复安装。计划任务使用替身，队列和锁与日常安装隔离。
+验证升级时，准备 [v0.4.3](https://github.com/least106/windows-background-ui-runner/releases/tag/v0.4.3)、v0.4.0 至 v0.4.2 或 v0.3.22 的原始 ZIP 和当前检出构建的候选包。将 `$stableZip` 指向旧包，`$kit` 指向解压后的 `rdp-test-runner` 目录，运行 `.\tests\install\Test-QueuedUpgrade.ps1 -StablePackage $stableZip -CandidateRoot "$kit\scripts\runner"`。脚本核对旧包摘要和候选源码，在临时目录编译原版，用文件占用触发回滚，再验证升级和重复安装。计划任务使用替身，队列和锁与日常安装隔离。
 
 ~~~powershell
 .\tests\Invoke-OfflineTests.ps1 -List
@@ -65,7 +65,7 @@ CLI 在返回队列视图或未完成任务状态时计算估算。先在锁内�
 | --- | --- |
 | [MCP](mcp.md) 请求、回执和多客户端交接 | `Mcp` 用临时便携包和模拟 CLI 验证协议。`McpQueue` 使用真实 CLI 和模拟调度器 |
 | 双通道 Skill 与 MCP | `tests/mcp/Test-Background.ps1` 使用两个 stdio 客户端和隔离注册表目录，验证同 ID、重复提交、授权撤销、取消和空闲释放。保持连接只查询状态，超过 30 秒后再次预检应新建运行空间并拒绝已撤销的授权。沙盒进程由测试锁代替。真实回收和项目断言需分别核对 |
-| 交接和退出提醒 | `ReviewDelivery`、`ReviewRecovery`、`Worker`、`JobProcess` |
+| 交接和退出提醒 | `ReviewDelivery`、`ReviewRecovery`、`ReviewStandby`、`ReviewFingerprints`、`ExitReview`、`Worker`、`JobProcess` |
 | 分组、快照绑定与旧入口 | `Group`、`LegacyGroup`、`ComparisonAdapter`、`ComparisonApproval` |
 | 观察与按需显示 | `Observation`、`WindowCapture`、`JobView` |
 | 双通道队列 | `LaneStore`、`Routing`、`RdpLaneRecovery`、`SandboxFairness` |

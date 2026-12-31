@@ -112,6 +112,17 @@ namespace RdpTest {
             return (int)value;
         }
         public static TestSessionInfo[] Sessions() {
+            return ReadSessions(null,null);
+        }
+
+        // The consent helper already knows both endpoints. Enumerate afresh
+        // every time, but query WTS details only for the requested sessions.
+        internal static TestSessionInfo[] BoundSessions(int first,int? second=null) {
+            if (first<=0 || second<=0) return new TestSessionInfo[0];
+            return ReadSessions(first,second);
+        }
+
+        private static TestSessionInfo[] ReadSessions(int? first,int? second) {
             IntPtr data; int count;
             if (!Enumerate(IntPtr.Zero, 0, 1, out data, out count))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "WTSEnumerateSessionsW failed");
@@ -121,6 +132,7 @@ namespace RdpTest {
                 int size = Marshal.SizeOf(typeof(NativeSession));
                 for (int index = 0; index < count; ++index) {
                     var native = (NativeSession)Marshal.PtrToStructure(IntPtr.Add(data, checked(index * size)), typeof(NativeSession));
+                    if (first.HasValue && native.Id!=first && native.Id!=second) continue;
                     var item = new TestSessionInfo { Id = native.Id, State = native.State,
                         StationName = Marshal.PtrToStringUni(native.StationName) ?? "" };
                     try {

@@ -24,7 +24,7 @@ function Invoke-TestCli([string[]]$Tokens,[int]$Expected,[string]$ErrorPattern) 
 $null = New-Item -ItemType Directory -Path $lab
 try {
     foreach ($dir in $inbox,"$lab\registry","$lab\snapshots") { [void][IO.Directory]::CreateDirectory($dir) }
-    foreach ($file in 'Common.ps1','Session.ps1','Session.cs','Queue.cs','Dispatch.cs','JobProcess.cs','ProcessActivity.cs','Register-Project.ps1','Queue.ps1','ExitChoices.ps1','rdp-test.ps1') {
+    foreach ($file in 'Common.ps1','Session.ps1','Session.cs','Queue.cs','Dispatch.cs','ReviewFingerprints.cs','JobProcess.cs','ProcessActivity.cs','Register-Project.ps1','Queue.ps1','ExitChoices.ps1','rdp-test.ps1') {
         [IO.File]::Copy("$runner\$file","$lab\$file")
     }
     # The coordinator otherwise outlives the synthetic scheduler and can hold

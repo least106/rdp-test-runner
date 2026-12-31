@@ -2,7 +2,7 @@
 # One allowlist for fresh installs, audited upgrades and portable packaging.
 # Only deploy source files. Worker state, registrations and logs stay on the PC.
 function Get-RdpRunnerFiles {
-    'Common.ps1','Session.ps1','Session.cs','Queue.cs','Dispatch.cs','HostBudget.cs','AutoDesktop.ps1','DesktopHost.cs','Viewer.cs','HostMain.cs',
+    'Common.ps1','Session.ps1','Session.cs','Queue.cs','Dispatch.cs','ReviewFingerprints.cs','HostBudget.cs','AutoDesktop.ps1','DesktopHost.cs','Viewer.cs','HostMain.cs',
     'Set-ConsoleStartup.ps1','Set-AutoApproval.ps1','Set-DesktopIdle.ps1','Restore-ConsoleStartup.cmd',
     'StartupManager.cs','StartupFilter.cs','StartupStore.cs','StartupPolicy.cs','StartupObservation.cs','Restore-Startup.cmd',
     'Set-PicPickStartup.ps1','PicPickStartup.cs','Restore-PicPickStartup.cmd','Get-StartupDiagnostics.ps1',
@@ -283,24 +283,46 @@ function Resolve-RdpSuite {
 
 # These files are only compared with observed instances. They are never launched
 # or copied into the project. Rebuild the list outside the FIFO lock.
-function New-RdpRunTargets([string]$Paths) {
+function New-RdpRunTargets([string]$Paths,$Review) {
     $pathsList=$Paths.Split('|')
     if ($pathsList.Count -gt 16) { throw 'At most 16 distinct cleanup executables per run.' }
     Initialize-RdpActivity
     $seen=@{}
-    foreach ($path in $pathsList) {
-        if ($path.Length -gt 259 -or $path -cnotmatch '\A[A-Za-z]:\\[^/:*?"<>|]+\z' -or
-            ![RdpTest.Activity]::AllowedPath($path,$null,$null)) { throw 'Expected an unprotected local absolute EXE path.' }
-        Assert-RdpRelativePath $path.Substring(3)
-        $name=[IO.Path]::GetFileName($path)
-        if ($name -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_. -]{0,90}\.exe\z' -or $seen.ContainsKey($name)) {
-            throw 'Use distinct, unambiguous executable names for this run.'
+    # Only the review worker has an elapsed-time receipt. Keep admission,
+    # older hosts and source fixtures on the original full verification path.
+    $batch=if ($null -ne $Review -and ('RdpTest.ReviewFingerprints' -as [type])) {
+        [RdpTest.ReviewFingerprints]::new()
+    }
+    try {
+        $items=@(foreach ($path in $pathsList) {
+            $begin=[Diagnostics.Stopwatch]::GetTimestamp()
+            if ($path.Length -gt 259 -or $path -cnotmatch '\A[A-Za-z]:\\[^/:*?"<>|]+\z' -or
+                ![RdpTest.Activity]::AllowedPath($path,$null,$null)) { throw 'Expected an unprotected local absolute EXE path.' }
+            Assert-RdpRelativePath $path.Substring(3)
+            $name=[IO.Path]::GetFileName($path)
+            if ($name -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_. -]{0,90}\.exe\z' -or $seen.ContainsKey($name)) {
+                throw 'Use distinct, unambiguous executable names for this run.'
+            }
+            $seen[$name]=$true
+            if ((Get-RdpLocalPath $path) -cne $path) { throw 'Use a canonical EXE path.' }
+            $versionStart=[Diagnostics.Stopwatch]::GetTimestamp()
+            $info=[Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+            if (![RdpTest.Activity]::AllowedPath($path,$info.OriginalFilename,$info.CompanyName)) { throw 'Protected cleanup application.' }
+            $digest=if ($batch) {
+                $batch.Add($path,($versionStart-$begin),([Diagnostics.Stopwatch]::GetTimestamp()-$versionStart))
+            } else { Get-RdpFileDigest $path }
+            [pscustomobject]@{image=$name;path=$path;sha256=$digest}
+        })
+        if ($batch) {
+            $hashes=$batch.Compute()
+            for ($i=0;$i -lt $items.Count;$i++) { $items[$i].sha256=$hashes[$i] }
         }
-        $seen[$name]=$true
-        if ((Get-RdpLocalPath $path) -cne $path) { throw 'Use a canonical EXE path.' }
-        $info=[Diagnostics.FileVersionInfo]::GetVersionInfo($path)
-        if (![RdpTest.Activity]::AllowedPath($path,$info.OriginalFilename,$info.CompanyName)) { throw 'Protected cleanup application.' }
-        [pscustomobject]@{image=$name;path=$path;sha256=(Get-RdpFileDigest $path)}
+        $items
+    } finally {
+        if ($batch) {
+            $batch.Dispose()
+            $Review.targetTiming=[ordered]@{parallel=$batch.ParallelRead;files=$batch.Timings}
+        }
     }
 }
 
@@ -319,12 +341,12 @@ function Test-RdpTargetList($Items,$Expected) {
     return $true
 }
 
-function Assert-RdpRunTargets($Suite,$Plan) {
+function Assert-RdpRunTargets($Suite,$Plan,$Review) {
     if ($Suite.CleanupTarget -or !$Suite.RequiresInteraction -or $Suite.RequiresAdministrator -or
         $Suite.RegistrationId -cne $Plan.registration -or $Plan.targets -isnot [array] -or
         ($Plan.targets.Count -eq 1 -and $Plan.image -cne $Plan.targets[0].image) -or
         ($Plan.targets.Count -ne 1 -and $null -ne $Plan.image)) { throw 'Invalid per-run cleanup scope.' }
-    $actual=@(New-RdpRunTargets ($Plan.targets.path -join '|'))
+    $actual=@(New-RdpRunTargets ($Plan.targets.path -join '|') $Review)
     if (!(Test-RdpTargetList $Plan.targets $actual)) { throw 'Per-run cleanup files changed.' }
 }
 
@@ -933,7 +955,7 @@ function Get-RdpPreWindowsTimeout($Job,$Inbox,$First) {
         $e.uacRequested -isnot [bool] -or $e.uacRequested -or
         !(($e.reason -ceq 'dispatchTimeout' -and $e.stage -ceq 'binding') -or
           ($e.reason -ceq 'preparationTimeout' -and $e.stage -cin 'binding','snapshot','desktop'))) { return }
-    foreach ($name in 'uacRequestedAt','requestedAt','helperExitCode','helperCheckMs') {
+    foreach ($name in 'uacRequestedAt','requestedAt','helperExitCode','helperCheckMs','helperTiming') {
         if ($e.PSObject.Properties[$name]) { return }
     }
     $chosen=[DateTimeOffset]::Parse($First.chosenAt)
